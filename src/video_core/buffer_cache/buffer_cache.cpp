@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/diag_log.h"
@@ -84,6 +85,26 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 instance.GetDevice().allocateCommandBuffers(&alloc_info, &transfer_cmdbuf);
             ASSERT_MSG(alloc_result == vk::Result::eSuccess, "Failed to allocate transfer cmdbuf");
             LOG_INFO(Render, "Readbacks use the transfer queue (per-range submission waits)");
+            const char* async_env = std::getenv("NHLPORT_ASYNC_READBACK");
+            async_readbacks = async_env && async_env[0] == '1';
+            if (async_readbacks) {
+                std::array<vk::CommandBuffer, MAX_PENDING_READBACKS> slot_cmdbufs{};
+                const vk::CommandBufferAllocateInfo slot_alloc_info = {
+                    .commandPool = *transfer_pool,
+                    .level = vk::CommandBufferLevel::ePrimary,
+                    .commandBufferCount = static_cast<u32>(MAX_PENDING_READBACKS),
+                };
+                const auto slot_alloc_result = instance.GetDevice().allocateCommandBuffers(
+                    &slot_alloc_info, slot_cmdbufs.data());
+                ASSERT_MSG(slot_alloc_result == vk::Result::eSuccess,
+                           "Failed to allocate readback cmdbufs");
+                for (size_t i = 0; i < MAX_PENDING_READBACKS; ++i) {
+                    readback_slots[i].cmdbuf = slot_cmdbufs[i];
+                }
+                readback_thread =
+                    std::jthread(std::bind_front(&BufferCache::ReadbackThread, this));
+                LOG_INFO(Render, "Readback waits run off the GPU thread (NHLPORT_ASYNC_READBACK=1)");
+            }
         }
     }
     const vk::BufferCreateInfo probe_ci = {
@@ -118,7 +139,17 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
 }
 
-BufferCache::~BufferCache() = default;
+BufferCache::~BufferCache() {
+    if (readback_thread.joinable()) {
+        readback_thread.request_stop();
+        readback_thread.join();
+    }
+    for (auto& slot : readback_slots) {
+        if (slot.state.load(std::memory_order_acquire) != PendingReadback::State::Free) {
+            slot.waiter.done->release();
+        }
+    }
+}
 
 void BufferCache::TickFrame() {
     if (std::exchange(fault_process_pending, false)) {
@@ -151,7 +182,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
     }
     (is_write ? Diag::C::readback_cpu_write : Diag::C::readback_cpu_read)
         .fetch_add(1, std::memory_order_relaxed);
-    const auto flush_request = [this, device_addr, size, is_write] {
+    const auto download_window = [this, device_addr, size](ReadbackWaiter* waiter) {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -164,15 +195,39 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
         const VAddr window_end = std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
-        DownloadMemory(arena, window_start, window_end - window_start);
+        return DownloadMemory(arena, window_start, window_end - window_start, waiter);
+    };
+    const auto flush_request = [this, &download_window, device_addr, size, is_write] {
+        download_window(nullptr);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
     };
     if (assume_locks) {
         flush_request();
-    } else {
-        liverpool->SendCommand<true>(std::move(flush_request));
+        return;
+    }
+    if (!async_readbacks) {
+        liverpool->SendCommand<true>(flush_request);
+        return;
+    }
+    // nhlport (NHLPORT_ASYNC_READBACK): the GPU thread submits the copy and moves on; this thread
+    // is released once the data is in guest memory and the pages are unprotected.
+    std::binary_semaphore done{0};
+    ReadbackWaiter waiter{&done, device_addr, size, is_write};
+    liverpool->SendCommand<false>([this, &download_window, &waiter] {
+        if (download_window(&waiter) != DownloadResult::Async) {
+            if (waiter.is_write) {
+                memory_tracker->MarkRegionAsCpuModified(waiter.fault_addr, waiter.fault_size);
+            }
+            waiter.done->release();
+        }
+    });
+    u32 waited_s = 0;
+    while (!done.try_acquire_for(std::chrono::seconds(5))) {
+        waited_s += 5;
+        LOG_WARNING(Render, "readback: thread {} waited {}s for its data",
+                    Common::GetCurrentThreadName(), waited_s);
     }
 }
 
@@ -185,6 +240,7 @@ bool BufferCache::InlineData(VAddr address, const void* data, u32 num_bytes) {
     if (!memory->IsValidGpuMapping(address, num_bytes) || !memory->IsValidMapping(address, num_bytes)) {
         return false;
     }
+    ResolvePendingReadbacks(address, num_bytes);
     if (!memory->TryWriteBacking(std::bit_cast<void*>(address), data, num_bytes)) {
         return false;
     }
@@ -232,7 +288,9 @@ void BufferCache::NoteGpuWrite(VAddr device_addr, u64 size) {
     }
 }
 
-void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr,
+                                                        u64 size, ReadbackWaiter* waiter) {
+    ResolvePendingReadbacks(device_addr, size);
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
@@ -276,9 +334,11 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
     }
     if (total_size_bytes == 0) {
-        return;
+        return DownloadResult::None;
     }
-    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+    const bool async = waiter && async_readbacks;
+    const auto download =
+        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, async);
     for (auto& copy : copies) {
         copy.dstOffset += download.offset;
     }
@@ -308,51 +368,15 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                      size, copies.size(), total_size_bytes, ranges, copies.size() > 6 ? " ..." : "");
         }
     }
+    if (async) {
+        SubmitAsyncReadback(arena, device_addr, size, {copies.data(), copies.size()}, download,
+                            ticks_known, max_tick, *waiter);
+        return DownloadResult::Async;
+    }
     if (transfer_readbacks) {
-        // Writes still sitting in the open command buffer must be submitted first; their
-        // submission signals CurrentTick(). Anything older is already in flight or done.
-        if (!ticks_known || max_tick >= scheduler.CurrentTick()) {
-            max_tick = scheduler.CurrentTick();
-            Vulkan::SubmitInfo info{};
-            scheduler.Flush(info);
-        }
-        const auto reset_result = transfer_cmdbuf.reset();
-        ASSERT(reset_result == vk::Result::eSuccess);
-        const vk::CommandBufferBeginInfo begin_info = {
-            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-        };
-        const auto begin_result = transfer_cmdbuf.begin(begin_info);
-        ASSERT(begin_result == vk::Result::eSuccess);
-        transfer_cmdbuf.copyBuffer(arena->Handle(), download.buffer->Handle(), copies);
-        const auto end_result = transfer_cmdbuf.end();
-        ASSERT(end_result == vk::Result::eSuccess);
-
-        const u64 signal_value = transfer_semaphore.NextTick();
-        const vk::Semaphore wait_sem = scheduler.GetWorkSemaphore()->Handle();
-        const vk::Semaphore signal_sem = transfer_semaphore.Handle();
-        const vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
-        const vk::TimelineSemaphoreSubmitInfo timeline_si = {
-            .waitSemaphoreValueCount = 1,
-            .pWaitSemaphoreValues = &max_tick,
-            .signalSemaphoreValueCount = 1,
-            .pSignalSemaphoreValues = &signal_value,
-        };
-        const vk::SubmitInfo submit_info = {
-            .pNext = &timeline_si,
-            .waitSemaphoreCount = 1,
-            .pWaitSemaphores = &wait_sem,
-            .pWaitDstStageMask = &wait_stage,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &transfer_cmdbuf,
-            .signalSemaphoreCount = 1,
-            .pSignalSemaphores = &signal_sem,
-        };
-        {
-            std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
-            const auto submit_result = instance.GetTransferQueue().submit(submit_info);
-            ASSERT_MSG(submit_result == vk::Result::eSuccess, "Readback submit failed: {}",
-                       vk::to_string(submit_result));
-        }
+        const u64 signal_value = SubmitReadbackCopy(
+            transfer_cmdbuf, arena, download, {copies.data(), copies.size()}, ticks_known,
+            max_tick);
         VideoCore::Perf::gpu_waits.fetch_add(1, std::memory_order_relaxed);
         const auto wait_start = std::chrono::steady_clock::now();
         transfer_semaphore.Wait(signal_value);
@@ -387,6 +411,216 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                                 copy.size);
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
+    return DownloadResult::Sync;
+}
+
+u64 BufferCache::SubmitReadbackCopy(vk::CommandBuffer cmdbuf, const Buffer* arena,
+                                    const Vulkan::StagingBufferRef& download,
+                                    std::span<const vk::BufferCopy> copies, bool ticks_known,
+                                    u64& max_tick) {
+    // Writes still sitting in the open command buffer must be submitted first; their
+    // submission signals CurrentTick(). Anything older is already in flight or done.
+    if (!ticks_known || max_tick >= scheduler.CurrentTick()) {
+        max_tick = scheduler.CurrentTick();
+        Vulkan::SubmitInfo info{};
+        scheduler.Flush(info);
+    }
+    const auto reset_result = cmdbuf.reset();
+    ASSERT(reset_result == vk::Result::eSuccess);
+    const vk::CommandBufferBeginInfo begin_info = {
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+    };
+    const auto begin_result = cmdbuf.begin(begin_info);
+    ASSERT(begin_result == vk::Result::eSuccess);
+    cmdbuf.copyBuffer(arena->Handle(), download.buffer->Handle(),
+                      vk::ArrayProxy<const vk::BufferCopy>(static_cast<u32>(copies.size()),
+                                                           copies.data()));
+    const auto end_result = cmdbuf.end();
+    ASSERT(end_result == vk::Result::eSuccess);
+
+    const u64 signal_value = transfer_semaphore.NextTick();
+    const vk::Semaphore wait_sem = scheduler.GetWorkSemaphore()->Handle();
+    const vk::Semaphore signal_sem = transfer_semaphore.Handle();
+    const vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eTransfer;
+    const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &max_tick,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signal_value,
+    };
+    const vk::SubmitInfo submit_info = {
+        .pNext = &timeline_si,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &wait_sem,
+        .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmdbuf,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &signal_sem,
+    };
+    {
+        std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
+        const auto submit_result = instance.GetTransferQueue().submit(submit_info);
+        ASSERT_MSG(submit_result == vk::Result::eSuccess, "Readback submit failed: {}",
+                   vk::to_string(submit_result));
+    }
+    return signal_value;
+}
+
+namespace {
+struct AsyncReadbackStats {
+    std::atomic<u64> submitted{0};
+    std::atomic<u64> dependency_waits{0};
+    std::atomic<u64> dependency_wait_ns{0};
+    std::atomic<u64> redownloads{0};
+    std::atomic<u32> max_depth{0};
+};
+AsyncReadbackStats async_readback_stats;
+} // namespace
+
+void BufferCache::SubmitAsyncReadback(const Buffer* arena, VAddr device_addr, u64 size,
+                                      std::span<const vk::BufferCopy> copies,
+                                      const Vulkan::StagingBufferRef& download, bool ticks_known,
+                                      u64 max_tick, const ReadbackWaiter& waiter) {
+    PendingReadback& slot = AcquireReadbackSlot();
+    slot.signal_value =
+        SubmitReadbackCopy(slot.cmdbuf, arena, download, copies, ticks_known, max_tick);
+    slot.arena = arena;
+    slot.start = device_addr;
+    slot.size = size;
+    slot.download = download;
+    slot.copies.assign(copies.begin(), copies.end());
+    slot.waiter = waiter;
+    slot.state.store(PendingReadback::State::InFlight, std::memory_order_relaxed);
+    const u32 depth = readbacks_in_flight.fetch_add(1, std::memory_order_release) + 1;
+    auto& stats = async_readback_stats;
+    if (depth > stats.max_depth.load(std::memory_order_relaxed)) {
+        stats.max_depth.store(depth, std::memory_order_relaxed);
+    }
+    const u64 n = stats.submitted.fetch_add(1, std::memory_order_relaxed);
+    if (n < 10 || n % 1000 == 0) {
+        LOG_INFO(Render,
+                 "async readback #{}: depth {} (max {}), dependency waits {} ({} ms), "
+                 "re-downloads {}",
+                 n, depth, stats.max_depth.load(std::memory_order_relaxed),
+                 stats.dependency_waits.load(std::memory_order_relaxed),
+                 stats.dependency_wait_ns.load(std::memory_order_relaxed) / 1000000,
+                 stats.redownloads.load(std::memory_order_relaxed));
+    }
+    {
+        std::scoped_lock lk{readback_mutex};
+        readback_queue.push_back(&slot);
+    }
+    readback_cv.notify_one();
+}
+
+BufferCache::PendingReadback& BufferCache::AcquireReadbackSlot() {
+    PendingReadback* oldest{};
+    for (auto& slot : readback_slots) {
+        if (slot.state.load(std::memory_order_acquire) == PendingReadback::State::Free) {
+            return slot;
+        }
+        if (!oldest || slot.signal_value < oldest->signal_value) {
+            oldest = &slot;
+        }
+    }
+    WaitReadback(*oldest);
+    FinalizeReadback(*oldest);
+    return *oldest;
+}
+
+void BufferCache::WaitReadback(PendingReadback& slot) {
+    using State = PendingReadback::State;
+    if (slot.state.load(std::memory_order_acquire) != State::InFlight) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    while (slot.state.load(std::memory_order_acquire) == State::InFlight) {
+        slot.state.wait(State::InFlight, std::memory_order_acquire);
+    }
+    const u64 waited_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - start)
+                                               .count());
+    async_readback_stats.dependency_waits.fetch_add(1, std::memory_order_relaxed);
+    async_readback_stats.dependency_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+    Diag::C::readback_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+}
+
+void BufferCache::ResolvePendingReadbacks(VAddr device_addr, u64 size) {
+    if (readbacks_in_flight.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    const VAddr end = device_addr + size;
+    for (auto& slot : readback_slots) {
+        if (slot.state.load(std::memory_order_acquire) == PendingReadback::State::Free ||
+            slot.start >= end || slot.start + slot.size <= device_addr) {
+            continue;
+        }
+        WaitReadback(slot);
+        FinalizeReadback(slot);
+    }
+}
+
+void BufferCache::FinalizeReadyReadbacks() {
+    for (auto& slot : readback_slots) {
+        if (slot.state.load(std::memory_order_acquire) == PendingReadback::State::Ready) {
+            FinalizeReadback(slot);
+        }
+    }
+}
+
+void BufferCache::FinalizeReadback(PendingReadback& slot) {
+    staging_pool.FreeDeferred(slot.download);
+    const ReadbackWaiter waiter = slot.waiter;
+    const Buffer* arena = slot.arena;
+    const VAddr start = slot.start;
+    const u64 size = slot.size;
+    slot.copies.clear();
+    slot.state.store(PendingReadback::State::Free, std::memory_order_relaxed);
+    readbacks_ready.fetch_sub(1, std::memory_order_relaxed);
+    readbacks_in_flight.fetch_sub(1, std::memory_order_release);
+    // GPU writes recorded into the window after the copy was submitted are newer than the data
+    // just written back; the pages are still GPU-modified, so download those ranges as well.
+    if (DownloadMemory(arena, start, size) == DownloadResult::None) {
+        memory_tracker->UnmarkRegionAsGpuModified(start, size, false);
+    } else {
+        async_readback_stats.redownloads.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (waiter.is_write) {
+        memory_tracker->MarkRegionAsCpuModified(waiter.fault_addr, waiter.fault_size);
+    }
+    waiter.done->release();
+}
+
+void BufferCache::ReadbackThread(std::stop_token stoken) {
+    Common::SetCurrentThreadName("shadPS4:GpuReadbackCompletion");
+    while (true) {
+        PendingReadback* slot{};
+        {
+            std::unique_lock lk{readback_mutex};
+            readback_cv.wait(lk, stoken, [this] { return !readback_queue.empty(); });
+            if (readback_queue.empty()) {
+                return;
+            }
+            slot = readback_queue.front();
+            readback_queue.pop_front();
+        }
+        transfer_semaphore.Wait(slot->signal_value);
+        slot->download.Invalidate();
+        const VAddr arena_base = slot->arena->cpu_addr;
+        for (const auto& copy : slot->copies) {
+            auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
+            memory->TryWriteBacking(dst_addr,
+                                    slot->download.mapped + (copy.dstOffset - slot->download.offset),
+                                    copy.size);
+        }
+        readbacks_ready.fetch_add(1, std::memory_order_release);
+        slot->state.store(PendingReadback::State::Ready, std::memory_order_release);
+        slot->state.notify_all();
+        if (!stoken.stop_requested()) {
+            liverpool->SendCommand<false>([this] { FinalizeReadyReadbacks(); });
+        }
+    }
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,

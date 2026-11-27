@@ -3,7 +3,14 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <semaphore>
+#include <span>
+#include <thread>
 #include <boost/container/small_vector.hpp>
 
 #include "common/interval_set.h"
@@ -13,6 +20,7 @@
 #include <absl/container/flat_hash_map.h>
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -93,6 +101,17 @@ public:
     /// patches the GPU copy when the range is GPU-modified. Returns false if not backed.
     bool InlineData(VAddr address, const void* data, u32 num_bytes);
 
+    /// nhlport (NHLPORT_ASYNC_READBACK): completes the asynchronous readbacks overlapping a range.
+    /// Call before the GPU thread writes guest memory past its page protection. GPU thread only.
+    void ResolvePendingReadbacks(VAddr device_addr, u64 size);
+
+    /// nhlport: completes the asynchronous readbacks whose data has arrived. GPU thread only.
+    void FinalizeReadbacks() {
+        if (readbacks_ready.load(std::memory_order_acquire) != 0) {
+            FinalizeReadyReadbacks();
+        }
+    }
+
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
@@ -136,7 +155,47 @@ private:
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+    struct ReadbackWaiter {
+        std::binary_semaphore* done{};
+        VAddr fault_addr{};
+        u64 fault_size{};
+        bool is_write{};
+    };
+
+    enum class DownloadResult { None, Sync, Async };
+
+    DownloadResult DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size,
+                                  ReadbackWaiter* waiter = nullptr);
+
+    u64 SubmitReadbackCopy(vk::CommandBuffer cmdbuf, const Buffer* arena,
+                           const Vulkan::StagingBufferRef& download,
+                           std::span<const vk::BufferCopy> copies, bool ticks_known,
+                           u64& max_tick);
+
+    /// nhlport: a readback copy in flight on the transfer queue. The GPU thread owns every field
+    /// except state; the completion thread only reads the fields and moves InFlight to Ready.
+    struct PendingReadback {
+        enum class State : u32 { Free, InFlight, Ready };
+        std::atomic<State> state{State::Free};
+        vk::CommandBuffer cmdbuf{};
+        u64 signal_value{};
+        const Buffer* arena{};
+        VAddr start{};
+        u64 size{};
+        Vulkan::StagingBufferRef download{};
+        boost::container::small_vector<vk::BufferCopy, 8> copies;
+        ReadbackWaiter waiter{};
+    };
+
+    void SubmitAsyncReadback(const Buffer* arena, VAddr device_addr, u64 size,
+                             std::span<const vk::BufferCopy> copies,
+                             const Vulkan::StagingBufferRef& download, bool ticks_known,
+                             u64 max_tick, const ReadbackWaiter& waiter);
+    PendingReadback& AcquireReadbackSlot();
+    void WaitReadback(PendingReadback& slot);
+    void FinalizeReadback(PendingReadback& slot);
+    void FinalizeReadyReadbacks();
+    void ReadbackThread(std::stop_token stoken);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
@@ -164,6 +223,15 @@ private:
     vk::UniqueCommandPool transfer_pool;
     vk::CommandBuffer transfer_cmdbuf;
     bool transfer_readbacks{};
+    static constexpr size_t MAX_PENDING_READBACKS = 4;
+    bool async_readbacks{};
+    std::array<PendingReadback, MAX_PENDING_READBACKS> readback_slots{};
+    std::atomic<u32> readbacks_in_flight{0};
+    std::atomic<u32> readbacks_ready{0};
+    std::mutex readback_mutex;
+    std::condition_variable_any readback_cv;
+    std::deque<PendingReadback*> readback_queue;
+    std::jthread readback_thread;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

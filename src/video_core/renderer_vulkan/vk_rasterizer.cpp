@@ -61,20 +61,20 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         buffer_cache.SubmitPendingArenaBinds(info);
     });
 
-    // nhlport: exact command-thread optimizations under evaluation (PERFORMANCE_ROADMAP.md).
+    // nhlport: exact command-thread optimizations, on by default; =0 restores the old path.
     const auto opt_on = [](const char* name) {
         const char* v = std::getenv(name);
-        return v && v[0] == '1';
+        return !(v && v[0] == '0');
     };
     if (opt_on("NHLPORT_OPT_STREAM_UNTRACKED")) {
         runtime.SetUntrackedReadBuffer(&buffer_cache.GetStreamBuffer());
         LOG_INFO(Render_Vulkan, "Stream buffer reads are not barrier-tracked "
-                                "(NHLPORT_OPT_STREAM_UNTRACKED=1)");
+                                "(NHLPORT_OPT_STREAM_UNTRACKED=0 disables)");
     }
     if (opt_on("NHLPORT_OPT_TEX_INFO_MEMO")) {
         tex_info_memo_enabled = true;
         tex_info_memo.resize(TEX_INFO_MEMO_ENTRIES);
-        LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=1)");
+        LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=0 disables)");
     }
 }
 
@@ -237,6 +237,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     Diag::DrawPhaseTimer phases;
 
     scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
 
     VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
     if (!FilterDraw()) {
@@ -313,6 +314,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     Diag::DrawPhaseTimer phases;
 
     scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
 
     VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
     if (!FilterDraw()) {
@@ -419,6 +421,7 @@ void Rasterizer::DispatchDirect() {
     } mark_dispatch{phases};
 
     scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
 
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
@@ -471,6 +474,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     } mark_dispatch{phases};
 
     scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
 
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
