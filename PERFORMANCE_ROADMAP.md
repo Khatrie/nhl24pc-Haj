@@ -26,12 +26,13 @@ Integration branch: `performance/cinematic-renderer-overhaul`, from `d2d799b7`. 
 - **Stream-copy reuse within a submission** (`30fd8026`, reverted): 10% hit rate, 14.19 µs/draw, and unsound against direct guest CPU writes.
 - **Hashed reuse of identical stream copies:** no gain.
 
-## Pending decisions
+## Decisions
 
-1. **Make A+B default on.** Both are exact, and their best run was 2% faster. This can go into the next build.
-2. **Start the multi-threaded command processing below.** Waiting for the owner's go-ahead.
+1. **A+B are on by default** (exact; `=0` restores the old path).
+2. **The owner authorized the multi-threaded command processing below (T0, T1, T2) on November 27, 2026.** Progress is tracked in `PERFORMANCE_TASKS.md`; contracts are in `RENDERER_ARCHITECTURE.md`.
+   - T0 is implemented behind `NHLPORT_ASYNC_READBACK=1` and in review.
 
-## Proposed: multi-threaded command processing
+## Authorized: multi-threaded command processing
 
 ### Why
 

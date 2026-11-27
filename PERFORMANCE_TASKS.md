@@ -1,0 +1,36 @@
+# NHL24 PC performance task registry
+
+Persistent task list for the threading and optimization work. The owner authorized T0, T1, T2 and follow-up work on November 27, 2026 (see `AGENT_HANDOFF.md`). States: READY, RUNNING, REVIEW, BUILDING, GAMEPLAY_REQUIRED, VERIFIED, REJECTED, BLOCKED.
+
+Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in `PERFORMANCE_FINDINGS.md`.
+
+| ID | Task | Owner | Depends on | State | Commit | Remaining |
+|---|---|---|---|---|---|---|
+| P00 | Verify local source, executable, docs, branch | Lead | — | VERIFIED | `4ecb3fda` | — |
+| P01 | A+B default on, `=0` fallback | Lead + QA | P00 | GAMEPLAY_REQUIRED | `64dfde29` | Reviewed exact (QA); confirm in checkpoint 1 control run |
+| T0-01 | Audit readback and fault dependencies | W1 | P00 | VERIFIED | — | Findings in `RENDERER_ARCHITECTURE.md` §T0 |
+| T0-02 | Design async readback completion | W1 | T0-01 | VERIFIED | — | — |
+| T0-03 | Implement bounded helper + sync | W1 | T0-02 | VERIFIED | `64dfde29` + review fixes | — |
+| T0-04 | Independent review, build | QA + Lead | T0-03 | VERIFIED | review fixes commit | No blockers; 2 should-fix applied; built, staged `f982164d…` |
+| T0-05 | Gameplay A/B (control vs `NHLPORT_ASYNC_READBACK=1`) | Perf | T0-04 | GAMEPLAY_REQUIRED | — | Owner runs 2 sessions (checkpoint 1) |
+| T1-01 | Inventory Vulkan recording paths | W2/W3 | P00 | VERIFIED | — | Summary in `RENDERER_ARCHITECTURE.md` §T1 |
+| T1-02 | Command-stream contracts | W2/W3 | T1-01 | READY | — | Packet set, drain points, drain counters |
+| T1-03 | Bounded stream + recorder lifecycle | W2 | T1-02 | BLOCKED (T1-02) | — | — |
+| T1-04 | Migrate draw tail + scheduler drains | W2/W3 | T1-03 | BLOCKED | — | — |
+| T1-05 | Review lifetime and sync | QA | T1-04 | BLOCKED | — | — |
+| T1-06 | Build experimental T1 | Lead | T1-05, T0-05 | BLOCKED | — | — |
+| T1-07 | Gameplay A/B | Perf | T1-06 | BLOCKED | — | — |
+| T2-01 | Audit staging ownership and mapping lifetime | W4 | P00 | READY | — | — |
+| T2-02 | Large-copy worker | W4 | T2-01, T1-07 | BLOCKED | — | — |
+| T2-03 | Review, build, benchmark T2 | QA + Lead | T2-02 | BLOCKED | — | — |
+| S01 | Shared-memory barrier port (HajDEO `6b08321a`) | W5 | P00 | READY | — | Audit done: applies cleanly to `ir/passes/shared_memory_barrier_pass.cpp`; changes SPIR-V → `ShaderBinaryVersion` 9→10 |
+| S02 | Pipeline identity + discard-FS preload | W5 | P00 | READY | — | Audit done (see `RENDERER_ARCHITECTURE.md` §S); `PipelineKeyVersion` 3→4, `ShaderMetaVersion` 8→9 if stable ids |
+| S03 | One combined cache version bump + build | W5 + Lead | S01, S02 | BLOCKED | — | Own checkpoint; cold- and warm-cache runs separate from renderer A/B |
+| M01 | Specialization-object reuse in `GetProgram` | any | P00 | READY | — | 7.1% incl. |
+| M02 | Skip identical push descriptors | any | P00 | READY | — | ~5.4% driver |
+| M03 | Exact texture-binding memo (generation-validated) | W4 | P00 | READY | — | `FindImage` 6.5% |
+| M04 | Batch page protection in `SynchronizeMemory` | W1 | P00 | READY | — | `VirtualProtect` 3% |
+| X01 | Delta texture expansion | W4 | T2-01 | BLOCKED | — | — |
+| X02 | Redundant refresh on RT resize | W4 | P00 | READY | — | — |
+| X03 | Bounded image recycling | W4 | P00 | READY | — | — |
+| F01 | Final integrated regression + performance | All | verified work | BLOCKED | — | — |

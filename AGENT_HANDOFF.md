@@ -1,6 +1,6 @@
 # Agent handoff
 
-Updated November 27, 2026, 6:05 PM ET. Read this first, then `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
+Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
 ## 1. Where things stand
 
@@ -24,7 +24,16 @@ Updated November 27, 2026, 6:05 PM ET. Read this first, then `PERFORMANCE_FINDIN
   - Untracked research folders under `tools/`.
   - Game data, saves and the shader cache.
 
-### Staged build
+### Staged build (current)
+
+`release\nhl24.exe` = `build\nhl24.exe` (SHA-256 `f982164d…`), built 6:43 PM Nov 27 from `64dfde29` plus the T0 review fixes; the review fixes were committed right after the build.
+- Its `# port:` line reads `64dfde29-dirty`.
+- A and B are on by default.
+- Async readback is off unless `NHLPORT_ASYNC_READBACK=1` (`tools\run_async_readback.cmd`).
+- `build\nhl24.map` belongs to this build.
+- An independent review (T0-04) found no blockers; the two should-fix items are applied.
+
+### Previous staged build
 
 `release\nhl24.exe` = `build\nhl24.exe` (SHA-256 `ac8bd531…`), built 5:39 PM Nov 27 from source `d2ca6b51`.
 - Its `# port:` line reads `cb799cc4-dirty`, because the commit was made after the build.
@@ -68,8 +77,21 @@ All numbers come from real owner sessions, stacked in `release/user/log`. Get th
 
 ## 3. Immediate next actions
 
+**Current checkpoint (after `4ecb3fda`):**
+- P01: optimizations A and B are on by default; `NHLPORT_OPT_STREAM_UNTRACKED=0` / `NHLPORT_OPT_TEX_INFO_MEMO=0` restore the old paths.
+- T0: asynchronous readback completion behind `NHLPORT_ASYNC_READBACK=1`, launched with `tools\run_async_readback.cmd`. The contract is in `RENDERER_ARCHITECTURE.md`.
+- T1-01 (recording inventory) and S01/S02 (shader cache audit) are done; their results are in `RENDERER_ARCHITECTURE.md`.
+
+**Next:**
+1. Finish the T0 independent review fixes.
+2. Build and stage.
+3. Run checkpoint 1 with the owner: a control run with the plain launcher (`release\launcher.exe`), and an experiment with `tools\run_async_readback.cmd`.
+4. In parallel: T1-02 contracts and the S01/S02 implementation, on its own cache-bump checkpoint.
+
+### Superseded (kept for history)
+
 1. **Decide on A+B.** Both are exact, and the best run used them. Making them default on is harmless but worth at most 1–2%. Do it together with the next build.
-2. **The owner was offered the threading plan** (`PERFORMANCE_ROADMAP.md`, "Proposed: multi-threaded command processing"). It has 3 threads, in stages T0 → T1 → T2, each behind a switch and measured with the owner. Wait for the owner's go-ahead before starting T1, which is a multi-day change. T0 is small and can start once approved.
+2. ~~Wait for the owner's go-ahead before starting T1.~~ **Superseded: the owner authorized T0, T1 and T2 on November 27.**
 3. **Pending small items:**
    - Shared-memory barrier port (needs a shader cache version bump and a one-time recompile).
    - Pipeline cache identity fixes, which can share the same version bump.
