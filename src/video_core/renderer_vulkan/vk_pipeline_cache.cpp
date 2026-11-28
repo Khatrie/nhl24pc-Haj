@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstdlib>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -845,7 +847,17 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    // nhlport (M01, on unless NHLPORT_OPT_SPEC_REUSE=0): the specialization is refilled in a
+    // per-stage scratch object instead of being constructed and destroyed on every draw.
+    static const bool spec_reuse = [] {
+        const char* v = std::getenv("NHLPORT_OPT_SPEC_REUSE");
+        return !(v && v[0] == '0');
+    }();
+    thread_local std::array<Shader::StageSpecialization, Shader::MaxStageTypes> spec_scratch{};
+    Shader::StageSpecialization local_spec{};
+    Shader::StageSpecialization& spec =
+        spec_reuse ? spec_scratch[static_cast<u32>(sw_stage)] : local_spec;
+    spec.Assign(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);

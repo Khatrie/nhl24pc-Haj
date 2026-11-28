@@ -92,8 +92,27 @@ struct StageSpecialization {
 
     StageSpecialization() = default;
     StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
-                        Backend::Bindings start_)
-        : info{&info_}, runtime_info{runtime_info_}, start{start_} {
+                        Backend::Bindings start_) {
+        Assign(info_, runtime_info_, profile_, start_);
+    }
+
+    /// nhlport (M01): refills this object in place, giving the same result as constructing a new
+    /// one, so a reused object keeps its storage instead of being built and destroyed per draw.
+    void Assign(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
+                Backend::Bindings start_) {
+        info = &info_;
+        runtime_info = runtime_info_;
+        start = start_;
+        bitset.reset();
+        fetch_shader_data.size = 0;
+        fetch_shader_data.attributes.clear();
+        fetch_shader_data.vertex_offset_sgpr = -1;
+        fetch_shader_data.instance_offset_sgpr = -1;
+        vs_attribs.clear();
+        buffers.clear();
+        images.clear();
+        fmasks.clear();
+        samplers.clear();
         if (info_.sw_stage == SwStage::Vertex && Gcn::ParseFetchShader(info_, fetch_shader_data)) {
             // Specialize shader on VS input number types to follow spec.
             ForEachSharp(vs_attribs, fetch_shader_data.attributes,

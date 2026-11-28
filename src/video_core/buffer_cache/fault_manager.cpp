@@ -10,6 +10,7 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #include "video_core/host_shaders/fault_buffer_process_comp.h"
+#include "video_core/renderer_vulkan/vk_common.h"
 
 namespace VideoCore {
 
@@ -148,6 +149,7 @@ void FaultManager::ProcessFaultBuffer() {
         .pBufferMemoryBarriers = &pre_barrier,
     });
     scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
+    ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fault_process_pipeline_layout, 0,
                                 writes);
     // 1 bit per page, 32 pages per workgroup

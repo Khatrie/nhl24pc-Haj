@@ -12,6 +12,7 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 #include <boost/container/static_vector.hpp>
+#include "video_core/renderer_vulkan/vk_common.h"
 
 namespace Vulkan::HostPasses {
 
@@ -250,6 +251,7 @@ void PostProcessingPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
                              },
                          });
 
+    ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
