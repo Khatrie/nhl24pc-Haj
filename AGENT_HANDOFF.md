@@ -2,6 +2,20 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0. November 28 update (read first)
+
+- **Staged build:** `release\nhl24.exe` = SHA-256 `8ed3b057…` from `5292578b`. Its `# port:` line reads `a9bf6573-dirty`.
+- **Defaults now on:**
+  - async readback (`NHLPORT_ASYNC_READBACK=0` off);
+  - readback merge (`NHLPORT_READBACK_MERGE=0` off);
+  - M01 spec reuse (`NHLPORT_OPT_SPEC_REUSE=0` off);
+  - T1-03a tail binds (`NHLPORT_T1_TAIL_BINDS=0` off).
+- **Rejected:** M02 (reverted) and T0-09.
+- **T1-02 drain stats:** `NHLPORT_T1_DRAIN_STATS=1` (`tools\run_t1_drain_stats.cmd`). After T1-03a, 6.7% of draws are drained.
+- **Next: T1-03** (bounded command stream and recorder thread). See `PERFORMANCE_TASKS.md` and `RENDERER_ARCHITECTURE.md` §T1. M03 and M04 are READY but need their own audits.
+- **Comparing runs:** use the "FPS by scene weight (draws per frame)" table in `perf_report.py --session`, not the draws/s table. The owner plays one long Play Now / CPU game per checkpoint; the long baselines are the `20261128-*` runs.
+- **Builds:** double-click `tools\build_and_stage.cmd` in File Explorer only after a zoom confirms the row. Double-clicking a `.py` opens an "Open with" dialog that blocks computer use.
+
 ## 1. Where things stand
 
 - **Working copy:** `C:\github\nhl24pc-hilals` on the owner's Windows machine. It is the source of truth.
