@@ -34,7 +34,7 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 `f982164d…`, built 6:43 PM Nov 27 from `64dfde29` plus the T0 review fixes; the review fixes were committed right after the build.
 - Its `# port:` line reads `64dfde29-dirty`.
 - A and B are on by default.
-- Async readback was off unless `NHLPORT_ASYNC_READBACK=1` in that build. **Since T0-07 (Nov 28) it is on by default**; `NHLPORT_ASYNC_READBACK=0` restores the blocking path. T0-08 (`NHLPORT_READBACK_MERGE=1`, `tools\run_readback_merge.cmd`) is the experiment on top.
+- Async readback was off unless `NHLPORT_ASYNC_READBACK=1` in that build. **Since T0-07 (Nov 28) it is on by default**; `NHLPORT_ASYNC_READBACK=0` restores the blocking path. T0-08 readback merge is also on by default (`NHLPORT_READBACK_MERGE=0` turns it off). Compare runs with the draws-per-frame table in `perf_report.py --session`, not the draws/s table. The owner runs one long game per checkpoint against the existing long baselines (`20261128-*`).
 - `build\nhl24.map` belongs to this build.
 - An independent review (T0-04) found no blockers; the two should-fix items are applied.
 

@@ -346,4 +346,21 @@ FPS by draw load (mean FPS of one-second windows; window counts in brackets):
 - **But heavy scenes got slower:** at 100k–120k draws/s merge averages 43.8 FPS against 48–51 in both async-default runs, and seconds below 55 FPS rose from 5.8 to 6.6 per minute.
 - **Likely cause (not yet proven):** almost every fault with nothing new to download now attaches to a pending readback. Its guest thread is released only when the GPU thread reaches the posted `FinalizeReadyReadbacks` command. In heavy scenes that command queues behind a long backlog (command thread at 96%), so game threads wait longer than before. Before, the GPU thread waited inline while handling the fault and released the thread at once. The GPU wait has moved to the game threads, and in heavy scenes that costs more than it saves.
 
-**Decision:** T0-08 stays off by default. Next experiment (T0-09): attach only to a slot that is still in flight, and finalize Ready slots at the start of each command (or have the completion thread wake the GPU thread at higher priority), so attached waiters are released without waiting behind the command backlog.
+**Superseded — see the correction below.** ~~Decision: T0-08 stays off by default. Next experiment (T0-09): attach only to a slot that is still in flight, and finalize Ready slots at the start of each command (or have the completion thread wake the GPU thread at higher priority), so attached waiters are released without waiting behind the command backlog.~~
+
+## Correction: compare runs by draws per frame, not draws per second (November 28, 2026)
+
+Near the command-thread limit, draws per second level off (about 100k–120k/s), so FPS in the high draws/s buckets depends on scene weight (draws per frame), not on the build. The merge run's 100–120k draws/s windows averaged 2,563 draws per frame, against 2,182 in the default run, so the "heavy scenes got slower" finding above is a scene-mix artifact. The suspected cause was also wrong: `ProcessCommands()` runs before every PM4 packet and `FinalizeReadbacks()` on every draw, so finished readbacks never wait behind a command backlog.
+
+FPS at equal draws per frame (one-second windows; windows in brackets):
+
+| Draws/frame | `090847` blocking | `093115` async | `131719` async default | `133720` async + merge |
+|---|---:|---:|---:|---:|
+| 1,500–2,000 | 50.4 (44) | 55.1 (122) | 56.1 (135) | 54.8 (96) |
+| 2,000–2,500 | 41.9 (28) | 47.9 (73) | 47.4 (45) | 46.8 (27) |
+| 2,500–3,000 | 35.5 (27) | 38.6 (29) | 39.3 (24) | 40.0 (35) |
+| ≥ 3,000 | 32.7 (17) | 35.0 (25) | 35.5 (19) | 34.9 (31) |
+
+- **Async readback (T0) gains about 3–6 FPS in heavy scenes** over the blocking path. That holds under this comparison too.
+- **Merge (T0-08) is FPS-neutral** (within about 1 FPS, inside run-to-run noise). It cuts GPU-thread readback wait by 89% and improves the tail (P99.9 66.4 → 50.2 ms, readback spikes 8 → 3), with no visual problems reported. **So it is now on by default**; `NHLPORT_READBACK_MERGE=0` turns it off. T0-09 is dropped.
+- `perf_report.py --session` now prints an "FPS by scene weight (draws per frame)" table. Use it for cross-run comparisons.

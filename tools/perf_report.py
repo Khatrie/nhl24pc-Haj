@@ -385,6 +385,21 @@ def report(name, frames, windows, threads, top):
                 L.append(f"| {label} | {len(b)} | {sum(w['fps'] for w in b) / len(b):.1f} |"
                          f" {sum(cp_of(w) for w in b) / len(b):.0f}% |")
         L.append("")
+        # Near the command-thread limit draws/s saturates, so FPS there depends on draws per
+        # frame (scene weight). Compare runs at equal draws per frame, not equal draws/s.
+        L.append("## FPS by scene weight (draws per frame)\n")
+        L.append("Use this table to compare runs with different scene mixes; the draws/s table above is confounded near saturation.\n")
+        L.append("| Draws/frame bucket | Windows | Mean FPS | Mean CP CPU |")
+        L.append("|---|---:|---:|---:|")
+        dpf_edges = [0, 1000, 1500, 2000, 2500, 3000, 10 ** 9]
+        weighted = [w for w in rendering if w["fps"] > 5]
+        for lo, hi in zip(dpf_edges, dpf_edges[1:]):
+            b = [w for w in weighted if lo <= w["draws"] / w["fps"] < hi]
+            if b:
+                label = f"{lo:,}–{hi:,}" if hi < 10 ** 9 else f">= {lo:,}"
+                L.append(f"| {label} | {len(b)} | {sum(w['fps'] for w in b) / len(b):.1f} |"
+                         f" {sum(cp_of(w) for w in b) / len(b):.0f}% |")
+        L.append("")
 
     if "vk_rendering_begins" in COLUMNS and ok:
         L.append("## Render passes actually begun\n")

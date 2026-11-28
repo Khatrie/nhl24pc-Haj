@@ -15,8 +15,8 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | T0-05 | Gameplay A/B (control vs `NHLPORT_ASYNC_READBACK=1`) | Perf | T0-04 | VERIFIED | — | Stable; GPU-thread readback wait −54%/s; FPS/µs-per-draw within noise (`PERFORMANCE_FINDINGS.md`, checkpoint 1) |
 | T0-06 | Resolve protection-bypassing writes against downloaded ranges only | W1 | T0-05 | VERIFIED | `805c140c` | Stable over 20 min; did not reduce dependency waits (45% vs 46%) |
 | T0-07 | Async readback on by default (`NHLPORT_ASYNC_READBACK=0` falls back) | Lead | T0-06 | VERIFIED | `e4705c32` | Long A/B: readback wait −55%/s, +5 to +9.5 FPS at ≥ 80k draws/s, P99.9 66.8→50.4 ms |
-| T0-08 | Fault readbacks do not wait for in-flight readbacks of the same window; last to finalize unprotects (`NHLPORT_READBACK_MERGE=1`) | Lead | T0-07 | REJECTED as default (kept behind switch) | `e4705c32` | GPU readback wait −89%, tail better, but 100–120k draws/s 43.8 vs 48–51 FPS; see findings |
-| T0-09 | Release attached readback waiters without waiting behind the command backlog | Lead | T0-08 | READY | — | Finalize Ready slots at command start; attach only to in-flight slots |
+| T0-08 | Fault readbacks do not wait for in-flight readbacks of the same window; last to finalize unprotects (`NHLPORT_READBACK_MERGE=1`) | Lead | T0-07 | GAMEPLAY_REQUIRED (default on; `=0` off) | (this commit) | FPS-neutral at equal draws/frame; GPU readback wait −89%; one confirmation run of the default build |
+| T0-09 | (dropped) Release attached waiters sooner | — | — | REJECTED | — | Premise wrong: finished readbacks are finalized before every packet and draw |
 | T1-01 | Inventory Vulkan recording paths | W2/W3 | P00 | VERIFIED | — | Summary in `RENDERER_ARCHITECTURE.md` §T1 |
 | T1-02 | Command-stream contracts | W2/W3 | T1-01 | READY | — | Packet set, drain points, drain counters |
 | T1-03 | Bounded stream + recorder lifecycle | W2 | T1-02 | BLOCKED (T1-02) | — | — |

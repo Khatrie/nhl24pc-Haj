@@ -88,8 +88,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             // Async readback is on by default; NHLPORT_ASYNC_READBACK=0 restores the blocking path.
             const char* async_env = std::getenv("NHLPORT_ASYNC_READBACK");
             async_readbacks = !(async_env && async_env[0] == '0');
+            // Readback merge (T0-08) is on by default; NHLPORT_READBACK_MERGE=0 turns it off.
             const char* merge_env = std::getenv("NHLPORT_READBACK_MERGE");
-            merge_readbacks = async_readbacks && merge_env && merge_env[0] == '1';
+            merge_readbacks = async_readbacks && !(merge_env && merge_env[0] == '0');
             if (async_readbacks) {
                 std::array<vk::CommandBuffer, MAX_PENDING_READBACKS> slot_cmdbufs{};
                 const vk::CommandBufferAllocateInfo slot_alloc_info = {
@@ -106,8 +107,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 }
                 readback_thread =
                     std::jthread(std::bind_front(&BufferCache::ReadbackThread, this));
-                LOG_INFO(Render, "Readback waits run off the GPU thread (async readback{})",
-                         merge_readbacks ? ", NHLPORT_READBACK_MERGE=1" : "");
+                LOG_INFO(Render, "Readback waits run off the GPU thread (async readback, merge {})",
+                         merge_readbacks ? "on" : "off");
             }
         }
     }
