@@ -401,3 +401,24 @@ FPS at equal draws per frame (one-second windows; windows in brackets):
 - 11.34 µs/draw with the counters on (they add overhead), 57.0 FPS.
 
 **Conclusion:** the T1-02 decision rule is met. With the binds in the tail, a recorder thread would run without draining on about 93% of draws. T1-03 (bounded command stream and recorder lifecycle) is unblocked. Barrier flushes and `EndRendering` are the next sites to turn into packets, and dispatches can get their own tail later.
+
+## T1-A audits and T1-03 lifetime audit (Nov 28, W5, read-only)
+
+Full notes: `build/t1_work/W5_findings.md` (untracked).
+
+- **T1 lifetimes:**
+  - Image/view deletion, blit views, descriptor pool resets, command-buffer recycling and staging trims are all deferred to a completed tick, so they are safe, because every submit drains first.
+  - Arenas, the stream buffer and pipelines are never destroyed, except by the debug shader editor.
+  - Two exceptions:
+    - Sampler GC (`texture_cache.cpp:2858`) runs in `OnSubmit` before `Flush`. It now drains first.
+    - `ReplaceShader` (debug only) is unsafe already in HEAD.
+  - CPU-rewritten stream and staging memory is not a T1 issue: packets hold handles and offsets, and the GPU reads the data after the drain-first submit.
+- **M03 (`FindImage` memo):**
+  - Bump a GPU-thread generation counter in `RegisterImage` (`texture_cache.cpp:2619`) and `UnregisterImage` (`:2647`); that covers create, expand and all `FreeImage` callers.
+  - Dirty flags, refresh, view and format changes need no bump, but `FindTexture` / `UpdateImage` / `FindView` must still run.
+  - A hit must replay `tick_accessed_last`, `TouchImage` and the view mip/slice write.
+  - Memoize only exact matches, plus overlap results that neither freed nor created an image. Add a verify mode.
+- **M04 (protect batching):**
+  - Deferring a protect past the guest-memory copy loses guest writes, and deferring an unprotect makes the faulting instruction fault forever.
+  - The only safe shape is per draw: clear the bits and queue protects for all buffers, flush the protects, then do all the copies.
+  - The gain is uncertain because `VirtualProtect` takes one range per call. Measure calls per draw first.

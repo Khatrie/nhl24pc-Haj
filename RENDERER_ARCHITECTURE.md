@@ -176,6 +176,17 @@ Interval seconds; draws/s; packets/s; MiB/s; peak queue depth (bytes and packets
 
 The recorder lags the producer by at most one drain interval. Any Vulkan object referenced by a packet must survive until the next drain. Objects freed through `DeferOperation` or tick-based recycling are safe, because submit drains first. Any **immediate** destroy on the command thread of a buffer, image, view, pipeline, layout, template or sampler must drain first (`scheduler.CommandBuffer()` or an explicit drain). The W5 audit lists these sites.
 
+### As built (`4f103d54`, staged `e925001e…`)
+
+- Files: `vk_command_stream.h/.cpp` (new); `vk_scheduler.h/.cpp`; `vk_rasterizer.h/.cpp`; `vk_pipeline_common.h/.cpp`; `CMakeLists.txt`; `diag_log.cpp` (env list).
+- Differences from the spec above:
+  - `Scheduler::Wait` does **not** drain. Queued packets belong to the current tick, which is only waited on after its `Flush`, and `SubmitExecution` drains (QA S3).
+  - `EndSession` drains at its top, before `on_session` and `upload.end()`.
+  - `Rasterizer::OnSubmit` drains (`Scheduler::DrainCommandStream()`, counted as *submit*) before sampler GC, which destroys samplers immediately (W5 A3).
+  - `CommandStream::EndTail` asserts a single producer thread. Drains may come from any thread; they are mutex-protected. `~Presenter` finishes from the main thread after the GPU thread has been joined.
+- Known limitation: the devtools shader editor (`PipelineCache::ReplaceShader`, ImGui thread) destroys pipelines immediately. That is already a race in HEAD, and it is not made safe by T1 (W5 A5). Do not use the shader editor with the recorder on.
+- With `NHLPORT_T1_DRAIN_STATS=1`, the per-site counts are not comparable with T1-02 runs: the tail takes one `CommandBuffer()`, and the non-template `BindPipeline` is now a prepare-side site.
+
 ## S: shader/pipeline cache fixes (design input from S01/S02 audit)
 
 - **S01.** Port the two hunks of HajDEO `6b08321a` in `shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp`:

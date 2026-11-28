@@ -8,7 +8,9 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 - **Branch:** all T1-03 work is on `performance/t1-recorder` (from `5e0eef5c`). Do not merge back before T1-03.7 is VERIFIED.
 - **T1-03.1 spec:** `RENDERER_ARCHITECTURE.md` §T1-03 (commit `7a204c7f`). Ownership change: `DynamicState::Commit` moved to W2 (it lives in `vk_scheduler.cpp`).
 - **Launcher:** `tools\run_t1_recorder.cmd` sets `NHLPORT_T1_RECORDER=1`.
-- **In progress:** .2/.4 (W2), .3 (W3), T1-A + T1 lifetime audit (W5). Worker notes go to `build/t1_work/` (untracked).
+- **Done:** .2/.4 (W2: `vk_command_stream.*`, scheduler drains, metrics), .3 (W3: templated draw tail), .5 QA (no blockers; 3 should-fix applied in `4f103d54`), T1-A + lifetime audit (W5, `PERFORMANCE_FINDINGS.md`). Worker notes and the QA review are in `build/t1_work/` (untracked).
+- **Staged build (T1-03.6):** `release\nhl24.exe` = `build\nhl24.exe` SHA-256 `e925001e…`, built 4:07 PM Nov 28 from `4f103d54` (`# port:` reads `4f103d54b-dirty`). Clean build, no compiler warnings, hashes match, `NHLPORT_T1_RECORDER` / `T1 recorder:` / `shadPS4:GpuRecorder` strings present. Recorder **off** by default; the default launcher runs the inline path.
+- **Next: T1-03.7.** The owner plays one long Play Now / CPU game with `tools\run_t1_recorder.cmd`. Analyse per `T1_03_HANDOFF.md` §9 (`perf_report.py --session`, draws-per-frame table vs `20261128-*`; `T1 recorder:` lines; thread CSV `GpuCommandProcessor` vs `GpuRecorder`). Acceptance: ≥15% lower command-thread µs/draw vs 11.15, FPS above ±1.5 in the ≥2k buckets, P99.9 ≤ 67 ms, no new errors or hitch categories.
 
 ## 0. November 28 update (read first)
 
