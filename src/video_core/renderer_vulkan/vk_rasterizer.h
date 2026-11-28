@@ -132,6 +132,9 @@ private:
 
     void BindVertexBuffers(const GraphicsPipeline* pipeline);
     void BindIndexBuffer(u32 index_offset = 0);
+    /// nhlport (T1-03a): records the vertex-input state and vertex/index binds prepared by the
+    /// two functions above. Called at the start of the draw tail (after the last FlushBarriers).
+    void RecordPendingBinds();
 
     void LogDrawTrace(const char* kind, const void* pipeline, const Shader::Info* cs_info = nullptr);
     void DumpBoundImages();
@@ -203,6 +206,25 @@ private:
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+
+    /// nhlport (T1-03a, on unless NHLPORT_T1_TAIL_BINDS=0): binds prepared before the barrier
+    /// flush and recorded in the draw tail, so they can later move to a recorder thread.
+    struct PendingBinds {
+        bool vertex_input{};
+        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+        bool vertex_buffers{};
+        bool vertex_buffers2{};
+        VertexInputs<vk::Buffer> buffers;
+        VertexInputs<vk::DeviceSize> offsets;
+        VertexInputs<vk::DeviceSize> sizes;
+        VertexInputs<vk::DeviceSize> strides;
+        bool index{};
+        vk::Buffer index_buffer{};
+        vk::DeviceSize index_offset{};
+        vk::IndexType index_type{};
+    } pending_binds;
+    bool defer_binds{true};
 };
 
 } // namespace Vulkan

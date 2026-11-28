@@ -50,7 +50,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
-      guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+      guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()},
+      defer_binds{[] {
+          const char* v = std::getenv("NHLPORT_T1_TAIL_BINDS");
+          return !(v && v[0] == '0');
+      }()} {
     if (!EmulatorSettings.IsNullGPU()) {
         liverpool->BindRasterizer(this);
     }
@@ -276,6 +280,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     scheduler.SetRecordTail(true);
+    RecordPendingBinds();
 
     pipeline->BindResources(set_writes, push_data);
     phases.Mark(Diag::DrawPhase::Descriptors);
@@ -372,6 +377,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     scheduler.SetRecordTail(true);
+    RecordPendingBinds();
 
     pipeline->BindResources(set_writes, push_data);
     phases.Mark(Diag::DrawPhase::Descriptors);
@@ -606,9 +612,13 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
                               regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
 
     if (instance.IsVertexInputDynamicState()) {
-        // Update current vertex inputs.
-        const auto cmdbuf = scheduler.CommandBuffer();
-        cmdbuf.setVertexInputEXT(bindings, attributes);
+        // Update current vertex inputs (recorded in the draw tail).
+        pending_binds.vertex_input = true;
+        pending_binds.bindings = bindings;
+        pending_binds.attributes = attributes;
+        if (!defer_binds) {
+            RecordPendingBinds();
+        }
     }
 
     if (bindings.empty()) {
@@ -686,13 +696,40 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
         host_strides.push_back(buffer.GetStride());
     }
 
+    pending_binds.vertex_buffers = true;
+    pending_binds.vertex_buffers2 = !instance.IsVertexInputDynamicState();
+    pending_binds.buffers = host_buffers;
+    pending_binds.offsets = host_offsets;
+    pending_binds.sizes = host_sizes;
+    pending_binds.strides = host_strides;
+    if (!defer_binds) {
+        RecordPendingBinds();
+    }
+}
+
+void Rasterizer::RecordPendingBinds() {
+    auto& p = pending_binds;
+    if (!p.vertex_input && !p.vertex_buffers && !p.index) {
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-    const auto num_buffers = guest_buffers.size();
-    if (instance.IsVertexInputDynamicState()) {
-        cmdbuf.bindVertexBuffers(0, num_buffers, host_buffers.data(), host_offsets.data());
-    } else {
-        cmdbuf.bindVertexBuffers2(0, num_buffers, host_buffers.data(), host_offsets.data(),
-                                  host_sizes.data(), host_strides.data());
+    if (p.vertex_input) {
+        cmdbuf.setVertexInputEXT(p.bindings, p.attributes);
+        p.vertex_input = false;
+    }
+    if (p.vertex_buffers) {
+        const auto num_buffers = static_cast<u32>(p.buffers.size());
+        if (p.vertex_buffers2) {
+            cmdbuf.bindVertexBuffers2(0, num_buffers, p.buffers.data(), p.offsets.data(),
+                                      p.sizes.data(), p.strides.data());
+        } else {
+            cmdbuf.bindVertexBuffers(0, num_buffers, p.buffers.data(), p.offsets.data());
+        }
+        p.vertex_buffers = false;
+    }
+    if (p.index) {
+        cmdbuf.bindIndexBuffer(p.index_buffer, p.index_offset, p.index_type);
+        p.index = false;
     }
 }
 
@@ -713,8 +750,13 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     bound_buffers.emplace_back(buffer, offset, index_buffer_size, vk::AccessFlagBits2::eIndexRead);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.bindIndexBuffer(buffer->Handle(), offset, index_type);
+    pending_binds.index = true;
+    pending_binds.index_buffer = buffer->Handle();
+    pending_binds.index_offset = offset;
+    pending_binds.index_type = index_type;
+    if (!defer_binds) {
+        RecordPendingBinds();
+    }
 }
 
 // nhlport: one line per draw / dispatch while the frame trace's draw window is active: GPU frame
