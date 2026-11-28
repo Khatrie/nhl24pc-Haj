@@ -13,6 +13,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "vulkan/vulkan.hpp"
@@ -167,6 +168,11 @@ struct DynamicState {
 
     /// Commits the dynamic state to the provided command buffer.
     void Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf);
+
+    /// nhlport (T1-03): commits the dynamic state to a command sink (vk::CommandBuffer or
+    /// CommandStream::Writer).
+    template <typename Cmd>
+    void Commit(const Instance& instance, Cmd& cmdbuf);
 
     /// Invalidates all dynamic state to be flushed into the next command buffer.
     void Invalidate() {
@@ -379,6 +385,13 @@ public:
     /// Ends current rendering scope.
     void EndRendering();
 
+    /// nhlport (T1-03): the same, recorded into a command sink (vk::CommandBuffer or
+    /// CommandStream::Writer).
+    template <typename Cmd>
+    void BeginRendering(Cmd& cmdbuf, const RenderState& new_state);
+    template <typename Cmd>
+    void EndRendering(Cmd& cmdbuf);
+
     /// Starts a new session.
     void BeginSession();
 
@@ -408,12 +421,33 @@ public:
     /// Returns the current command buffer.
     /// nhlport (T1-02): with NHLPORT_T1_DRAIN_STATS=1 every request is counted by call site, to
     /// measure how often a recorder thread would have to be drained (see RENDERER_ARCHITECTURE.md).
+    /// nhlport (T1-03): with the recorder on, drains it first.
     vk::CommandBuffer CommandBuffer(
         std::source_location loc = std::source_location::current()) const {
-        if (drain_stats_enabled) [[unlikely]] {
-            NoteCommandBufferUse(loc);
+        if (command_buffer_hook) [[unlikely]] {
+            CommandBufferHook(loc);
         }
         return sessions.back().primary;
+    }
+
+    /// nhlport (T1-03): starts the recorder thread (NHLPORT_T1_RECORDER=1).
+    void EnableCommandStream();
+
+    /// nhlport (T1-03): the sink for a streamed draw tail, nullptr when the recorder is off.
+    CommandStream::Writer* TailWriter() const noexcept {
+        return stream ? &stream->GetWriter() : nullptr;
+    }
+
+    /// nhlport (T1-03): waits until the recorder has recorded everything queued (no-op when off).
+    void DrainCommandStream() {
+        if (stream) {
+            stream->Drain(DrainReason::Submit);
+        }
+    }
+
+    /// nhlport (T1-03): ends a streamed draw tail (publish and metrics).
+    void EndTail() {
+        stream->EndTail();
     }
 
     /// nhlport (T1-02): marks the streamable tail of a draw (after its last FlushBarriers, up to
@@ -425,12 +459,16 @@ public:
     }
 
     void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline);
+    template <typename Cmd>
+    void BindPipeline(Cmd& cmdbuf, vk::PipelineBindPoint bind_point, vk::Pipeline pipeline);
     void InvalidateBoundPipelines();
 
 private:
     static void NoteCommandBufferUse(const std::source_location& loc);
     static void NoteRecordTail(bool in_tail);
+    void CommandBufferHook(const std::source_location& loc) const;
     bool drain_stats_enabled{};
+    bool command_buffer_hook{};
 
 public:
 
@@ -489,6 +527,8 @@ private:
     const Instance& instance;
     Semaphore work_semaphore;
     CommandPool command_pool;
+    // nhlport (T1-03): declared after command_pool so the recorder stops before the pool goes.
+    std::unique_ptr<CommandStream> stream;
     DynamicState dynamic_state;
     SessionFunc on_session{};
     SubmitFunc on_submit{};

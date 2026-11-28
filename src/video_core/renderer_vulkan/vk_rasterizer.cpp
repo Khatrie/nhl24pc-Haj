@@ -14,6 +14,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include <cstdlib>
@@ -79,6 +80,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         tex_info_memo_enabled = true;
         tex_info_memo.resize(TEX_INFO_MEMO_ENTRIES);
         LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=0 disables)");
+    }
+    // nhlport (T1-03): stream the draw tail to a recorder thread, off by default.
+    if (const char* v = std::getenv("NHLPORT_T1_RECORDER"); v && v[0] == '1') {
+        scheduler.EnableCommandStream();
     }
 }
 
@@ -236,6 +241,24 @@ vk::ClearValue Rasterizer::ColorClearValue(const AmdGpu::ColorBuffer& col_buf) c
     return clear_value;
 }
 
+// nhlport (T1-03): the draw tail, recorded into a vk::CommandBuffer (switch off) or a
+// CommandStream::Writer (NHLPORT_T1_RECORDER=1). No vk::CommandBuffer copy may be used in here.
+template <typename Cmd, typename DrawFn>
+void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
+                                const GraphicsPipeline* pipeline, const RenderState& state,
+                                bool is_indexed, DrawFn&& draw) {
+    RecordPendingBinds(cmd);
+
+    pipeline->BindResources(cmd, set_writes, push_data);
+    phases.Mark(Diag::DrawPhase::Descriptors);
+    PrepareDynamicState(pipeline, is_indexed);
+    scheduler.GetDynamicState().Commit(instance, cmd);
+    phases.Mark(Diag::DrawPhase::DynamicState);
+    scheduler.BeginRendering(cmd, state);
+    scheduler.BindPipeline(cmd, vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    draw(cmd);
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
     Diag::DrawPhaseTimer phases;
@@ -280,27 +303,26 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     scheduler.SetRecordTail(true);
-    RecordPendingBinds();
 
-    pipeline->BindResources(set_writes, push_data);
-    phases.Mark(Diag::DrawPhase::Descriptors);
-    UpdateDynamicState(pipeline, is_indexed);
-    phases.Mark(Diag::DrawPhase::DynamicState);
-    scheduler.BeginRendering(state);
-
-    const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-    const auto& fetch_shader = pipeline->GetFetchShader();
-    const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
-
-    const auto cmdbuf = scheduler.CommandBuffer();
-    scheduler.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
-
-    if (is_indexed) {
-        cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
-                           s32(vertex_offset), instance_offset);
+    const auto record_draw = [&](auto& cmd) {
+        const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+        const auto& fetch_shader = pipeline->GetFetchShader();
+        const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
+        if (is_indexed) {
+            cmd.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
+                            s32(vertex_offset), instance_offset);
+        } else {
+            cmd.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
+                     instance_offset);
+        }
+    };
+    // nhlport (T1-03): with NHLPORT_T1_RECORDER=1 the tail is streamed to the recorder thread.
+    if (auto* writer = scheduler.TailWriter()) [[unlikely]] {
+        RecordDrawTail(*writer, phases, pipeline, state, is_indexed, record_draw);
+        scheduler.EndTail();
     } else {
-        cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
-                    instance_offset);
+        auto cmdbuf = scheduler.CommandBuffer();
+        RecordDrawTail(cmdbuf, phases, pipeline, state, is_indexed, record_draw);
     }
     DebugState.IncDrawCall();
 
@@ -377,38 +399,38 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     scheduler.SetRecordTail(true);
-    RecordPendingBinds();
 
-    pipeline->BindResources(set_writes, push_data);
-    phases.Mark(Diag::DrawPhase::Descriptors);
-    UpdateDynamicState(pipeline, is_indexed);
-    phases.Mark(Diag::DrawPhase::DynamicState);
-    scheduler.BeginRendering(state);
+    const auto record_draw = [&, arg_buffer = buffer, arg_base = base](auto& cmd) {
+        if (is_indexed) {
+            ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    scheduler.BindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
-
-    if (is_indexed) {
-        ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
-
-        if (count_address != 0) {
-            cmdbuf.drawIndexedIndirectCount(buffer->Handle(), base, count_buffer->Handle(),
-                                            count_offset, max_count, stride);
+            if (count_address != 0) {
+                cmd.drawIndexedIndirectCount(arg_buffer->Handle(), arg_base,
+                                             count_buffer->Handle(), count_offset, max_count,
+                                             stride);
+            } else {
+                cmd.drawIndexedIndirect(arg_buffer->Handle(), arg_base, max_count, stride);
+            }
         } else {
-            cmdbuf.drawIndexedIndirect(buffer->Handle(), base, max_count, stride);
+            ASSERT(sizeof(VkDrawIndirectCommand) == stride);
+
+            if (count_address != 0) {
+                cmd.drawIndirectCount(arg_buffer->Handle(), arg_base, count_buffer->Handle(),
+                                      count_offset, max_count, stride);
+            } else {
+                cmd.drawIndirect(arg_buffer->Handle(), arg_base, max_count, stride);
+            }
         }
-        DebugState.IncDrawCall();
+    };
+    // nhlport (T1-03): with NHLPORT_T1_RECORDER=1 the tail is streamed to the recorder thread.
+    if (auto* writer = scheduler.TailWriter()) [[unlikely]] {
+        RecordDrawTail(*writer, phases, pipeline, state, is_indexed, record_draw);
+        scheduler.EndTail();
     } else {
-        ASSERT(sizeof(VkDrawIndirectCommand) == stride);
-
-        if (count_address != 0) {
-            cmdbuf.drawIndirectCount(buffer->Handle(), base, count_buffer->Handle(), count_offset,
-                                     max_count, stride);
-        } else {
-            cmdbuf.drawIndirect(buffer->Handle(), base, max_count, stride);
-        }
-        DebugState.IncDrawCall();
+        auto cmdbuf = scheduler.CommandBuffer();
+        RecordDrawTail(cmdbuf, phases, pipeline, state, is_indexed, record_draw);
     }
+    DebugState.IncDrawCall();
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace("drawind", pipeline, &pipeline->GetStage(Shader::SwStage::Fragment));
@@ -545,6 +567,8 @@ void Rasterizer::Finish() {
 }
 
 void Rasterizer::OnSubmit() {
+    // nhlport (T1-03): sampler GC below destroys samplers immediately; queued packets may use them.
+    scheduler.DrainCommandStream();
     pipeline_cache.TickDriverCacheSave();
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
@@ -712,7 +736,13 @@ void Rasterizer::RecordPendingBinds() {
     if (!p.vertex_input && !p.vertex_buffers && !p.index) {
         return;
     }
-    const auto cmdbuf = scheduler.CommandBuffer();
+    auto cmdbuf = scheduler.CommandBuffer();
+    RecordPendingBinds(cmdbuf);
+}
+
+template <typename Cmd>
+void Rasterizer::RecordPendingBinds(Cmd& cmdbuf) {
+    auto& p = pending_binds;
     if (p.vertex_input) {
         cmdbuf.setVertexInputEXT(p.bindings, p.attributes);
         p.vertex_input = false;
@@ -1988,15 +2018,13 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+// nhlport (T1-03): register decoding only; the commit is recorded in RecordDrawTail.
+void Rasterizer::PrepareDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
     UpdateViewportScissorState();
     UpdateDepthStencilState();
     UpdatePrimitiveState(is_indexed);
     UpdateRasterizationState();
     UpdateColorBlendingState(pipeline);
-
-    auto& dynamic_state = scheduler.GetDynamicState();
-    dynamic_state.Commit(instance, scheduler.CommandBuffer());
 }
 
 void Rasterizer::UpdateViewportScissorState() const {

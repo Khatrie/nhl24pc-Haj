@@ -26,6 +26,7 @@ Scheduler::Scheduler(const Instance& instance)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     if (const char* v = std::getenv("NHLPORT_T1_DRAIN_STATS"); v && v[0] == '1') {
         drain_stats_enabled = true;
+        command_buffer_hook = true;
         LOG_INFO(Render_Vulkan, "T1 drain statistics on (NHLPORT_T1_DRAIN_STATS=1)");
     }
 #if TRACY_GPU_ENABLED
@@ -37,16 +38,44 @@ Scheduler::Scheduler(const Instance& instance)
 }
 
 Scheduler::~Scheduler() {
+    // nhlport (T1-03): ~CommandStream drains, stops and joins the recorder.
+    stream.reset();
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif
+}
+
+void Scheduler::EnableCommandStream() {
+    ASSERT(!stream);
+    stream = std::make_unique<CommandStream>();
+    stream->SetTarget(sessions.back().primary);
+    command_buffer_hook = true;
+    LOG_INFO(Render_Vulkan, "T1 recorder on (NHLPORT_T1_RECORDER=1)");
+}
+
+void Scheduler::CommandBufferHook(const std::source_location& loc) const {
+    if (drain_stats_enabled) {
+        NoteCommandBufferUse(loc);
+    }
+    if (stream) {
+        stream->Drain(DrainReason::CommandBuffer);
+    }
 }
 
 void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
-    EndRendering();
+    auto cmdbuf = CommandBuffer();
+    BeginRendering(cmdbuf, new_state);
+}
+
+template <typename Cmd>
+void Scheduler::BeginRendering(Cmd& cmdbuf, const RenderState& new_state) {
+    if (is_rendering && render_state == new_state) {
+        return;
+    }
+    EndRendering(cmdbuf);
     is_rendering = true;
     render_state = new_state;
     Diag::C::vk_rendering_begins.fetch_add(1, std::memory_order_relaxed);
@@ -95,15 +124,24 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
-    CommandBuffer().beginRendering(rendering_info);
+    cmdbuf.beginRendering(rendering_info);
 }
 
 void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
+    auto cmdbuf = CommandBuffer();
+    EndRendering(cmdbuf);
+}
+
+template <typename Cmd>
+void Scheduler::EndRendering(Cmd& cmdbuf) {
+    if (!is_rendering) {
+        return;
+    }
     is_rendering = false;
-    CommandBuffer().endRendering();
+    cmdbuf.endRendering();
 }
 
 vk::CommandBuffer Scheduler::UploadCommandBuffer() {
@@ -139,6 +177,9 @@ void Scheduler::Finish() {
 }
 
 void Scheduler::Wait(u64 tick) {
+    if (stream) {
+        stream->Drain(DrainReason::Wait);
+    }
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
@@ -169,15 +210,38 @@ void Scheduler::PopPendingOperations() {
 }
 
 void Scheduler::BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) {
+    const auto& session = sessions.back();
+    const auto& bound_pipeline = bind_point == vk::PipelineBindPoint::eGraphics
+                                     ? session.graphics_pipeline
+                                     : session.compute_pipeline;
+    if (bound_pipeline == pipeline) {
+        return;
+    }
+    // nhlport (T1-03): record through CommandBuffer() so a streamed tail is drained first.
+    auto cmdbuf = CommandBuffer();
+    BindPipeline(cmdbuf, bind_point, pipeline);
+}
+
+template <typename Cmd>
+void Scheduler::BindPipeline(Cmd& cmdbuf, vk::PipelineBindPoint bind_point,
+                             vk::Pipeline pipeline) {
     auto& session = sessions.back();
     auto& bound_pipeline = bind_point == vk::PipelineBindPoint::eGraphics
                                ? session.graphics_pipeline
                                : session.compute_pipeline;
     if (bound_pipeline != pipeline) {
-        session.primary.bindPipeline(bind_point, pipeline);
+        cmdbuf.bindPipeline(bind_point, pipeline);
         bound_pipeline = pipeline;
     }
 }
+
+template void Scheduler::BeginRendering(vk::CommandBuffer&, const RenderState&);
+template void Scheduler::BeginRendering(CommandStream::Writer&, const RenderState&);
+template void Scheduler::EndRendering(vk::CommandBuffer&);
+template void Scheduler::EndRendering(CommandStream::Writer&);
+template void Scheduler::BindPipeline(vk::CommandBuffer&, vk::PipelineBindPoint, vk::Pipeline);
+template void Scheduler::BindPipeline(CommandStream::Writer&, vk::PipelineBindPoint,
+                                      vk::Pipeline);
 
 void Scheduler::InvalidateBoundPipelines() {
     auto& session = sessions.back();
@@ -195,6 +259,10 @@ void Scheduler::BeginSession() {
     };
     session.primary = command_pool.Commit();
     Check(session.primary.begin(begin_info));
+    if (stream) {
+        stream->Drain(DrainReason::BeginSession);
+        stream->SetTarget(session.primary);
+    }
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -213,6 +281,9 @@ void Scheduler::EndSession() {
     if (sessions.empty()) {
         return;
     }
+    if (stream) {
+        stream->Drain(DrainReason::EndSession);
+    }
 
     if (on_session) {
         on_session();
@@ -224,10 +295,16 @@ void Scheduler::EndSession() {
     }
 
     EndRendering();
+    if (stream) {
+        stream->Drain(DrainReason::EndSession);
+    }
     Check(session.primary.end());
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    if (stream) {
+        stream->Drain(DrainReason::Submit);
+    }
     VideoCore::Perf::sched_submits.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
@@ -342,6 +419,12 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
 }
 
 void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf) {
+    auto sink = cmdbuf;
+    Commit<vk::CommandBuffer>(instance, sink);
+}
+
+template <typename Cmd>
+void DynamicState::Commit(const Instance& instance, Cmd& cmdbuf) {
     if (dirty_state.viewports) {
         dirty_state.viewports = false;
         cmdbuf.setViewportWithCount(viewports);
@@ -499,6 +582,9 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
                                                       : vk::ImageAspectFlagBits::eNone);
     }
 }
+
+template void DynamicState::Commit(const Instance&, vk::CommandBuffer&);
+template void DynamicState::Commit(const Instance&, CommandStream::Writer&);
 
 
 namespace {
