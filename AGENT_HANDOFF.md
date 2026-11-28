@@ -2,6 +2,14 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0a. T1-03 session status (Nov 28, afternoon)
+
+- **T1-03.0 re-verified:** HEAD was `5e0eef5c` (the handoff-doc commit on top of `e5d0a816`); touched files clean with `core.autocrlf=true`; `build` and `release` `nhl24.exe` both `8ed3b057…`.
+- **Branch:** all T1-03 work is on `performance/t1-recorder` (from `5e0eef5c`). Do not merge back before T1-03.7 is VERIFIED.
+- **T1-03.1 spec:** `RENDERER_ARCHITECTURE.md` §T1-03 (commit `7a204c7f`). Ownership change: `DynamicState::Commit` moved to W2 (it lives in `vk_scheduler.cpp`).
+- **Launcher:** `tools\run_t1_recorder.cmd` sets `NHLPORT_T1_RECORDER=1`.
+- **In progress:** .2/.4 (W2), .3 (W3), T1-A + T1 lifetime audit (W5). Worker notes go to `build/t1_work/` (untracked).
+
 ## 0. November 28 update (read first)
 
 - **Staged build:** `release\nhl24.exe` = SHA-256 `8ed3b057…` from `5292578b`. Its `# port:` line reads `a9bf6573-dirty`.
