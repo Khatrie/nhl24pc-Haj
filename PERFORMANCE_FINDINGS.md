@@ -9,7 +9,9 @@ Always-on red-zone protection (`adb7ff53`) moved first frame from 8–10 s to ty
 | Mode | Static patching | First frame | Digest | Decision |
 |---|---:|---:|---|---|
 | Serial | Pending | Pending | Pending | Awaiting checkpoint |
-| Parallel | Pending | Pending | Pending | Awaiting checkpoint |
+| Parallel | 14,525 ms | 26.941 s | `a9b6177463170c12` | Below target; serial comparison unavailable |
+
+Session `20261128-173645` used 12 workers, decoded 308,875 functions / 33,661,620 instructions, and reported 549 red-zone functions. The owner observed a long startup and played part of a match; a full-match stability gate is still open. The file named `shad_log_serial.txt` predates this build, so no valid serial digest or patch counts exist for comparison. Pipeline warm-up took 8,473 ms (versus approximately 2,300 ms in the previous reference), and guest thread creation occurred at 24.833 s. The 14.525 s patch phase misses the 2–4 s target; phase timing and serial re-decode counts are needed before selecting an optimization.
 
 ## Baseline
 
