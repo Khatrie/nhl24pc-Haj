@@ -321,3 +321,29 @@ FPS at matched draw load (mean FPS of one-second windows):
 - No crash, hang or visual problem in 20 minutes.
 
 **Conclusion:** async readback is ready to be on by default. The next readback target is narrowing the dependency check for new readbacks and faults to the downloaded ranges.
+
+## T0-07 default and T0-08 merge A/B (November 28, 2026, build `e4705c32`, `# port:` line `805c140c-dirty`)
+
+Two long Play Now / CPU games, same config (`same`). No crashes, no `waited Ns for its data` warnings, clean exits.
+
+| Run | Switches | Min | Avg FPS | P99.9 ms | 1% / 0.1% low | > 50 ms /min | s < 55 /min | CP µs/draw | GPU-thread readback wait |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|
+| `20261128-131719` | default (async on) | 19.0 | 57.7 | 66.37 | 23.6 / 10.0 | 5.6 | 5.8 | 11.26 | 20,383 ms (≈17.9 ms/s) |
+| `20261128-133720` | `NHLPORT_READBACK_MERGE=1` | 22.3 | 57.9 | 50.24 | 24.9 / 12.2 | 4.8 | 6.6 | 10.93 | 2,218 ms (≈1.7 ms/s) |
+
+FPS by draw load (mean FPS of one-second windows; window counts in brackets):
+
+| Draws/s | Default | Merge |
+|---|---:|---:|
+| 60k–80k | 59.0 (381) | 59.4 (514) |
+| 80k–100k | 55.1 (115) | 55.4 (97) |
+| 100k–120k | 51.0 (109) | 43.8 (98) |
+| ≥ 120k | 36.8 (13) | 42.6 (12) |
+
+**Findings:**
+- **T0-07 default works.** The default run matches the earlier env-switch async run (≈19 ms/s readback wait, 100–120k bucket 48–51 FPS across the two runs). T0-07 is verified.
+- **Merge nearly removes GPU-thread readback waiting:** −89% per second. Dependency waits fell from about 45% of readbacks (≈45k, 20.8 s) to 389 (0.66 s); slot-full waits were 42. Merge counters: 121,140 attached faults, 211 hand-ons; re-downloads 1,662. Readback-attributed frames over 50 ms went from 8 to 3. The tail improved (P99.9 66.4 → 50.2 ms, 0.1% low 10.0 → 12.2 FPS).
+- **But heavy scenes got slower:** at 100k–120k draws/s merge averages 43.8 FPS against 48–51 in both async-default runs, and seconds below 55 FPS rose from 5.8 to 6.6 per minute.
+- **Likely cause (not yet proven):** almost every fault with nothing new to download now attaches to a pending readback. Its guest thread is released only when the GPU thread reaches the posted `FinalizeReadyReadbacks` command. In heavy scenes that command queues behind a long backlog (command thread at 96%), so game threads wait longer than before. Before, the GPU thread waited inline while handling the fault and released the thread at once. The GPU wait has moved to the game threads, and in heavy scenes that costs more than it saves.
+
+**Decision:** T0-08 stays off by default. Next experiment (T0-09): attach only to a slot that is still in flight, and finalize Ready slots at the start of each command (or have the completion thread wake the GPU thread at higher priority), so attached waiters are released without waiting behind the command backlog.
