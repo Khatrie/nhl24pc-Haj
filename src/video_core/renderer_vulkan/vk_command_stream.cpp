@@ -452,8 +452,11 @@ void CommandStream::Writer::pushDescriptorSetWithTemplateKHR(
     };
     const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* payload) {
         const auto& p = *PayloadAt<Payload>(payload, 0);
-        cmdbuf.pushDescriptorSetWithTemplateKHR(p.update_template, p.layout, p.set,
-                                                payload + sizeof(Payload));
+        // The cast selects the pData overload; a std::byte* would bind vulkan-hpp's
+        // `DataType const&` template, which passes the address of the pointer instead.
+        cmdbuf.pushDescriptorSetWithTemplateKHR(
+            p.update_template, p.layout, p.set,
+            static_cast<const void*>(payload + sizeof(Payload)));
     };
     std::byte* dst =
         stream.Reserve(PacketType::PushDescriptorSetWithTemplate, fn, sizeof(Payload) + size);
