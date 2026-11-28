@@ -277,3 +277,47 @@ Build `64dfde29c-dirty` (staged SHA-256 `f982164d…`; A+B on by default in both
 **Follow-up (T0-06):**
 - Writes that bypass page protection now resolve only against the downloaded ranges (`ResolvePendingReadbacks(..., data_only = true)`). New readbacks and faults still use the whole window.
 - Built and staged (`9204b220…`). Measure it together with the next renderer checkpoint, so the owner does not need an extra session.
+
+## Long-run control (run `20261128-090847`, November 28, 2026)
+
+A Play Now / CPU-vs-CPU session of 16.5 minutes, the first run that covers far more than one 5-minute sample. Build `f8200f93-dirty` (T0-06 staged build). Only `NHLPORT_DIAG_FRAMES=1` was set, so async readback was **off**: this is a long control run. The config line is `same`. 0 markers. The game shut down cleanly (driver pipeline cache saved).
+
+| Min | Avg FPS | P50 / P99 / P99.9 ms | 1% low | > 50 ms | s < 55 | s < 45 | CP µs/draw | Readback wait |
+|---:|---:|---|---:|---:|---:|---:|---:|---|
+| 16.5 | 57.1 | 16.68 / 33.51 / 66.75 | 21.7 | 121 (7.3/min) | 122 (7.4/min) | 60 | 11.36 | 42,179 ms (≈43 ms/s) |
+
+**Findings:**
+- **Steady play holds 60.** 842 of 992 one-second windows are ok; P95 frame time is 17.15 ms.
+- **The sustained slowdowns are draw-bound, as earlier runs found.** 18 clusters below 55 FPS (122 s). Windows with 80k–100k draws/s average 48.8 FPS, and windows with 100k–120k average 38.6 FPS, with the command thread at 88–91%. Draws have the strongest correlation with FPS (r = −0.44). CP µs/draw (11.36) is inside the known 11.2–11.8 band. This supports T1 (cut command-thread cost per draw) as the main lever.
+- **The worst single spikes are texture streaming at arena load (88–102 s):** 450 ms and 417 ms frames dominated by `vmaCreateImage`, expand guest copy and refresh guest copy. Across the frames over 50 ms, texture streaming is the leading heuristic cause (60 of 121).
+- **The shader and pipeline cache is warm.** Total compile time is 536 ms. One 300 ms hitch at 1013.6 s is a first-use pipeline compile near the end of the game.
+- **Readback wait per second matches the short control** (≈43 against ≈46 ms/s), so the earlier 4-minute numbers were representative.
+- **Per-minute rates match the short runs** (> 50 ms frames 7.3/min against roughly 10–13/min; seconds below 55 FPS 7.4/min against 5–9/min). Short runs over-weight the arena load, so long runs are the better baseline from now on.
+- `SDL_joystick` sits near 100% CPU in the seconds it is sampled (17 s in this run; also seen in `20261127-185226`). It is 2% over the whole session, so it is not a cause of the slowdowns. Worth checking later as idle-spin waste.
+
+### Long A/B: async readback (run `20261128-093115`, `NHLPORT_ASYNC_READBACK=1`)
+
+Same build and config as the long control above; 19.5 min, clean exit, no errors in the readback log.
+
+| Run | Min | Avg FPS | P99.9 ms | 1% low | > 50 ms /min | s < 55 /min | CP µs/draw | Readback wait |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `20261128-090847` control | 16.5 | 57.1 | 66.75 | 21.7 | 7.3 | 7.4 | 11.36 | ≈43 ms/s |
+| `20261128-093115` async | 19.5 | 57.3 | 50.42 | 24.1 | 5.4 | 7.7 | 10.72 | ≈19 ms/s |
+
+FPS at matched draw load (mean FPS of one-second windows):
+
+| Draws/s | Control | Async |
+|---|---:|---:|
+| 60k–80k | 58.7 | 59.3 |
+| 80k–100k | 48.8 (77 s) | 53.8 (128 s) |
+| 100k–120k | 38.6 (40 s) | 48.1 (136 s) |
+
+**Findings:**
+- **Readback waiting fell by about 55% per second,** the same reduction as the short checkpoint 1 A/B. So the result holds over 20 minutes.
+- **At the same draw load, async is faster in the heavy buckets:** +5 FPS at 80k–100k draws/s and +9.5 FPS at 100k–120k. This is the first throughput gain T0 has shown. Its scene mix was heavier: 272 s at ≥ 80k draws/s against 117 s. That explains why seconds below 55 FPS did not fall and average FPS barely moved.
+- **Tail latency improved:** P99.9 went from 66.75 to 50.42 ms, 1% low from 21.7 to 24.1 FPS, and frames over 50 ms from 7.3 to 5.4 per minute. Readback-attributed frames over 50 ms went from 17 to 9.
+- **CP µs/draw 10.72 is the lowest measured,** just under the 11.2–11.8 noise band. Treat it as likely but not proven; the heavier scene mix may also play a part.
+- **T0-06 did not reduce dependency waits:** 44,969 of 99,000 async readbacks (45%) still forced one, 20.8 s in total, which is almost all of the remaining readback wait. Before T0-06 the figure was 46%. The remaining cause is that new readbacks and page faults still resolve against the whole 512 KB window.
+- No crash, hang or visual problem in 20 minutes.
+
+**Conclusion:** async readback is ready to be on by default. The next readback target is narrowing the dependency check for new readbacks and faults to the downloaded ranges.

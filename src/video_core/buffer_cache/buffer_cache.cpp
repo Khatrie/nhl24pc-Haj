@@ -85,8 +85,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 instance.GetDevice().allocateCommandBuffers(&alloc_info, &transfer_cmdbuf);
             ASSERT_MSG(alloc_result == vk::Result::eSuccess, "Failed to allocate transfer cmdbuf");
             LOG_INFO(Render, "Readbacks use the transfer queue (per-range submission waits)");
+            // Async readback is on by default; NHLPORT_ASYNC_READBACK=0 restores the blocking path.
             const char* async_env = std::getenv("NHLPORT_ASYNC_READBACK");
-            async_readbacks = async_env && async_env[0] == '1';
+            async_readbacks = !(async_env && async_env[0] == '0');
+            const char* merge_env = std::getenv("NHLPORT_READBACK_MERGE");
+            merge_readbacks = async_readbacks && merge_env && merge_env[0] == '1';
             if (async_readbacks) {
                 std::array<vk::CommandBuffer, MAX_PENDING_READBACKS> slot_cmdbufs{};
                 const vk::CommandBufferAllocateInfo slot_alloc_info = {
@@ -103,7 +106,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 }
                 readback_thread =
                     std::jthread(std::bind_front(&BufferCache::ReadbackThread, this));
-                LOG_INFO(Render, "Readback waits run off the GPU thread (NHLPORT_ASYNC_READBACK=1)");
+                LOG_INFO(Render, "Readback waits run off the GPU thread (async readback{})",
+                         merge_readbacks ? ", NHLPORT_READBACK_MERGE=1" : "");
             }
         }
     }
@@ -290,7 +294,14 @@ void BufferCache::NoteGpuWrite(VAddr device_addr, u64 size) {
 
 BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr,
                                                         u64 size, ReadbackWaiter* waiter) {
-    ResolvePendingReadbacks(device_addr, size);
+    // nhlport (NHLPORT_READBACK_MERGE): a fault-driven readback does not wait for in-flight
+    // readbacks of the same window. Their ranges are already out of gpu_modified_ranges, so the
+    // new copy only takes ranges written since; the transfer queue and the completion thread keep
+    // the two in order. The window is unprotected only by the last readback of it to finalize.
+    const bool merge_submit = waiter && async_readbacks && merge_readbacks;
+    if (!merge_submit) {
+        ResolvePendingReadbacks(device_addr, size);
+    }
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
@@ -334,6 +345,15 @@ BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAd
         }
     }
     if (total_size_bytes == 0) {
+        if (merge_submit) {
+            // Nothing new to download: the fault waits for the pending readback of its window.
+            if (PendingReadback* pending = FindCoveringReadback(arena, device_addr, size, nullptr)) {
+                pending->extra_waiters.push_back(*waiter);
+                NoteReadbackMerge(false);
+                return DownloadResult::Async;
+            }
+            ResolvePendingReadbacks(device_addr, size);
+        }
         return DownloadResult::None;
     }
     const bool async = waiter && async_readbacks;
@@ -476,7 +496,33 @@ struct AsyncReadbackStats {
     std::atomic<u32> max_depth{0};
 };
 AsyncReadbackStats async_readback_stats;
+std::atomic<u64> readback_slot_waits{0};
+std::atomic<u64> readback_merged_attach{0};
+std::atomic<u64> readback_merged_handoff{0};
 } // namespace
+
+void BufferCache::NoteReadbackMerge(bool handoff) {
+    (handoff ? readback_merged_handoff : readback_merged_attach)
+        .fetch_add(1, std::memory_order_relaxed);
+}
+
+BufferCache::PendingReadback* BufferCache::FindCoveringReadback(const Buffer* arena,
+                                                                 VAddr device_addr, u64 size,
+                                                                 const PendingReadback* exclude) {
+    PendingReadback* newest{};
+    for (auto& slot : readback_slots) {
+        if (&slot == exclude ||
+            slot.state.load(std::memory_order_acquire) == PendingReadback::State::Free ||
+            slot.arena != arena || slot.start > device_addr ||
+            slot.start + slot.size < device_addr + size) {
+            continue;
+        }
+        if (!newest || slot.signal_value > newest->signal_value) {
+            newest = &slot;
+        }
+    }
+    return newest;
+}
 
 void BufferCache::SubmitAsyncReadback(const Buffer* arena, VAddr device_addr, u64 size,
                                       std::span<const vk::BufferCopy> copies,
@@ -501,11 +547,14 @@ void BufferCache::SubmitAsyncReadback(const Buffer* arena, VAddr device_addr, u6
     if (n < 10 || n % 1000 == 0) {
         LOG_INFO(Render,
                  "async readback #{}: depth {} (max {}), dependency waits {} ({} ms), "
-                 "re-downloads {}",
+                 "re-downloads {}, slot-full waits {}, merged {} attached / {} handed on",
                  n, depth, stats.max_depth.load(std::memory_order_relaxed),
                  stats.dependency_waits.load(std::memory_order_relaxed),
                  stats.dependency_wait_ns.load(std::memory_order_relaxed) / 1000000,
-                 stats.redownloads.load(std::memory_order_relaxed));
+                 stats.redownloads.load(std::memory_order_relaxed),
+                 readback_slot_waits.load(std::memory_order_relaxed),
+                 readback_merged_attach.load(std::memory_order_relaxed),
+                 readback_merged_handoff.load(std::memory_order_relaxed));
     }
     {
         std::scoped_lock lk{readback_mutex};
@@ -523,6 +572,9 @@ BufferCache::PendingReadback& BufferCache::AcquireReadbackSlot() {
         if (!oldest || slot.signal_value < oldest->signal_value) {
             oldest = &slot;
         }
+    }
+    if (oldest->state.load(std::memory_order_acquire) == PendingReadback::State::InFlight) {
+        readback_slot_waits.fetch_add(1, std::memory_order_relaxed);
     }
     WaitReadback(*oldest);
     FinalizeReadback(*oldest);
@@ -578,6 +630,8 @@ void BufferCache::FinalizeReadyReadbacks() {
 void BufferCache::FinalizeReadback(PendingReadback& slot) {
     staging_pool.FreeDeferred(slot.download);
     const ReadbackWaiter waiter = slot.waiter;
+    const auto extra_waiters = std::move(slot.extra_waiters);
+    slot.extra_waiters.clear();
     const Buffer* arena = slot.arena;
     const VAddr start = slot.start;
     const u64 size = slot.size;
@@ -585,6 +639,17 @@ void BufferCache::FinalizeReadback(PendingReadback& slot) {
     slot.state.store(PendingReadback::State::Free, std::memory_order_relaxed);
     readbacks_ready.fetch_sub(1, std::memory_order_relaxed);
     readbacks_in_flight.fetch_sub(1, std::memory_order_release);
+    // nhlport (NHLPORT_READBACK_MERGE): this readback's data is in guest memory. If a newer one
+    // covers the window, it does the re-download and the unprotect, and releases these waiters.
+    if (merge_readbacks) {
+        if (PendingReadback* next = FindCoveringReadback(arena, start, size, &slot)) {
+            next->extra_waiters.push_back(waiter);
+            next->extra_waiters.insert(next->extra_waiters.end(), extra_waiters.begin(),
+                                       extra_waiters.end());
+            NoteReadbackMerge(true);
+            return;
+        }
+    }
     // GPU writes recorded into the window after the copy was submitted are newer than the data
     // just written back; the pages are still GPU-modified, so download those ranges as well.
     if (DownloadMemory(arena, start, size) == DownloadResult::None) {
@@ -592,10 +657,16 @@ void BufferCache::FinalizeReadback(PendingReadback& slot) {
     } else {
         async_readback_stats.redownloads.fetch_add(1, std::memory_order_relaxed);
     }
-    if (waiter.is_write) {
-        memory_tracker->MarkRegionAsCpuModified(waiter.fault_addr, waiter.fault_size);
+    const auto release = [this](const ReadbackWaiter& w) {
+        if (w.is_write) {
+            memory_tracker->MarkRegionAsCpuModified(w.fault_addr, w.fault_size);
+        }
+        w.done->release();
+    };
+    release(waiter);
+    for (const auto& w : extra_waiters) {
+        release(w);
     }
-    waiter.done->release();
 }
 
 void BufferCache::ReadbackThread(std::stop_token stoken) {

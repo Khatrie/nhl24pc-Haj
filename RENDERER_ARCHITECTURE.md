@@ -10,7 +10,7 @@ Ownership, queue boundaries and lifetime rules for the multi-threaded renderer w
 | Guest threads | Fault into `BufferCache::ReadMemory` / `InvalidateMemory`; block in `SendCommand<true>` |
 | `GpuSchedPriorityPendingOpsRunner` | Runs `DeferPriorityOperation` callbacks after a graphics tick (image downloads, screenshots); records nothing |
 | Present thread | `present_scheduler` / `flip_scheduler` |
-| `GpuReadbackCompletion` (new, T0, only with `NHLPORT_ASYNC_READBACK=1`) | Waits on the transfer semaphore and copies readback data into guest backing |
+| `GpuReadbackCompletion` (T0; on by default since T0-07, off with `NHLPORT_ASYNC_READBACK=0`) | Waits on the transfer semaphore and copies readback data into guest backing |
 
 Queue submission on every queue is serialized by the static `Vulkan::Scheduler::submit_mutex`.
 
@@ -49,7 +49,8 @@ Requires the transfer-queue readback path (default; `NHLPORT_READBACK_DRAIN=1` d
 - **Shutdown:** `~BufferCache` stops and joins the completion thread, which drains its queue first, then releases any guest thread still waiting.
 - **Measurements:**
   - `readback_wait_ns` keeps meaning "GPU command thread blocked on readbacks"; in async mode it counts dependency waits only.
-  - `async readback #N` log lines report depth, dependency waits and re-downloads.
+  - `async readback #N` log lines report depth, dependency waits, re-downloads, slot-full waits and merges.
+- **T0-08 (`NHLPORT_READBACK_MERGE=1`):** a fault-driven readback skips the up-front `ResolvePendingReadbacks` of its window. In-flight readbacks of the window have already left `gpu_modified_ranges`, so the new copy only takes newer ranges; transfer-queue order plus the FIFO completion thread keep guest writes in order. A fault with nothing new to download attaches its waiter to the newest pending readback that covers the window. When a readback finalizes while a newer pending one covers its window, it hands its waiters on and skips the re-download and unprotect; only the last one re-downloads, unprotects and releases everyone. Partial window overlaps, non-fault downloads and the `data_only` resolves (InlineData, image write-back, image-to-buffer) keep the old waits. All of it runs on the GPU thread.
 
 - **Two more resolve points,** added after the independent review (T0-04):
   - `TextureCache::DownloadImageMemory` resolves overlapping readbacks before it writes back or schedules a deferred image write-back. Its callers all run on the GPU thread.

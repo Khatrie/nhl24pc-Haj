@@ -101,7 +101,7 @@ public:
     /// patches the GPU copy when the range is GPU-modified. Returns false if not backed.
     bool InlineData(VAddr address, const void* data, u32 num_bytes);
 
-    /// nhlport (NHLPORT_ASYNC_READBACK): completes the asynchronous readbacks overlapping a range.
+    /// nhlport (async readback, on unless NHLPORT_ASYNC_READBACK=0): completes the asynchronous readbacks overlapping a range.
     /// With data_only, only readbacks whose downloaded ranges overlap count (for writes that bypass
     /// page protection); otherwise any overlap with the readback window counts. GPU thread only.
     void ResolvePendingReadbacks(VAddr device_addr, u64 size, bool data_only = false);
@@ -186,6 +186,8 @@ private:
         Vulkan::StagingBufferRef download{};
         boost::container::small_vector<vk::BufferCopy, 8> copies;
         ReadbackWaiter waiter{};
+        /// NHLPORT_READBACK_MERGE: faulting threads handed on from other readbacks of the window.
+        boost::container::small_vector<ReadbackWaiter, 4> extra_waiters;
     };
 
     void SubmitAsyncReadback(const Buffer* arena, VAddr device_addr, u64 size,
@@ -196,6 +198,10 @@ private:
     void WaitReadback(PendingReadback& slot);
     void FinalizeReadback(PendingReadback& slot);
     void FinalizeReadyReadbacks();
+    /// NHLPORT_READBACK_MERGE: another pending readback whose window covers the range, or null.
+    void NoteReadbackMerge(bool handoff);
+    PendingReadback* FindCoveringReadback(const Buffer* arena, VAddr device_addr, u64 size,
+                                          const PendingReadback* exclude);
     void ReadbackThread(std::stop_token stoken);
 
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
@@ -226,6 +232,7 @@ private:
     bool transfer_readbacks{};
     static constexpr size_t MAX_PENDING_READBACKS = 4;
     bool async_readbacks{};
+    bool merge_readbacks{};
     std::array<PendingReadback, MAX_PENDING_READBACKS> readback_slots{};
     std::atomic<u32> readbacks_in_flight{0};
     std::atomic<u32> readbacks_ready{0};
