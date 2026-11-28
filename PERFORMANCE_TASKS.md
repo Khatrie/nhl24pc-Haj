@@ -7,12 +7,13 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | ID | Task | Owner | Depends on | State | Commit | Remaining |
 |---|---|---|---|---|---|---|
 | P00 | Verify local source, executable, docs, branch | Lead | — | VERIFIED | `4ecb3fda` | — |
-| P01 | A+B default on, `=0` fallback | Lead + QA | P00 | GAMEPLAY_REQUIRED | `64dfde29` | Reviewed exact (QA); confirm in checkpoint 1 control run |
+| P01 | A+B default on, `=0` fallback | Lead + QA | P00 | VERIFIED | `64dfde29` | Exact; control run clean (11.72 µs/draw, gain within noise) |
 | T0-01 | Audit readback and fault dependencies | W1 | P00 | VERIFIED | — | Findings in `RENDERER_ARCHITECTURE.md` §T0 |
 | T0-02 | Design async readback completion | W1 | T0-01 | VERIFIED | — | — |
 | T0-03 | Implement bounded helper + sync | W1 | T0-02 | VERIFIED | `64dfde29` + review fixes | — |
 | T0-04 | Independent review, build | QA + Lead | T0-03 | VERIFIED | review fixes commit | No blockers; 2 should-fix applied; built, staged `f982164d…` |
-| T0-05 | Gameplay A/B (control vs `NHLPORT_ASYNC_READBACK=1`) | Perf | T0-04 | GAMEPLAY_REQUIRED | — | Owner runs 2 sessions (checkpoint 1) |
+| T0-05 | Gameplay A/B (control vs `NHLPORT_ASYNC_READBACK=1`) | Perf | T0-04 | VERIFIED | — | Stable; GPU-thread readback wait −54%/s; FPS/µs-per-draw within noise (`PERFORMANCE_FINDINGS.md`, checkpoint 1) |
+| T0-06 | Resolve protection-bypassing writes against downloaded ranges only | W1 | T0-05 | GAMEPLAY_REQUIRED | (this commit) | Built `9204b220…`; compare dependency waits in the next checkpoint; then decide default-on |
 | T1-01 | Inventory Vulkan recording paths | W2/W3 | P00 | VERIFIED | — | Summary in `RENDERER_ARCHITECTURE.md` §T1 |
 | T1-02 | Command-stream contracts | W2/W3 | T1-01 | READY | — | Packet set, drain points, drain counters |
 | T1-03 | Bounded stream + recorder lifecycle | W2 | T1-02 | BLOCKED (T1-02) | — | — |

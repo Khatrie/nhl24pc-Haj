@@ -240,7 +240,7 @@ bool BufferCache::InlineData(VAddr address, const void* data, u32 num_bytes) {
     if (!memory->IsValidGpuMapping(address, num_bytes) || !memory->IsValidMapping(address, num_bytes)) {
         return false;
     }
-    ResolvePendingReadbacks(address, num_bytes);
+    ResolvePendingReadbacks(address, num_bytes, true);
     if (!memory->TryWriteBacking(std::bit_cast<void*>(address), data, num_bytes)) {
         return false;
     }
@@ -546,7 +546,7 @@ void BufferCache::WaitReadback(PendingReadback& slot) {
     Diag::C::readback_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
 }
 
-void BufferCache::ResolvePendingReadbacks(VAddr device_addr, u64 size) {
+void BufferCache::ResolvePendingReadbacks(VAddr device_addr, u64 size, bool data_only) {
     if (readbacks_in_flight.load(std::memory_order_acquire) == 0) {
         return;
     }
@@ -554,6 +554,12 @@ void BufferCache::ResolvePendingReadbacks(VAddr device_addr, u64 size) {
     for (auto& slot : readback_slots) {
         if (slot.state.load(std::memory_order_acquire) == PendingReadback::State::Free ||
             slot.start >= end || slot.start + slot.size <= device_addr) {
+            continue;
+        }
+        if (data_only && std::ranges::none_of(slot.copies, [&](const vk::BufferCopy& copy) {
+                const VAddr copy_start = slot.arena->cpu_addr + copy.srcOffset;
+                return copy_start < end && copy_start + copy.size > device_addr;
+            })) {
             continue;
         }
         WaitReadback(slot);
@@ -847,7 +853,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
 }
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
-    ResolvePendingReadbacks(device_addr, size);
+    ResolvePendingReadbacks(device_addr, size, true);
     if (auto type = texture_cache.IsMeta(device_addr)) {
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;

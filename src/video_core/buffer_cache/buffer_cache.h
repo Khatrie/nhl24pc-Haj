@@ -102,8 +102,9 @@ public:
     bool InlineData(VAddr address, const void* data, u32 num_bytes);
 
     /// nhlport (NHLPORT_ASYNC_READBACK): completes the asynchronous readbacks overlapping a range.
-    /// Call before the GPU thread writes guest memory past its page protection. GPU thread only.
-    void ResolvePendingReadbacks(VAddr device_addr, u64 size);
+    /// With data_only, only readbacks whose downloaded ranges overlap count (for writes that bypass
+    /// page protection); otherwise any overlap with the readback window counts. GPU thread only.
+    void ResolvePendingReadbacks(VAddr device_addr, u64 size, bool data_only = false);
 
     /// nhlport: completes the asynchronous readbacks whose data has arrived. GPU thread only.
     void FinalizeReadbacks() {

@@ -26,7 +26,12 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 
 ### Staged build (current)
 
-`release\nhl24.exe` = `build\nhl24.exe` (SHA-256 `f982164d…`), built 6:43 PM Nov 27 from `64dfde29` plus the T0 review fixes; the review fixes were committed right after the build.
+`release\nhl24.exe` = `build\nhl24.exe` (SHA-256 `9204b220…`), built 7:00 PM Nov 27 from the T0-06 commit (narrower readback dependencies).
+- Checkpoint 1 (T0) results are in `PERFORMANCE_FINDINGS.md`: stable; GPU-thread readback waiting fell by about 54% per second; no FPS change measurable.
+
+### Staged build used for checkpoint 1
+
+`f982164d…`, built 6:43 PM Nov 27 from `64dfde29` plus the T0 review fixes; the review fixes were committed right after the build.
 - Its `# port:` line reads `64dfde29-dirty`.
 - A and B are on by default.
 - Async readback is off unless `NHLPORT_ASYNC_READBACK=1` (`tools\run_async_readback.cmd`).
@@ -83,9 +88,9 @@ All numbers come from real owner sessions, stacked in `release/user/log`. Get th
 - T1-01 (recording inventory) and S01/S02 (shader cache audit) are done; their results are in `RENDERER_ARCHITECTURE.md`.
 
 **Next:**
-1. Finish the T0 independent review fixes.
-2. Build and stage.
-3. Run checkpoint 1 with the owner: a control run with the plain launcher (`release\launcher.exe`), and an experiment with `tools\run_async_readback.cmd`.
+1. ~~Finish the T0 review fixes, build, run checkpoint 1.~~ Done; T0-06 refinement built.
+2. T1-02: command-stream contracts and drain counters (measure drains per draw before building the recorder).
+3. ~~Run checkpoint 1 with the owner: a control run with the plain launcher (`release\launcher.exe`), and an experiment with `tools\run_async_readback.cmd`.
 4. In parallel: T1-02 contracts and the S01/S02 implementation, on its own cache-bump checkpoint.
 
 ### Superseded (kept for history)

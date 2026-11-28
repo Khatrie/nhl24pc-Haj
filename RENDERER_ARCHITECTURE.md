@@ -36,7 +36,9 @@ Requires the transfer-queue readback path (default; `NHLPORT_READBACK_DRAIN=1` d
   - Other guest threads touching the window fault and queue behind it.
   - Direct GPU-thread pointer accesses fault into `DownloadMemory`.
 - **Every `DownloadMemory` first calls `ResolvePendingReadbacks`** for its range: it waits for overlapping slots to become Ready and finalizes them. Pending windows are therefore disjoint.
-- **Writes that bypass page protection call `ResolvePendingReadbacks` first,** so the copy-back cannot overwrite a newer value: `BufferCache::InlineData` and the EOP/EOS fence writes in `liverpool.cpp`.
+- **Writes that bypass page protection call `ResolvePendingReadbacks(..., data_only = true)` first,** so the copy-back cannot overwrite a newer value: `BufferCache::InlineData` and the EOP/EOS fence writes in `liverpool.cpp`.
+  - `data_only` (T0-06) waits only for readbacks whose downloaded ranges overlap the write, because the copy-back writes nothing else.
+  - New readbacks and faults still resolve against the whole window, because they change protection state.
 - **Ownership:**
   - The GPU thread owns all slot fields and the Free↔InFlight transitions, and does all memory-tracker, range-set and staging-pool mutation.
   - The completion thread only reads slot fields published under `readback_mutex` and moves InFlight→Ready.

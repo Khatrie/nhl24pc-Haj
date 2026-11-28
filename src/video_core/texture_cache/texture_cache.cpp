@@ -109,7 +109,7 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
-    buffer_cache.ResolvePendingReadbacks(image.info.guest_address, download_size);
+    buffer_cache.ResolvePendingReadbacks(image.info.guest_address, download_size, true);
     const auto download =
         runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);
     const vk::BufferImageCopy image_download = {

@@ -256,3 +256,24 @@ Compared with the first five minutes of the baseline, which cover similar conten
 - Which per-buffer step owns the 5.5 µs of buffer binding. Run 2 (profiling on, build with `84f38682`) answers this.
 - Whether `c6e0fe98` fully removes the counter regression. Run 1 (profiling off) answers this.
 - The cause of the single crash to desktop.
+
+## Checkpoint 1: T0 asynchronous readback (November 27, 2026)
+
+Build `64dfde29c-dirty` (staged SHA-256 `f982164d…`; A+B on by default in both runs). Owner sessions, Be a Pro:
+
+| Session | Switches | Min | Avg FPS | P99 ms | >50 ms | >100 ms | s < 45 | CP µs/draw | Readback wait (GPU thread) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `20261127-184747` | none (control) | 3.7 | 55.2 | 33.6 | 50 | 8 | 20 | 11.72 | 10,233 ms (≈46 ms/s) |
+| `20261127-185226` | `NHLPORT_ASYNC_READBACK=1` | 4.5 | 55.5 | 33.6 | 44 | 12 | 33 | 11.80 | 5,731 ms (≈21 ms/s) |
+
+**Findings:**
+- **Function:** about 20,000 async readbacks (≈68/s); up to 4 in flight; 132 re-downloads (0.7%); no errors, hangs or crash on exit.
+- **The GPU thread's readback waiting fell by about 54% per second of play.** In async mode the remaining wait is dependency waits.
+- **46% of async readbacks (9,239) still forced a dependency wait,** 5.6 s in total. Cause: the fence-write, `InlineData`, image write-back and image-to-buffer hooks resolved against the whole 512 KB window instead of the downloaded ranges.
+- **No measurable change in CP µs/draw, FPS or P99.** The differences are within run-to-run and scene-mix variation, and both runs were short (4–5 min).
+  - CP µs/draw is CPU time. A sleeping semaphore wait barely shows in it, so T0's effect has to show in throughput and readback-wait time instead.
+- **The control with A+B by default measured 11.72 µs/draw,** against 11.24 in the earlier A+B run and 11.40–11.54 at baseline. So A+B's earlier 2% was within noise; they stay on because they are exact.
+
+**Follow-up (T0-06):**
+- Writes that bypass page protection now resolve only against the downloaded ranges (`ResolvePendingReadbacks(..., data_only = true)`). New readbacks and faults still use the whole window.
+- Built and staged (`9204b220…`). Measure it together with the next renderer checkpoint, so the owner does not need an extra session.
