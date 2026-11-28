@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <new>
@@ -103,14 +104,28 @@ CommandStream::CommandStream()
     : ring_storage{std::make_unique<RingChunk[]>(RingSize / PacketAlign)},
       ring{ring_storage[0].bytes} {
     metrics.start = Clock::now();
-    recorder_thread = std::jthread(std::bind_front(&CommandStream::RecorderThread, this));
+    const auto env_on = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && v[0] == '1';
+    };
+    inline_mode = env_on("NHLPORT_T1_RECORDER_INLINE");
+    sync_mode = env_on("NHLPORT_T1_RECORDER_SYNC");
+    if (inline_mode || sync_mode) {
+        LOG_INFO(Render_Vulkan, "T1 recorder diagnostic mode: {}",
+                 inline_mode ? "inline (no recorder thread)" : "sync (wait after each tail)");
+    }
+    if (!inline_mode) {
+        recorder_thread = std::jthread(std::bind_front(&CommandStream::RecorderThread, this));
+    }
 }
 
 CommandStream::~CommandStream() {
     Drain(DrainReason::Shutdown);
-    recorder_thread.request_stop();
-    work_cv.notify_all();
-    recorder_thread.join();
+    if (recorder_thread.joinable()) {
+        recorder_thread.request_stop();
+        work_cv.notify_all();
+        recorder_thread.join();
+    }
 }
 
 void CommandStream::SetTarget(vk::CommandBuffer cmdbuf) {
@@ -177,6 +192,14 @@ void CommandStream::Publish() {
     if (write_pos == published_local) {
         return;
     }
+    if (inline_mode) [[unlikely]] {
+        std::scoped_lock lk{mutex};
+        packets_consumed += RecordBatch(target, consumed, write_pos);
+        published = consumed = write_pos;
+        packets_published = packets_written;
+        published_local = consumed_cache = write_pos;
+        return;
+    }
     bool wake;
     {
         std::scoped_lock lk{mutex};
@@ -201,6 +224,9 @@ void CommandStream::EndTail() {
     ASSERT_MSG(producer_thread == std::this_thread::get_id(),
                "T1 recorder: draw tail streamed from a second thread");
     Publish();
+    if (sync_mode) [[unlikely]] {
+        DrainSlow(DrainReason::CommandBuffer);
+    }
     ++metrics.draws;
     if (++total_draws % MetricsInterval == 0) {
         ReportMetrics();

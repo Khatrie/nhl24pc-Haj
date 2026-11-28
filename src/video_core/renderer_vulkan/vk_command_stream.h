@@ -250,6 +250,11 @@ private:
     } metrics;
     u64 total_draws = 0;
 
+    // nhlport (T1-03 diagnostics): NHLPORT_T1_RECORDER_INLINE=1 replays packets on the producer
+    // thread (no recorder thread); NHLPORT_T1_RECORDER_SYNC=1 waits for the recorder after each tail.
+    bool inline_mode = false;
+    bool sync_mode = false;
+
     std::jthread recorder_thread;
 };
 
