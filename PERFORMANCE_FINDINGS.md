@@ -453,7 +453,17 @@ One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorde
 - **Open item:**
   - At t ≈ 227 s a single 19.6 s frame occurred (719 draws, 219k page faults, unattributed), followed by a 5.1 s frame spent in `vmaCreateImage`. This is probably the load into the match, matching the owner's "slower startup". The baseline's worst frame was 483 ms.
   - Not yet attributed to the recorder; it needs a recorder-off control load, or the same load with `NHLPORT_T1_RECORDER_SYNC=1`.
+  - **Follow-up analysis:**
+    - During the freeze, `GpuCommandProcessor` and `GpuRecorder` used 0% CPU (the diag summary at 222 s shows no frames, 65% process CPU, all in guest jobs).
+    - `shad_log` shows `GetRenderFrame: waited 8s … 18s for the present fence` on the command thread, plus `GfxEopQueue waited 10s` and `SendCommand … waited 15s for the GPU thread`.
+    - The present fence belongs to the presentation path (present/flip scheduler), which the recorder does not touch.
+    - Most likely cause: presentation blocked (FIFO present while the window was minimized or switched away), followed by a driver memory restore (5.1 s `vmaCreateImage`). This is not a recorder deadlock: a recorder deadlock would show the recorder spinning at 100%.
+    - Pending the owner's confirmation that the window was switched away during the load.
 - **Decision:**
   - Keep the recorder (behind its switch) on `performance/t1-recorder`.
   - By the letter, T1-03.7 is not VERIFIED (µs/draw −12.1% < 15%), though the FPS, P99.9 and stability gates all pass.
-  - Before default-on or a merge back: explain the 19.6 s load stall, and make the recorder sleep sooner (the spin burns about 40% of a core on a laptop CPU).
+  - Before default-on or a merge back: explain the 19.6 s load stall.
+  - **Spin decision:** keep the 30 µs spin.
+    - It is what keeps drains (about 7% of draws) cheap: drain wait is about 1% of the command thread.
+    - Sleeping sooner would add a condition-variable wake (≥1 µs) on most of about 100k publishes/s, and turn each drain into wake-plus-backlog.
+    - Cutting the recorder's CPU needs fewer drains first (T1-03.8), then lazy wakes. T1-03.8 is therefore worth more than its drain-wait share alone suggests.

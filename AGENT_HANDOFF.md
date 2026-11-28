@@ -16,9 +16,9 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 - **Staged:** `8854aa46…` from `4984c364`.
 - **T1-03.7 run done** (`20261128-162921`); results are in `PERFORMANCE_FINDINGS.md`. FPS +4.7/+9.6/+5.7/+5.8 in the 1.5–2k/2–2.5k/2.5–3k/≥3k buckets, P99.9 50 ms, stable. µs/draw is 9.80 (−12.1%), which misses the 15% gate.
 - **Next:**
-  - (1) Attribute the 19.6 s frame at t ≈ 227 s (load into match) with a recorder-off control.
-  - (2) Shorten the recorder's idle spin. It is 58% thread CPU at only 15% busy; try about 5 µs, or sleep immediately, and re-measure µs/draw.
-  - (3) A `NHLPORT_CP_SAMPLE` profile of the prepare side, since faceoffs are still command-thread bound.
+  - (1) The 19.6 s frame at t ≈ 227 s was the command thread waiting on the **present fence** (logged 8–18 s), not the recorder. It is probably presentation blocked while the window was switched away. Waiting on the owner's confirmation.
+  - (2) Spin: keep 30 µs (see `PERFORMANCE_FINDINGS.md`). Do T1-03.8 (fewer drains) before any lazy-wake change.
+  - (3) A `NHLPORT_CP_SAMPLE` profile of the prepare side with the recorder on: `tools\run_t1_recorder_profile.cmd`, analysed with `tools/cp_profile.py` (demangle in the cloud container with `llvm-undname`). Faceoffs are still command-thread bound.
   - T1-03.8 (barrier/EndRendering packets) is low value: drains cost only about 1% of the command thread.
 - **Merge back:** do not merge into `performance/cinematic-renderer-overhaul` until the owner decides. The owner plays one long Play Now / CPU game with `tools\run_t1_recorder.cmd`. Analyse per `T1_03_HANDOFF.md` §9 (`perf_report.py --session`, draws-per-frame table vs `20261128-*`; `T1 recorder:` lines; thread CSV `GpuCommandProcessor` vs `GpuRecorder`). Acceptance: ≥15% lower command-thread µs/draw vs 11.15, FPS above ±1.5 in the ≥2k buckets, P99.9 ≤ 67 ms, no new errors or hitch categories.
 
