@@ -6,6 +6,16 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 
 | ID | Task | Owner | Depends on | State | Commit | Remaining |
 |---|---|---|---|---|---|---|
+| R-STARTUP | Parallel red-zone startup patching | Lead + workers | — | RUNNING | — | Audit, implementation, review, build and gameplay gates below; R-08 deferred |
+| R-00 | Verify branch, staged build and startup evidence | Lead | — | VERIFIED | — | Baseline `adbe8cd7`; staged T1 `8854aa46…` |
+| R-01 | Audit decode dependencies | W3 | R-00 | VERIFIED | — | Cross-function jump-table reads identified |
+| R-02 | Timing, digest and switches | W2 | R-00 | REVIEW | — | Default serial until verified |
+| R-03 | Parallel decode and analysis | W1 | R-01 | REVIEW | — | Preserve serial patch order |
+| R-04 | Independent review | QA | R-02, R-03 | VERIFIED | — | Review after implementation |
+| R-05 | Build and static checks | Lead | R-04 | REVIEW | — | Incremental build passed; matching staged hashes, strings present; clean build not performed |
+| R-06 | Gameplay and digest checkpoint | Lead | R-05 | GAMEPLAY_REQUIRED | — | Owner runs serial and parallel; preserve serial log |
+| R-07 | Default on and results | Lead | R-06 | BLOCKED | — | Only after acceptance |
+| R-08 | Disk analysis cache | — | R-07 | BLOCKED | — | Deferred to separate mandate |
 | P00 | Verify local source, executable, docs, branch | Lead | — | VERIFIED | `4ecb3fda` | — |
 | P01 | A+B default on, `=0` fallback | Lead + QA | P00 | VERIFIED | `64dfde29` | Exact; control run clean (11.72 µs/draw, gain within noise) |
 | T0-01 | Audit readback and fault dependencies | W1 | P00 | VERIFIED | — | Findings in `RENDERER_ARCHITECTURE.md` §T0 |

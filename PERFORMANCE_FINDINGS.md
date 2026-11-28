@@ -2,6 +2,15 @@
 
 Branch `performance/cinematic-renderer-overhaul`, based on `d2d799b7`. Analysis tool: `tools/perf_report.py`.
 
+## R-STARTUP: red-zone startup regression
+
+Always-on red-zone protection (`adb7ff53`) moved first frame from 8–10 s to typically 24–27 s. Static executable analysis and patching on the main thread dominates startup. Parallel analysis with serial patching is under evaluation; digest identity, matching counts, startup speed and a clean full match are required before enabling it by default. An on-disk analysis cache (R-08) is deferred.
+
+| Mode | Static patching | First frame | Digest | Decision |
+|---|---:|---:|---|---|
+| Serial | Pending | Pending | Pending | Awaiting checkpoint |
+| Parallel | Pending | Pending | Pending | Awaiting checkpoint |
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.

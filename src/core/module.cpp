@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdlib>
+
 #include <fmt/format.h>
+#define XXH_STATIC_LINKING_ONLY
+#include <xxhash.h>
 #include "common/alignment.h"
 #include "common/arch.h"
 #include "common/assert.h"
@@ -301,12 +306,59 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
     // that executes.
     if (use_static_patching) {
         const bool red_zone_protection = WindowsGuestRedZoneProtection::IsStaticPatchingEnabled();
+        const char* parallel_override = std::getenv("NHLPORT_REDZONE_PARALLEL");
+        const bool parallel = red_zone_protection && is_executable && id == 0 &&
+                              base_virtual_addr == MemoryPatcher::g_eboot_address &&
+                              parallel_override && std::string_view{parallel_override} == "1";
+        const auto patch_start = std::chrono::steady_clock::now();
         RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
             total +=
                 red_zone_protection
-                    ? PatchRedZoneMemoryInstructions(segment_addr, segment_size, function_starts)
+                    ? PatchRedZoneMemoryInstructions(segment_addr, segment_size, function_starts,
+                                                     parallel)
                     : PatchCpuInstructionsStatically(segment_addr, segment_size, function_starts);
+        }
+        const auto patch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - patch_start)
+                                  .count();
+        LOG_INFO(Core_Linker,
+                 "static patching: {} {} functions, {} instructions, {} red-zone functions, "
+                 "{} ms ({}, {} threads)",
+                 name, total.function_count, total.instruction_count, total.red_zone_function_count,
+                 patch_ms, parallel ? "parallel" : "serial", GetRedZonePatchThreadCount(parallel));
+        LOG_INFO(Core_Linker,
+                 "static patch counts: {} memory={} short_memory={} patched_memory={} "
+                 "stack_dependent={} control_flow={} unrelocatable={} indirect_red_zone={} "
+                 "cpu={} patched_cpu={} unsupported_cpu={} inplace_cpu={} "
+                 "uncovered_inplace_cpu={} uncovered_unsupported_cpu={}",
+                 name, total.memory_instruction_count, total.short_memory_instruction_count,
+                 total.patched_memory_instruction_count,
+                 total.stack_dependent_memory_instruction_count,
+                 total.control_flow_memory_instruction_count,
+                 total.unrelocatable_memory_instruction_count, total.indirect_red_zone_function_count,
+                 total.cpu_patch_instruction_count, total.patched_cpu_patch_instruction_count,
+                 total.unsupported_cpu_patch_instruction_count, total.inplace_cpu_patch_instruction_count,
+                 total.uncovered_inplace_cpu_patch_instruction_count,
+                 total.uncovered_unsupported_cpu_patch_instruction_count);
+
+        const char* digest_override = std::getenv("NHLPORT_REDZONE_DIGEST");
+        if (!digest_override || std::string_view{digest_override} != "0") {
+            const auto digest_start = std::chrono::steady_clock::now();
+            XXH3_state_t digest_state;
+            XXH3_64bits_reset(&digest_state);
+            for (const auto& [segment_addr, segment_size] : executable_segments) {
+                XXH3_64bits_update(&digest_state, reinterpret_cast<const void*>(segment_addr),
+                                   segment_size);
+            }
+            XXH3_64bits_update(&digest_state, reinterpret_cast<const void*>(trampoline_vaddr),
+                               GetPatchTrampolineUsedSize(base_virtual_addr));
+            const auto digest = XXH3_64bits_digest(&digest_state);
+            const auto digest_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - digest_start)
+                                       .count();
+            LOG_INFO(Core_Linker, "patch digest: {} {:016x}", name, digest);
+            LOG_INFO(Core_Linker, "patch digest time: {} {} ms", name, digest_ms);
         }
         if (total.function_count == 0) {
             if (!executable_segments.empty()) {

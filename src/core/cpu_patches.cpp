@@ -6,12 +6,17 @@
 #include <atomic>
 #include <bitset>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <Zydis/Zydis.h>
@@ -1175,6 +1180,8 @@ struct DecodedFunction {
     bool uses_red_zone{};
     bool has_indirect_branch{};
     bool requires_conservative_red_zone_tracking{};
+    uintptr_t first_table_read{UINTPTR_MAX};
+    uintptr_t last_table_read{};
 };
 
 struct InstructionRewrite {
@@ -1212,11 +1219,12 @@ uintptr_t GetRelativeTarget(const DecodedCodeInstruction& decoded) {
     return 0;
 }
 
-DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end) {
+DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
+                                             Common::DecoderImpl* decoder = nullptr) {
     DecodedCodeInstruction decoded{.address = address};
-    const auto status = Common::Decoder::Instance()->decodeInstruction(
-        decoded.instruction, decoded.operands.data(), reinterpret_cast<void*>(address),
-        end - address);
+    const auto status = (decoder != nullptr ? decoder : Common::Decoder::Instance())
+                            ->decodeInstruction(decoded.instruction, decoded.operands.data(),
+                                                reinterpret_cast<void*>(address), end - address);
     if (!ZYAN_SUCCESS(status)) {
         decoded.instruction.length = 0;
         return decoded;
@@ -1339,7 +1347,7 @@ bool WritesRegister(const DecodedCodeInstruction& decoded, ZydisRegister reg) {
 }
 
 std::optional<std::vector<uintptr_t>> ResolveJumpTable(
-    const DecodedFunction& function, uintptr_t branch_address, uintptr_t function_start,
+    DecodedFunction& function, uintptr_t branch_address, uintptr_t function_start,
     uintptr_t function_end, uintptr_t segment_start, uintptr_t segment_end) {
     const auto branch = function.instructions.find(branch_address);
     if (branch == function.instructions.end() ||
@@ -1546,6 +1554,10 @@ std::optional<std::vector<uintptr_t>> ResolveJumpTable(
         std::vector<uintptr_t> targets;
         for (size_t index = 0; index < limit; ++index) {
             s32 offset;
+            const uintptr_t read_address = table_address + index * sizeof(offset);
+            function.first_table_read = std::min(function.first_table_read, read_address);
+            function.last_table_read =
+                std::max(function.last_table_read, read_address + sizeof(offset));
             std::memcpy(&offset,
                         reinterpret_cast<const void*>(table_address + index * sizeof(offset)),
                         sizeof(offset));
@@ -1697,7 +1709,8 @@ bool IsIndirectTailCall(const DecodedFunction& function, uintptr_t function_star
 }
 
 DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
-                               uintptr_t segment_start, uintptr_t segment_end) {
+                               uintptr_t segment_start, uintptr_t segment_end,
+                               Common::DecoderImpl* decoder = nullptr) {
     DecodedFunction function;
     std::vector<uintptr_t> blocks{function_start};
     std::unordered_set<uintptr_t> visited;
@@ -1711,7 +1724,7 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
             while (address >= function_start && address < function_end &&
                    !visited.contains(address)) {
                 visited.insert(address);
-                auto decoded = DecodeCodeInstruction(address, function_end);
+                auto decoded = DecodeCodeInstruction(address, function_end, decoder);
                 if (decoded.instruction.length == 0) {
                     break;
                 }
@@ -1984,13 +1997,72 @@ const PatchInfo* FindMatchingPatch(const DecodedCodeInstruction& decoded) {
 
 using AddressRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
 
+unsigned GetRedZonePatchThreadCount(bool parallel) {
+    if (!parallel) {
+        return 1;
+    }
+    const unsigned count = std::thread::hardware_concurrency();
+    return std::min(12u, count > 2 ? count - 2 : 1u);
+}
+
+class RedZoneDecodePool {
+public:
+    explicit RedZoneDecodePool(unsigned count) : thread_count(count) {
+        for (unsigned i = 0; i < count; ++i) {
+            threads.emplace_back([this](std::stop_token stop) {
+                size_t seen = 0;
+                for (;;) {
+                    std::unique_lock lock{mutex};
+                    if (!condition.wait(lock, stop, [&] { return generation != seen; })) {
+                        return;
+                    }
+                    seen = generation;
+                    lock.unlock();
+                    for (;;) {
+                        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= job_count) {
+                            break;
+                        }
+                        job(index);
+                    }
+                    lock.lock();
+                    ++completed;
+                    condition.notify_all();
+                }
+            });
+        }
+    }
+    void Run(size_t count, std::function<void(size_t)> work) {
+        std::unique_lock lock{mutex};
+        job = std::move(work);
+        job_count = count;
+        next.store(0, std::memory_order_relaxed);
+        completed = 0;
+        ++generation;
+        condition.notify_all();
+        condition.wait(lock, [&] { return completed == thread_count; });
+    }
+
+private:
+    const unsigned thread_count;
+    std::mutex mutex;
+    std::condition_variable_any condition;
+    std::function<void(size_t)> job;
+    size_t job_count{};
+    std::atomic_size_t next{};
+    size_t generation{};
+    unsigned completed{};
+    std::vector<std::jthread> threads;
+};
+
 /// Applies the CPU patches to every function of the segment. If red_zone_protection is true,
 /// the red-zone accesses of those functions are protected as well. If covered_ranges is not
 /// null, it receives the sorted address ranges of the decoded instructions.
 static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_size,
                                                  std::span<const uintptr_t> function_starts,
                                                  bool red_zone_protection,
-                                                 AddressRanges* covered_ranges) {
+                                                 AddressRanges* covered_ranges,
+                                                 bool parallel = false) {
     RedZonePatchResult result{};
     auto* module = GetContainingModule(reinterpret_cast<void*>(segment_addr));
     if (module == nullptr || function_starts.empty()) {
@@ -2010,7 +2082,47 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     starts.erase(unique_end, starts.end());
 
     std::unique_lock lock{module->mutex};
+    struct DecodeSlot {
+        DecodedFunction function;
+        std::exception_ptr error;
+    };
+    std::unique_ptr<RedZoneDecodePool> pool;
+    std::vector<DecodeSlot> batch;
+    size_t batch_start = 0;
+    size_t batch_end = 0;
+    if (parallel) {
+        pool = std::make_unique<RedZoneDecodePool>(GetRedZonePatchThreadCount(true));
+    }
     for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
+        if (parallel && function_index == batch_end) {
+            batch_start = function_index;
+            batch_end = batch_start + 1;
+            constexpr size_t MaxBatchFunctions = 128;
+            constexpr uintptr_t MaxBatchCodeBytes = 64 * 1024;
+            while (batch_end < starts.size() && batch_end - batch_start < MaxBatchFunctions) {
+                const uintptr_t end =
+                    batch_end + 1 < starts.size() ? starts[batch_end + 1] : segment_end;
+                if (end - starts[batch_start] > MaxBatchCodeBytes) {
+                    break;
+                }
+                ++batch_end;
+            }
+            batch = std::vector<DecodeSlot>(batch_end - batch_start);
+            pool->Run(batch.size(), [&](size_t index) {
+                const size_t current = batch_start + index;
+                const uintptr_t end =
+                    current + 1 < starts.size() ? starts[current + 1] : segment_end;
+                try {
+                    thread_local Common::DecoderImpl decoder;
+                    auto function =
+                        DecodeFunction(starts[current], end, segment_addr, segment_end, &decoder);
+                    AnalyzeRedZoneLiveness(function);
+                    batch[index].function = std::move(function);
+                } catch (...) {
+                    batch[index].error = std::current_exception();
+                }
+            });
+        }
         const uintptr_t function_start = starts[function_index];
         const uintptr_t function_end =
             function_index + 1 < starts.size() ? starts[function_index + 1] : segment_end;
@@ -2019,9 +2131,28 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         }
 
         ++result.function_count;
-        auto function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
-        if (red_zone_protection) {
-            AnalyzeRedZoneLiveness(function);
+        DecodedFunction function;
+        if (parallel) {
+            auto& slot = batch[function_index - batch_start];
+            if (slot.error) {
+                try {
+                    std::rethrow_exception(slot.error);
+                } catch (...) {
+                    std::throw_with_nested(std::runtime_error(
+                        fmt::format("Red-zone decode failed at {:#x}", function_start)));
+                }
+            }
+            function = std::move(slot.function);
+            if (function.first_table_read < function_start &&
+                function.last_table_read > starts[batch_start]) {
+                function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+                AnalyzeRedZoneLiveness(function);
+            }
+        } else {
+            function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
+            if (red_zone_protection) {
+                AnalyzeRedZoneLiveness(function);
+            }
         }
         result.instruction_count += function.instructions.size();
         if (covered_ranges != nullptr) {
@@ -2609,8 +2740,19 @@ static void PatchUncoveredSSE4aInstructions(u64 segment_addr, const AddressRange
 }
 
 RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,
-                                                  std::span<const uintptr_t> function_starts) {
-    return PatchSegmentStatically(segment_addr, segment_size, function_starts, true, nullptr);
+                                                  std::span<const uintptr_t> function_starts,
+                                                  bool parallel) {
+    return PatchSegmentStatically(segment_addr, segment_size, function_starts, true, nullptr,
+                                  parallel);
+}
+
+u64 GetPatchTrampolineUsedSize(u64 module_addr) {
+    auto* module = GetContainingModule(reinterpret_cast<void*>(module_addr));
+    if (module == nullptr) {
+        return 0;
+    }
+    std::unique_lock lock{module->mutex};
+    return module->trampoline_gen.getSize();
 }
 
 RedZonePatchResult PatchCpuInstructionsStatically(u64 segment_addr, u64 segment_size,

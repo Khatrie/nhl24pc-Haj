@@ -82,7 +82,11 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size);
 // Windows static guest red-zone protection
 /// Keeps Windows exception dispatch outside live guest red zones at faultable memory accesses.
 RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,
-                                                  std::span<const uintptr_t> function_starts);
+                                                  std::span<const uintptr_t> function_starts,
+                                                  bool parallel = false);
+
+unsigned GetRedZonePatchThreadCount(bool parallel);
+u64 GetPatchTrampolineUsedSize(u64 module_addr);
 
 /// Applies CPU patches ahead of time to the functions listed in the EH frame search table. A patch
 /// site too short for a jump is relocated together with its neighboring instructions. Between

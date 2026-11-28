@@ -2,6 +2,13 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0s. R-STARTUP working status
+
+- Branch `performance/redzone-startup` starts at `adbe8cd7`, the requested renderer branch tip (a handoff-only commit after `5e0eef5c`). The T1 branch remains separate.
+- Staged `release\nhl24.exe` and `build\nhl24.exe` SHA-256 `b5db5143d7ede172fdf9d56992f4eb806b728f818e0de046a57e389c29e7cf2c`; generated version `adbe8cd7a-dirty`. This replaces T1 build `8854aa46…` from `4984c364`; rebuilding `performance/t1-recorder` restores it.
+- First-frame CSV confirms 8.191–10.217 s before the red-zone change and typically 24.279–26.860 s afterward; session `20261128-162921` took 21.097 s.
+- R-01 audit, R-02 instrumentation, R-03 implementation and R-04 review are complete by inspection. Jump-table reads trigger serial re-decode when they may overlap earlier functions in the batch; parallel mode is limited to the initial executable. Default remains serial pending verification. Peak memory and cross-run digest identity are unmeasured.
+- R-05: incremental Windows build and staging succeeded on Nov 28 at 17:33; matching hashes and required binary strings verified, no warnings in changed source files. The configuration log contains dependency warnings and a missing VC++ redistributable packaging warning. A clean rebuild was not performed. `NHLPORT_REDZONE_PARALLEL=1` enables the experimental path for the initial executable; `=0` is default. `NHLPORT_REDZONE_DIGEST=0` skips digesting. Next: owner serial/parallel gameplay checkpoint; preserve the serial log before the second launch. R-08 disk caching is deferred.
 ## 0r. Startup regression mandate (Nov 28, evening)
 
 - Time to first frame rose from 8–10 s to 24–27 s at `adb7ff53` (red-zone protection always on). The main thread statically analyses and patches the whole eboot on one thread at launch.
