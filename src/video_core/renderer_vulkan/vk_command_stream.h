@@ -210,6 +210,7 @@ private:
     Writer writer{*this};
 
     // Producer-local state.
+    std::thread::id producer_thread{};
     u64 write_pos = 0;
     u64 published_local = 0;
     u64 consumed_cache = 0;

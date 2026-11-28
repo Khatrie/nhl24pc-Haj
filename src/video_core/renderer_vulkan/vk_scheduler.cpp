@@ -177,9 +177,8 @@ void Scheduler::Finish() {
 }
 
 void Scheduler::Wait(u64 tick) {
-    if (stream) {
-        stream->Drain(DrainReason::Wait);
-    }
+    // nhlport (T1-03): no drain here: queued packets belong to the current tick, which is only
+    // waited on after the Flush below, and SubmitExecution drains.
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};

@@ -195,6 +195,11 @@ void CommandStream::Publish() {
 }
 
 void CommandStream::EndTail() {
+    if (producer_thread == std::thread::id{}) [[unlikely]] {
+        producer_thread = std::this_thread::get_id();
+    }
+    ASSERT_MSG(producer_thread == std::this_thread::get_id(),
+               "T1 recorder: draw tail streamed from a second thread");
     Publish();
     ++metrics.draws;
     if (++total_draws % MetricsInterval == 0) {
@@ -269,6 +274,7 @@ void CommandStream::RecorderThread(std::stop_token stoken) {
 u64 CommandStream::RecordBatch(vk::CommandBuffer cmdbuf, u64 begin, u64 end) {
     u64 pos = begin;
     u64 num_packets = 0;
+    u16 type = 0;
     try {
         while (pos != end) {
             const u64 offset = pos & RingMask;
@@ -286,6 +292,7 @@ u64 CommandStream::RecordBatch(vk::CommandBuffer cmdbuf, u64 begin, u64 end) {
             if (!valid) {
                 break;
             }
+            type = header->type;
             if (header->type != static_cast<u16>(PacketType::Wrap)) {
                 header->fn(cmdbuf, ring + offset + sizeof(PacketHeader));
             }
@@ -294,9 +301,9 @@ u64 CommandStream::RecordBatch(vk::CommandBuffer cmdbuf, u64 begin, u64 end) {
         }
     } catch (...) {
         LOG_CRITICAL(Render_Vulkan,
-                     "T1 recorder: exception while recording the packet at offset {:#x} "
+                     "T1 recorder: exception while recording packet type {} at offset {:#x} "
                      "(published {:#x}, consumed {:#x})",
-                     pos & RingMask, end, begin);
+                     type, pos & RingMask, end, begin);
         throw;
     }
     return num_packets;
