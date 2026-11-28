@@ -19,8 +19,8 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | T0-09 | (dropped) Release attached waiters sooner | — | — | REJECTED | — | Premise wrong: finished readbacks are finalized before every packet and draw |
 | T1-01 | Inventory Vulkan recording paths | W2/W3 | P00 | VERIFIED | — | Summary in `RENDERER_ARCHITECTURE.md` §T1 |
 | T1-02 | Command-stream contracts | Lead | T1-01 | VERIFIED | `64c79548` | Contract in `RENDERER_ARCHITECTURE.md`; drain counters behind `NHLPORT_T1_DRAIN_STATS=1` (`tools\\run_t1_drain_stats.cmd`); needs one short run |
-| T1-03a | Record vertex/index binds in the draw tail (split prepare/record in `BindVertexBuffers` / `BindIndexBuffer`), re-measure drains | Lead | T1-02 | GAMEPLAY_REQUIRED | (this commit) | They are 1.97 of 2.59 prepare-side uses/draw |
-| T1-03 | Bounded stream + recorder lifecycle | W2 | T1-03a | BLOCKED | — | — |
+| T1-03a | Record vertex/index binds in the draw tail (split prepare/record in `BindVertexBuffers` / `BindIndexBuffer`), re-measure drains | Lead | T1-02 | VERIFIED | `5292578b` | They are 1.97 of 2.59 prepare-side uses/draw |
+| T1-03 | Bounded stream + recorder lifecycle | W2 | T1-03a | READY | — | Drains now 6.7% of draws; stream the tail (binds, push constants/descriptors with copied payloads, dynamic state, BeginRendering, BindPipeline, draw); CommandBuffer() outside the tail drains; Flush/Finish/Wait/SubmitExecution drain first |
 | T1-04 | Migrate draw tail + scheduler drains | W2/W3 | T1-03 | BLOCKED | — | — |
 | T1-05 | Review lifetime and sync | QA | T1-04 | BLOCKED | — | — |
 | T1-06 | Build experimental T1 | Lead | T1-05, T0-05 | BLOCKED | — | — |

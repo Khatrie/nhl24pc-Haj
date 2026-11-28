@@ -391,3 +391,13 @@ FPS at equal draws per frame (one-second windows; windows in brackets):
 | Detile, image upload/copy, present | < 0.01 | Real drains |
 
 **Conclusion:** by the T1-02 decision rule, the drains are dominated by the vertex/index binds, which the contract already places in the tail. Next is T1-03a: split those two functions into prepare and record, record in the tail, then re-measure. The remaining drain sources add up to about 0.6 uses per draw before clustering, so a recorder looks viable once barriers and `EndRendering` also become packets.
+
+## T1-03a result: drains after moving the binds (run `20261128-150402`, build `5292578b`)
+
+7.1 min with `NHLPORT_T1_DRAIN_STATS=1`, 23.5M draws, no visual problems reported, clean exit. One `ResolveOverlap: Unresolvable image overlap` error in the log (texture cache, not touched by this change).
+
+- **Drained draws fell from 100% to 6.7%** (1,563,775 of 23.5M). Prepare-side uses fell from 2.59 to 0.56 per draw; tail uses rose to 4.12.
+- Remaining prepare-side sites per draw: `FlushBarriers` 0.180, dispatches (`DispatchDirect` 0.104 plus their `BindResources` 0.111, `DispatchIndirect` 0.007), `CopyBuffer` 0.067, `EndRendering` 0.067, `FillBuffer` 0.020, `InlineData`/image uploads/detile under 0.005 each. They cluster: 0.56 uses per draw drain only 6.7% of draws.
+- 11.34 µs/draw with the counters on (they add overhead), 57.0 FPS.
+
+**Conclusion:** the T1-02 decision rule is met. With the binds in the tail, a recorder thread would run without draining on about 93% of draws. T1-03 (bounded command stream and recorder lifecycle) is unblocked. Barrier flushes and `EndRendering` are the next sites to turn into packets, and dispatches can get their own tail later.
