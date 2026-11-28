@@ -2,13 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstddef>
-#include <algorithm>
-#include <atomic>
-#include <cstdlib>
 #include <cstring>
 #include <utility>
 
-#include "common/logging/log.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -32,31 +28,6 @@ union DescriptorPayload {
 };
 constexpr size_t MaxTemplateDescriptors = Shader::NUM_BUFFERS + Shader::NUM_IMAGES +
                                           Shader::NUM_SAMPLERS;
-
-// nhlport (M02, on unless NHLPORT_OPT_PUSH_SKIP=0): the last push-descriptor payload recorded
-// per bind point. A push is skipped only if the command buffer, submission tick, pipeline
-// layout, external-write epoch and payload bytes all match: then set 0 already holds exactly
-// these descriptors. Push descriptors stay bound across draws, pipeline binds and render passes
-// within a command buffer; only another write to set 0 of that bind point changes them.
-struct PushedSet {
-    VkCommandBuffer cmdbuf{};
-    u64 tick{~0ULL};
-    VkPipelineLayout layout{};
-    u64 epoch{~0ULL};
-    size_t size{};
-    alignas(DescriptorPayload) std::byte bytes[MaxTemplateDescriptors * sizeof(DescriptorPayload)];
-};
-thread_local PushedSet last_pushed[2]{};
-std::atomic<u64> push_skips{0};
-std::atomic<u64> push_total{0};
-
-bool PushSkipEnabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("NHLPORT_OPT_PUSH_SKIP");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
-}
 } // namespace
 
 void Pipeline::BuildDescriptorTemplateEntries(
@@ -113,7 +84,6 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     }
 
     alignas(DescriptorPayload) std::byte payload[MaxTemplateDescriptors * sizeof(DescriptorPayload)];
-    size_t payload_size = 0;
     bool use_template = descriptor_template && set_writes.size() == descriptor_entries.size();
     if (use_template) {
         for (size_t i = 0; i < set_writes.size(); ++i) {
@@ -126,8 +96,6 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 break;
             }
             auto* dst = payload + entry.offset;
-            payload_size = std::max<size_t>(payload_size,
-                                            entry.offset + write.descriptorCount * entry.stride);
             for (u32 j = 0; j < write.descriptorCount; ++j, dst += entry.stride) {
                 if (write.descriptorType == vk::DescriptorType::eStorageBuffer) {
                     std::memcpy(dst, &write.pBufferInfo[j], sizeof(vk::DescriptorBufferInfo));
@@ -138,39 +106,15 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         }
     }
 
-    auto& last = last_pushed[IsCompute() ? 1 : 0];
     if (uses_push_descriptors) {
         if (use_template) {
-            const auto raw_cmdbuf = static_cast<VkCommandBuffer>(cmdbuf);
-            const auto raw_layout = static_cast<VkPipelineLayout>(*pipeline_layout);
-            const u64 tick = scheduler.CurrentTick();
-            const u64 epoch = external_descriptor_epoch.load(std::memory_order_relaxed);
-            const u64 n = push_total.fetch_add(1, std::memory_order_relaxed);
-            if (PushSkipEnabled() && last.cmdbuf == raw_cmdbuf && last.tick == tick &&
-                last.layout == raw_layout && last.epoch == epoch && last.size == payload_size &&
-                std::memcmp(last.bytes, payload, payload_size) == 0) {
-                push_skips.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                cmdbuf.pushDescriptorSetWithTemplateKHR(*descriptor_template, *pipeline_layout, 0,
-                                                       payload);
-                last.cmdbuf = raw_cmdbuf;
-                last.tick = tick;
-                last.layout = raw_layout;
-                last.epoch = epoch;
-                last.size = payload_size;
-                std::memcpy(last.bytes, payload, payload_size);
-            }
-            if (n % 2000000 == 0 && n != 0) {
-                LOG_INFO(Render_Vulkan, "push descriptors: {} of {} skipped as identical",
-                         push_skips.load(std::memory_order_relaxed), n);
-            }
+            cmdbuf.pushDescriptorSetWithTemplateKHR(*descriptor_template, *pipeline_layout, 0,
+                                                   payload);
         } else {
             cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
-            last.cmdbuf = VK_NULL_HANDLE;
         }
         return;
     }
-    last.cmdbuf = VK_NULL_HANDLE;
 
     const auto desc_set = desc_heap.Commit(*desc_layout);
     if (use_template) {

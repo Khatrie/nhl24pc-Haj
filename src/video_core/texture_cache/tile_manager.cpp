@@ -25,7 +25,6 @@
 
 #include <magic_enum/magic_enum.hpp>
 #include <vk_mem_alloc.h>
-#include "video_core/renderer_vulkan/vk_common.h"
 
 namespace VideoCore {
 
@@ -266,7 +265,6 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
             .pBufferInfo = &params_buffer_info,
         },
     }};
-    ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
     const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;
@@ -359,7 +357,6 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
             .pBufferInfo = &params_buffer_info,
         },
     }};
-    ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *pl_layout, 0, set_writes);
 
     const auto dim_x = (info.guest_size / (info.num_bits / 8)) / 64;

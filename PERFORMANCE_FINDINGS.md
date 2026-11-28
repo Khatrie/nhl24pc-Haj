@@ -370,3 +370,24 @@ FPS at equal draws per frame (one-second windows; windows in brackets):
 - **M01:** `GetProgram` refills a per-stage `StageSpecialization` (new `Assign()`, same result as the constructor) instead of constructing and destroying one per draw. In the profile the constructor and destructor were 2.8% + 1.7% of slow-second samples, so expect at most about 4% CP µs/draw.
 - **M02:** a templated push-descriptor write is skipped when the command buffer, submission tick, pipeline layout, external-write epoch and payload bytes all equal the last push on that bind point. Every helper that writes set 0 or push constants bumps the epoch: blit, detile/tile, FSR, post-processing, fault buffer, ImGui. The log line `push descriptors: N of M skipped as identical` gives the hit rate. The gain depends on that rate (the driver's push cost was 5.4%).
 - **Measure:** CP µs/draw and the draws-per-frame FPS table against `20261128-131719` / `133720` (11.26 / 10.93 µs/draw).
+
+## M01/M02 and T1-02 results (November 28, 2026)
+
+**M01/M02 run `20261128-142716` (build `ceb4eef8`, 19.4 min, defaults):** 57.5 FPS, 11.15 µs/draw (the readback-default runs measured 10.93–11.26). GPU-thread readback wait was 2.55 s, which confirms merge-by-default. FPS at equal draws per frame: 54.0 / 45.5 / 38.1 / 33.4 for 1.5–2k / 2–2.5k / 2.5–3k / ≥ 3k, within about 1–2 FPS of the earlier runs. No visual problems reported.
+- **M02 is rejected and reverted.** Only 30,563 of 16,000,000 template pushes (0.19%) were identical to the previous one: the payload changes on nearly every draw. Its per-draw compare and copy cost more than that saves.
+- **M01 is kept** (exact, on by default). Its gain is not measurable at this noise level.
+
+**T1-02 drain run `20261128-144731` (`NHLPORT_T1_DRAIN_STATS=1`, 6.6 min, 20M draws):** 100% of draws were preceded by a prepare-side command-buffer use, with 2.59 prepare-side and 3.13 tail uses per draw. Prepare-side sites per draw:
+
+| Site | Uses/draw | Movable into the tail? |
+|---|---:|---|
+| `BindVertexBuffers` (bind, `vk_rasterizer.cpp:610`) | 1.000 | Yes: binding only, recorded before `FlushBarriers` |
+| `BindIndexBuffer` (`:716`) | 0.967 | Yes |
+| `Runtime::FlushBarriers` | 0.190 | Barriers can be a stream packet (accumulation stays on the prepare side) |
+| Dispatches (`DispatchDirect` + its `BindResources`) | about 0.23 | Later: give dispatches their own tail |
+| `Scheduler::EndRendering` | 0.070 | Packet |
+| `Runtime::CopyBuffer` / `FillBuffer` / `InlineData` (uploads) | 0.093 | Real drains (preparation work) |
+| `BindVertexBuffers` (`:689`) | 0.037 | Check |
+| Detile, image upload/copy, present | < 0.01 | Real drains |
+
+**Conclusion:** by the T1-02 decision rule, the drains are dominated by the vertex/index binds, which the contract already places in the tail. Next is T1-03a: split those two functions into prepare and record, record in the tail, then re-measure. The remaining drain sources add up to about 0.6 uses per draw before clustering, so a recorder looks viable once barriers and `EndRendering` also become packets.

@@ -9,7 +9,6 @@
 #include <imgui.h>
 
 #include "imgui_impl_vulkan.h"
-#include "video_core/renderer_vulkan/vk_common.h"
 
 #ifndef IM_MAX
 #define IM_MAX(A, B) (((A) >= (B)) ? (A) : (B))
@@ -559,10 +558,8 @@ static void SetupRenderState(ImDrawData& draw_data, vk::Pipeline pipeline, vk::C
         float translate[2];
         translate[0] = -1.0f - draw_data.DisplayPos.x * scale[0];
         translate[1] = -1.0f - draw_data.DisplayPos.y * scale[1];
-        ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
         cmdbuf.pushConstants(bd->pipeline_layout, vk::ShaderStageFlagBits::eVertex,
                              sizeof(float) * 0, sizeof(float) * 2, scale);
-        ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
         cmdbuf.pushConstants(bd->pipeline_layout, vk::ShaderStageFlagBits::eVertex,
                              sizeof(float) * 2, sizeof(float) * 2, translate);
     }
@@ -698,7 +695,6 @@ void RenderDrawData(ImDrawData& draw_data, vk::CommandBuffer command_buffer,
 
                 // Bind DescriptorSet with font or user texture
                 vk::DescriptorSet desc_set[1]{pcmd->GetTexID()->descriptor_set};
-                ::Vulkan::NoteExternalDescriptorWrite(); // nhlport (M02)
                 command_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
                                                   bd->pipeline_layout, 0, {desc_set}, {});
 
