@@ -275,6 +275,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         runtime.FlushBarriers();
     }
     phases.Mark(Diag::DrawPhase::Barriers);
+    scheduler.SetRecordTail(true);
 
     pipeline->BindResources(set_writes, push_data);
     phases.Mark(Diag::DrawPhase::Descriptors);
@@ -303,6 +304,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                      &pipeline->GetStage(Shader::SwStage::Fragment));
     }
     phases.Mark(Diag::DrawPhase::Record);
+    scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
 }
@@ -369,6 +371,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         runtime.FlushBarriers();
     }
     phases.Mark(Diag::DrawPhase::Barriers);
+    scheduler.SetRecordTail(true);
 
     pipeline->BindResources(set_writes, push_data);
     phases.Mark(Diag::DrawPhase::Descriptors);
@@ -405,6 +408,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         LogDrawTrace("drawind", pipeline, &pipeline->GetStage(Shader::SwStage::Fragment));
     }
     phases.Mark(Diag::DrawPhase::Record);
+    scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
 }

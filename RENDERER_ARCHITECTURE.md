@@ -99,6 +99,14 @@ Requires the transfer-queue readback path (default; `NHLPORT_READBACK_DRAIN=1` d
 - **Decision caches stay on the prepare side:** pipeline binds, dynamic-state dirty bits, `render_state`, barrier accumulation.
 - **First measure drains per draw.** A mid-draw drain removes the overlap.
 
+**T1-02 drain measurement (`NHLPORT_T1_DRAIN_STATS=1`, `tools\run_t1_drain_stats.cmd`):**
+- `Scheduler::CommandBuffer()` takes a defaulted `std::source_location`. With the switch on, each request on the GPU command thread is counted, by call site, as either *tail* (inside the streamable tail) or *prepare-side* (anywhere else).
+- `Rasterizer::Draw` / `DrawIndirect` call `scheduler.SetRecordTail(true)` after the `Barriers` phase mark and `SetRecordTail(false)` after the `Record` mark. That is exactly the slice above (push constants, push descriptors, dynamic state, `BeginRendering`, `BindPipeline`, the draw).
+- A draw counts as **drained** if any prepare-side request happened since the previous draw's tail. With an asynchronous recorder, that request would have to wait for the previous tail to finish, so the share of drained draws bounds the overlap T1 can get.
+- Every 500,000 draws `shad_log.txt` gets a `T1 drains:` line: drained share, prepare-side and tail uses per draw, and the top 15 prepare-side sites.
+- Limits: recording through a `vk::CommandBuffer` copy obtained earlier is attributed to the site that obtained it. Vertex/index binds currently sit before `FlushBarriers`, so they show up as prepare-side sites even though the contract streams them; read them out of the site list before deciding.
+- **Decision rule for T1-03:** if most draws are drained by sites that cannot move into the tail (uploads, detiling, barriers), T1 needs those moved to a pre-pass first (or T2); if the drains come from the vertex/index binds and `FlushBarriers` alone, reorder those into the tail and go ahead with the recorder.
+
 ## S: shader/pipeline cache fixes (design input from S01/S02 audit)
 
 - **S01.** Port the two hunks of HajDEO `6b08321a` in `shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp`:

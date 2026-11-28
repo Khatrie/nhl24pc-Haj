@@ -364,3 +364,9 @@ FPS at equal draws per frame (one-second windows; windows in brackets):
 - **Async readback (T0) gains about 3–6 FPS in heavy scenes** over the blocking path. That holds under this comparison too.
 - **Merge (T0-08) is FPS-neutral** (within about 1 FPS, inside run-to-run noise). It cuts GPU-thread readback wait by 89% and improves the tail (P99.9 66.4 → 50.2 ms, readback spikes 8 → 3), with no visual problems reported. **So it is now on by default**; `NHLPORT_READBACK_MERGE=0` turns it off. T0-09 is dropped.
 - `perf_report.py --session` now prints an "FPS by scene weight (draws per frame)" table. Use it for cross-run comparisons.
+
+## M01/M02 (build `ceb4eef8`, not yet measured)
+
+- **M01:** `GetProgram` refills a per-stage `StageSpecialization` (new `Assign()`, same result as the constructor) instead of constructing and destroying one per draw. In the profile the constructor and destructor were 2.8% + 1.7% of slow-second samples, so expect at most about 4% CP µs/draw.
+- **M02:** a templated push-descriptor write is skipped when the command buffer, submission tick, pipeline layout, external-write epoch and payload bytes all equal the last push on that bind point. Every helper that writes set 0 or push constants bumps the epoch: blit, detile/tile, FSR, post-processing, fault buffer, ImGui. The log line `push descriptors: N of M skipped as identical` gives the hit rate. The gain depends on that rate (the driver's push cost was 5.4%).
+- **Measure:** CP µs/draw and the draws-per-frame FPS table against `20261128-131719` / `133720` (11.26 / 10.93 µs/draw).

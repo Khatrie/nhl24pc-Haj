@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <source_location>
 
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -405,12 +406,33 @@ public:
     }
 
     /// Returns the current command buffer.
-    vk::CommandBuffer CommandBuffer() const {
+    /// nhlport (T1-02): with NHLPORT_T1_DRAIN_STATS=1 every request is counted by call site, to
+    /// measure how often a recorder thread would have to be drained (see RENDERER_ARCHITECTURE.md).
+    vk::CommandBuffer CommandBuffer(
+        std::source_location loc = std::source_location::current()) const {
+        if (drain_stats_enabled) [[unlikely]] {
+            NoteCommandBufferUse(loc);
+        }
         return sessions.back().primary;
+    }
+
+    /// nhlport (T1-02): marks the streamable tail of a draw (after its last FlushBarriers, up to
+    /// the draw call). Command-buffer requests outside it would drain a recorder thread.
+    void SetRecordTail(bool in_tail) {
+        if (drain_stats_enabled) [[unlikely]] {
+            NoteRecordTail(in_tail);
+        }
     }
 
     void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline);
     void InvalidateBoundPipelines();
+
+private:
+    static void NoteCommandBufferUse(const std::source_location& loc);
+    static void NoteRecordTail(bool in_tail);
+    bool drain_stats_enabled{};
+
+public:
 
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {

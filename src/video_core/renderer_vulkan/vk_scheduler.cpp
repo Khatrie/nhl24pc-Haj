@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <vector>
+#include <unordered_map>
+#include <string>
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -12,6 +15,7 @@
 #include "common/diag_log.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "common/logging/log.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -20,6 +24,10 @@ std::mutex Scheduler::submit_mutex;
 
 Scheduler::Scheduler(const Instance& instance)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+    if (const char* v = std::getenv("NHLPORT_T1_DRAIN_STATS"); v && v[0] == '1') {
+        drain_stats_enabled = true;
+        LOG_INFO(Render_Vulkan, "T1 drain statistics on (NHLPORT_T1_DRAIN_STATS=1)");
+    }
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
@@ -489,6 +497,80 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
         cmdbuf.setAttachmentFeedbackLoopEnableEXT(feedback_loop_enabled
                                                       ? vk::ImageAspectFlagBits::eColor
                                                       : vk::ImageAspectFlagBits::eNone);
+    }
+}
+
+
+namespace {
+// nhlport (T1-02): drain statistics. Only the thread that marks draw tails (the GPU command
+// thread) is counted; command-buffer requests from other threads are ignored.
+struct DrainStats {
+    std::thread::id owner{};
+    bool in_tail = false;
+    bool pending_drain = false;
+    u64 draws = 0;
+    u64 draws_with_drain = 0;
+    u64 prepare_uses = 0;
+    u64 tail_uses = 0;
+    std::unordered_map<std::string, u64> sites;
+};
+DrainStats drain_stats;
+
+void ReportDrainStats() {
+    auto& s = drain_stats;
+    std::vector<std::pair<std::string, u64>> top(s.sites.begin(), s.sites.end());
+    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string sites;
+    for (size_t i = 0; i < top.size() && i < 15; ++i) {
+        sites += fmt::format("\n    {:>6.3f}/draw  {}", double(top[i].second) / double(s.draws),
+                             top[i].first);
+    }
+    LOG_INFO(Render_Vulkan,
+             "T1 drains: {} draws, {} ({:.1f}%) preceded by a prepare-side command-buffer use, "
+             "{:.2f} prepare-side uses/draw, {:.2f} tail uses/draw; prepare-side sites:{}",
+             s.draws, s.draws_with_drain, 100.0 * double(s.draws_with_drain) / double(s.draws),
+             double(s.prepare_uses) / double(s.draws), double(s.tail_uses) / double(s.draws),
+             sites);
+}
+} // namespace
+
+void Scheduler::NoteCommandBufferUse(const std::source_location& loc) {
+    auto& s = drain_stats;
+    if (s.owner != std::this_thread::get_id()) {
+        return;
+    }
+    if (s.in_tail) {
+        ++s.tail_uses;
+        return;
+    }
+    ++s.prepare_uses;
+    s.pending_drain = true;
+    std::string_view file = loc.file_name();
+    if (const auto pos = file.find("src"); pos != std::string_view::npos) {
+        file.remove_prefix(pos + 4);
+    }
+    ++s.sites[fmt::format("{}:{} ({})", file, loc.line(), loc.function_name())];
+}
+
+void Scheduler::NoteRecordTail(bool in_tail) {
+    auto& s = drain_stats;
+    if (s.owner == std::thread::id{}) {
+        s.owner = std::this_thread::get_id();
+    }
+    if (s.owner != std::this_thread::get_id()) {
+        return;
+    }
+    s.in_tail = in_tail;
+    if (!in_tail) {
+        return;
+    }
+    ++s.draws;
+    if (s.pending_drain) {
+        ++s.draws_with_drain;
+        s.pending_drain = false;
+    }
+    if (s.draws % 500000 == 0) {
+        ReportDrainStats();
     }
 }
 

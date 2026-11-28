@@ -18,7 +18,7 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | T0-08 | Fault readbacks do not wait for in-flight readbacks of the same window; last to finalize unprotects (`NHLPORT_READBACK_MERGE=1`) | Lead | T0-07 | GAMEPLAY_REQUIRED (default on; `=0` off) | (this commit) | FPS-neutral at equal draws/frame; GPU readback wait −89%; one confirmation run of the default build |
 | T0-09 | (dropped) Release attached waiters sooner | — | — | REJECTED | — | Premise wrong: finished readbacks are finalized before every packet and draw |
 | T1-01 | Inventory Vulkan recording paths | W2/W3 | P00 | VERIFIED | — | Summary in `RENDERER_ARCHITECTURE.md` §T1 |
-| T1-02 | Command-stream contracts | W2/W3 | T1-01 | READY | — | Packet set, drain points, drain counters |
+| T1-02 | Command-stream contracts | Lead | T1-01 | GAMEPLAY_REQUIRED | (this commit) | Contract in `RENDERER_ARCHITECTURE.md`; drain counters behind `NHLPORT_T1_DRAIN_STATS=1` (`tools\\run_t1_drain_stats.cmd`); needs one short run |
 | T1-03 | Bounded stream + recorder lifecycle | W2 | T1-02 | BLOCKED (T1-02) | — | — |
 | T1-04 | Migrate draw tail + scheduler drains | W2/W3 | T1-03 | BLOCKED | — | — |
 | T1-05 | Review lifetime and sync | QA | T1-04 | BLOCKED | — | — |
@@ -30,10 +30,10 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | S01 | Shared-memory barrier port (HajDEO `6b08321a`) | W5 | P00 | READY | — | Audit done: applies cleanly to `ir/passes/shared_memory_barrier_pass.cpp`; changes SPIR-V → `ShaderBinaryVersion` 9→10 |
 | S02 | Pipeline identity + discard-FS preload | W5 | P00 | READY | — | Audit done (see `RENDERER_ARCHITECTURE.md` §S); `PipelineKeyVersion` 3→4, `ShaderMetaVersion` 8→9 if stable ids |
 | S03 | One combined cache version bump + build | W5 + Lead | S01, S02 | BLOCKED | — | Own checkpoint; cold- and warm-cache runs separate from renderer A/B |
-| M01 | Specialization-object reuse in `GetProgram` | any | P00 | READY | — | 7.1% incl. |
-| M02 | Skip identical push descriptors | any | P00 | READY | — | ~5.4% driver |
-| M03 | Exact texture-binding memo (generation-validated) | W4 | P00 | READY | — | `FindImage` 6.5% |
-| M04 | Batch page protection in `SynchronizeMemory` | W1 | P00 | READY | — | `VirtualProtect` 3% |
+| M01 | Specialization-object reuse in `GetProgram` | Lead | P00 | GAMEPLAY_REQUIRED | `ceb4eef8` | On by default (`NHLPORT_OPT_SPEC_REUSE=0` off); ctor+dtor were 4.5% of slow-second samples |
+| M02 | Skip identical push descriptors | Lead | P00 | GAMEPLAY_REQUIRED | `ceb4eef8` | On by default (`NHLPORT_OPT_PUSH_SKIP=0` off); log reports the skip rate; watch for missing/wrong textures |
+| M03 | Exact texture-binding memo (generation-validated) | W4 | P00 | READY | — | `FindImage` 6.5%; needs its own invalidation audit (deferred from the M01/M02 build) |
+| M04 | Batch page protection in `SynchronizeMemory` | W1 | P00 | READY | — | `VirtualProtect` 3%; lives in the memory tracker's protect path, must not miss CPU writes; own audit (deferred) |
 | X01 | Delta texture expansion | W4 | T2-01 | BLOCKED | — | — |
 | X02 | Redundant refresh on RT resize | W4 | P00 | READY | — | — |
 | X03 | Bounded image recycling | W4 | P00 | READY | — | — |
