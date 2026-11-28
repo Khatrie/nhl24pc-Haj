@@ -422,3 +422,38 @@ Full notes: `build/t1_work/W5_findings.md` (untracked).
   - Deferring a protect past the guest-memory copy loses guest writes, and deferring an unprotect makes the faulting instruction fault forever.
   - The only safe shape is per draw: clear the bits and queue protects for all buffers, flush the protects, then do all the copies.
   - The gain is uncertain because `VirtualProtect` takes one range per call. Measure calls per draw first.
+
+## T1-03.7 checkpoint: recorder thread (Nov 28, session `20261128-162921`, build `4984c364`)
+
+One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorder.cmd`), compared with `20261128-142716` (same defaults and counters, recorder off). The owner saw no flicker and no crash; cutscenes look faster; the remaining slowdowns are at faceoffs; startup feels slower.
+
+| Metric | Baseline `142716` | Recorder `162921` | Change |
+|---|---:|---:|---:|
+| Command thread µs per draw/dispatch | 11.15 | 9.80 | −12.1% |
+| FPS, 1.5–2k draws/frame | 54.0 | 58.7 | +4.7 |
+| FPS, 2–2.5k | 45.5 | 55.1 | +9.6 |
+| FPS, 2.5–3k | 38.1 | 43.8 | +5.7 |
+| FPS, ≥3k | 33.4 | 39.2 | +5.8 |
+| P99.9 frame time | 66.5 ms | 50.0 ms | −16.5 ms |
+| Seconds below 45 FPS (≥3 s clusters) | 64 s in 19.4 min | 41 s in 25.8 min | |
+| Frames over 50 ms per minute | 6.1 | 3.4 | |
+| Max frame time | 483 ms | 19,566 ms (see below) | |
+
+- **Recorder counters** (`T1 recorder:` lines) at about 100k draws/s:
+  - drains on 5.5–11% of draws, costing 9–11 ms/s of command-thread wait (about 1%);
+  - no backpressure; peak queue under 100 KiB;
+  - recorder busy (inside batches) 14–16%.
+- **Thread CSV:** `GpuRecorder` averages 58% CPU. Most of that is the 30 µs yield spin, not recording.
+- **Errors:** no new error lines; only the existing stub messages.
+- **Hitch categories:** a subset of the baseline's (texture streaming, unattributed, readback, no rendering).
+- **Reading:**
+  - The streamed tail was about 1.4 µs per draw, not the larger share the mandate estimated, which is why µs/draw fell 12%, short of the 15% gate.
+  - Overlapping that tail with the next draw's preparation still lifted FPS by 5–10 in every bucket of 1,500+ draws per frame, well outside the ±1.5 noise.
+  - Faceoff slowdowns remain command-thread bound (CP 96–98%, GPU 43–55%). That is the prepare side: about 9.8 µs per draw.
+- **Open item:**
+  - At t ≈ 227 s a single 19.6 s frame occurred (719 draws, 219k page faults, unattributed), followed by a 5.1 s frame spent in `vmaCreateImage`. This is probably the load into the match, matching the owner's "slower startup". The baseline's worst frame was 483 ms.
+  - Not yet attributed to the recorder; it needs a recorder-off control load, or the same load with `NHLPORT_T1_RECORDER_SYNC=1`.
+- **Decision:**
+  - Keep the recorder (behind its switch) on `performance/t1-recorder`.
+  - By the letter, T1-03.7 is not VERIFIED (µs/draw −12.1% < 15%), though the FPS, P99.9 and stability gates all pass.
+  - Before default-on or a merge back: explain the 19.6 s load stall, and make the recorder sleep sooner (the spin burns about 40% of a core on a laptop CPU).
