@@ -12,7 +12,7 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
   - T1-03a tail binds (`NHLPORT_T1_TAIL_BINDS=0` off).
 - **Rejected:** M02 (reverted) and T0-09.
 - **T1-02 drain stats:** `NHLPORT_T1_DRAIN_STATS=1` (`tools\run_t1_drain_stats.cmd`). After T1-03a, 6.7% of draws are drained.
-- **Next: T1-03** (bounded command stream and recorder thread). See `PERFORMANCE_TASKS.md` and `RENDERER_ARCHITECTURE.md` §T1. M03 and M04 are READY but need their own audits.
+- **Next: T1-03** (bounded command stream and recorder thread). **Execution mandate, task queue, agents and QA gates: `T1_03_HANDOFF.md`.** See also `PERFORMANCE_TASKS.md` and `RENDERER_ARCHITECTURE.md` §T1. M03 and M04 are READY but need their own audits.
 - **Comparing runs:** use the "FPS by scene weight (draws per frame)" table in `perf_report.py --session`, not the draws/s table. The owner plays one long Play Now / CPU game per checkpoint; the long baselines are the `20261128-*` runs.
 - **Builds:** double-click `tools\build_and_stage.cmd` in File Explorer only after a zoom confirms the row. Double-clicking a `.py` opens an "Open with" dialog that blocks computer use.
 
