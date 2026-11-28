@@ -2,6 +2,12 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0r. Startup regression mandate (Nov 28, evening)
+
+- Time to first frame rose from 8–10 s to 24–27 s at `adb7ff53` (red-zone protection always on). The main thread statically analyses and patches the whole eboot on one thread at launch.
+- **Mandate:** `REDZONE_STARTUP_HANDOFF.md`. It covers the parallel decode/analysis, a serial patch phase, a digest-identity gate, workers W1–W3 plus QA, and the owner checkpoint.
+- **T1 recorder work** is on `performance/t1-recorder` (not merged). Its status is in that branch's `AGENT_HANDOFF.md` §0a. The staged build `8854aa46…` comes from it.
+
 ## 0. November 28 update (read first)
 
 - **Staged build:** `release\nhl24.exe` = SHA-256 `8ed3b057…` from `5292578b`. Its `# port:` line reads `a9bf6573-dirty`.
