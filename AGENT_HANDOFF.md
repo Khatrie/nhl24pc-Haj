@@ -2,6 +2,11 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0r. Startup regression mandate (Nov 28, evening)
+
+- Time to first frame rose from 8–10 s to 24–27 s at `adb7ff53` (red-zone protection always on), not because of T1. The main thread statically analyses and patches the whole eboot on one thread at launch.
+- **Mandate:** `REDZONE_STARTUP_HANDOFF.md`. Work happens on `performance/redzone-startup`, branched from `performance/cinematic-renderer-overhaul`, not from this branch.
+
 ## 0a. T1-03 session status (Nov 28, afternoon)
 
 - **T1-03.0 re-verified:** HEAD was `5e0eef5c` (the handoff-doc commit on top of `e5d0a816`); touched files clean with `core.autocrlf=true`; `build` and `release` `nhl24.exe` both `8ed3b057…`.
