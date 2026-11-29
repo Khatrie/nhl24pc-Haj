@@ -456,6 +456,30 @@ Full notes: `build/t1_work/W5_findings.md` (untracked).
   - The only safe shape is per draw: clear the bits and queue protects for all buffers, flush the protects, then do all the copies.
   - The gain is uncertain because `VirtualProtect` takes one range per call. Measure calls per draw first.
 
+## TR-08 checkpoint 2: P1 switches (Nov 29, build `b5ceb019` from `0c84536a`)
+
+Three runs, recorder on, diagnostics on; owner saw no visual problems. Logs and reports in `build/tr_work/cp2-160901_161528_162420/`.
+- **Verify run `20261129-160901`** (`run_transition_p1_verify.cmd`, memo + host stream copies + verify + protect stats):
+  - Texture memo: 80M lookups, 95% hit rate in play (63% during loading), **0 verify mismatches, 0 impure re-runs, 0 stale**.
+  - Stream copies (host buffer): 48M copies, 111.6 GiB; same-tick repeats 21.4M copies / 75.6 GiB (68% of bytes), of which the tracker calls 9.5M clean; **0 repeats with changed bytes**. A same-tick reuse would remove most copy bytes, but there is still no mechanism that proves guest memory unchanged (W3: `TryWriteBacking` bypasses tracking; stream-only memory is untracked). Recorded as evidence only.
+  - Protect stats: ~35,700 protect calls per 1.15M draws+dispatches (**0.03 calls/draw**, gate 0.5) and ~0.45 s per 11.4 s (≈3.9% of the command thread), mostly re-protects of many pages per call. **M04 batching REJECTED** (calls are already coalesced; per-draw batching cannot reduce them).
+- **A/B, standard run:** P1 on `20261129-161528` (`run_transition_p1.cmd`, 8.3 min) vs P1 off `20261129-162420` (`run_transition.cmd`, ~7 min), played back to back.
+
+| Metric | P1 off | P1 on |
+|---|---:|---:|
+| CP µs/draw, transition windows | 8.47 | 8.14 (−3.9%) |
+| CP µs/draw, whole-run busy median | 10.53 | 10.06 (−4.5%) |
+| Frames ≥ 25 ms in windows | 23.5% | 20.1% |
+| Seconds sustained < 55 FPS | 41 | 34 |
+| P99.9 | 66.9 ms | 66.4 ms |
+| GPU busy per frame (1,000–1,500 / ≥ 2,500 draws) | 6.55 / 17.48 ms | 7.14 / 18.32 ms |
+
+GPU busy rose 6–10% in every draw bucket with P1 on: the host-memory stream buffer makes the GPU read constants/vertices over PCIe. Heavy frames are already near the 16.7 ms GPU budget, so P1-B would move the limit to the GPU as the command thread speeds up.
+
+**Decision (TR-09):** texture memo on by default (`782c8915`; `NHLPORT_OPT_TEX_MEMO=0` disables). `NHLPORT_OPT_STREAM_COPY` stays opt-in (not accepted). Protect batching rejected; `NHLPORT_OPT_PROTECT_STATS` stays as an opt-in diagnostic. The P99.9 of both runs (≈66 ms) is above checkpoint 1's 50.3 ms with the same settings, so P99.9 run-to-run noise is large; use µs/draw and window shares.
+
+**Remaining gap:** 8.14 → ≤ 7.5 µs/draw in windows (≈8%). P2-D (refresh, 4.6%) and P2-F (barrier tracking, ~2–4%) are running; pipeline lookup (`GetGraphicsPipeline` 10.2%) is the escalation item and needs owner approval.
+
 ## TR-05 checkpoint 1: camera transitions with the recorder (Nov 29, build `cd8f0ffd` from `6f8eb0ed`)
 
 Standard run `20261129-152925` (`tools\run_transition.cmd`: recorder on, diagnostics on, 10.1 min) against baseline `20261129-132854` (build `2c32a69d`, recorder off). Profile run `20261129-154033` (`run_transition_profile.cmd`, 4 min, 97,623 samples at 500 Hz). Owner: no flicker, no crash. Reports in `build/tr_work/cp1-20261129-152925_154033/` (`compare_152925_vs_132854.txt`, `transitions_152925.txt`, `profile_154033.md`).
