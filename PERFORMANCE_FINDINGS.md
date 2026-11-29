@@ -25,6 +25,8 @@ Direct construction of parallel decode records was independently reviewed and me
 
 Follow-up experiments (Nov 29): doubling batch limits gave 9,288 ms (4,902 decode / 4,379 apply), deferred parallel record cleanup 9,330 ms (5,619 / 3,655), and map insertion hints 8,844 / 9,081 ms. All checked digests and counts matched; none showed a reliable total improvement over the 8,898 ms result, so all were dropped. One-second private-memory samples through the digest were 1,588 MiB serial and 1,558 MiB larger-batch parallel; these whole-process samples are not a bound on extra memory or transient peaks.
 
+Compact no-effect functions: workers retain full records through control-flow analysis, then retain instruction count, jump-table read bounds and an exact function-byte snapshot only when no red-zone or possible CPU patch applies. Changed code or earlier table dependencies trigger serial re-decode. On the same build serial patching was 17,741 ms; three parallel runs were 6,781 / 6,526 / 6,501 ms (last decode 5,830 ms, apply 664 ms), all with digest `a9b6177463170c12` and identical counts; 303,853 functions compacted. Independent source review found no blocker. One-second sampled whole-process private peak through patching was 1,588.5 MiB, not an extra-memory bound. Speed, full-match and memory gates remain open.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.

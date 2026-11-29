@@ -2121,6 +2121,9 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     struct DecodeSlot {
         DecodedFunction function;
         std::exception_ptr error;
+        std::vector<u8> original_code;
+        size_t instruction_count{};
+        bool compact{};
     };
     std::unique_ptr<RedZoneDecodePool> pool;
     std::vector<DecodeSlot> batch;
@@ -2128,6 +2131,7 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     size_t batch_end = 0;
     size_t batch_count = 0;
     size_t redecoded_count = 0;
+    size_t compacted_count = 0;
     std::chrono::steady_clock::duration decode_time{};
     std::chrono::steady_clock::duration apply_time{};
     std::chrono::steady_clock::time_point apply_start{};
@@ -2163,7 +2167,29 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                     auto function =
                         DecodeFunction(starts[current], end, segment_addr, segment_end, &decoder);
                     AnalyzeRedZoneLiveness(function);
-                    batch[index].function = std::move(function);
+                    auto& slot = batch[index];
+                    const bool no_patch_candidates =
+                        !function.uses_red_zone && red_zone_protection &&
+                        covered_ranges == nullptr && end - starts[current] <= MaxBatchCodeBytes &&
+                        std::ranges::none_of(function.instructions, [](const auto& entry) {
+                            const auto& decoded = entry.second;
+                            const auto patches = Patches.find(decoded.instruction.mnemonic);
+                            return patches != Patches.end() &&
+                                   std::ranges::any_of(patches->second, [&](const auto& patch) {
+                                       return patch.filter != FilterTcbAccess ||
+                                              patch.filter(decoded.operands.data());
+                                   });
+                        });
+                    if (no_patch_candidates) {
+                        const auto* code = reinterpret_cast<const u8*>(starts[current]);
+                        slot.original_code.assign(code, code + (end - starts[current]));
+                        slot.instruction_count = function.instructions.size();
+                        slot.compact = true;
+                        slot.function.first_table_read = function.first_table_read;
+                        slot.function.last_table_read = function.last_table_read;
+                    } else {
+                        slot.function = std::move(function);
+                    }
                 } catch (...) {
                     batch[index].error = std::current_exception();
                 }
@@ -2191,11 +2217,20 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 }
             }
             function = std::move(slot.function);
-            if (function.first_table_read < function_start &&
-                function.last_table_read > starts[batch_start]) {
+            const bool table_changed = function.first_table_read < function_start &&
+                                       function.last_table_read > starts[batch_start];
+            const bool code_changed =
+                slot.compact && std::memcmp(slot.original_code.data(),
+                                            reinterpret_cast<const void*>(function_start),
+                                            slot.original_code.size()) != 0;
+            if (table_changed || code_changed) {
                 ++redecoded_count;
                 function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
                 AnalyzeRedZoneLiveness(function);
+            } else if (slot.compact) {
+                ++compacted_count;
+                result.instruction_count += slot.instruction_count;
+                continue;
             }
         } else {
             function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
@@ -2737,11 +2772,11 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         apply_time += std::chrono::steady_clock::now() - apply_start;
         LOG_INFO(Core_Linker,
                  "red-zone phases: segment {:#x}, decode {} ms, apply {} ms, {} batches, "
-                 "{} serial re-decodes",
+                 "{} serial re-decodes, {} compact functions",
                  segment_addr,
                  std::chrono::duration_cast<std::chrono::milliseconds>(decode_time).count(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(apply_time).count(),
-                 batch_count, redecoded_count);
+                 batch_count, redecoded_count, compacted_count);
     }
     return result;
 }
