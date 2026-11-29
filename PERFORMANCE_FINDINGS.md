@@ -8,10 +8,12 @@ Always-on red-zone protection (`adb7ff53`) moved first frame from 8–10 s to ty
 
 | Mode | Static patching | First frame | Digest | Decision |
 |---|---:|---:|---|---|
-| Serial | Pending | Pending | Pending | Awaiting checkpoint |
-| Parallel | 14,525 ms | 26.941 s | `a9b6177463170c12` | Below target; serial comparison unavailable |
+| Serial | 18,805 ms | 41.433 s | `a9b6177463170c12` | Automated startup, session `20261129-030139` |
+| Parallel | 12,405 ms | 58.834 s | `a9b6177463170c12` | Automated startup, session `20261129-030238`; misses speed gate |
 
 Session `20261128-173645` used 12 workers, decoded 308,875 functions / 33,661,620 instructions, and reported 549 red-zone functions. The owner observed a long startup and played part of a match; a full-match stability gate is still open. The file named `shad_log_serial.txt` predates this build, so no valid serial digest or patch counts exist for comparison. Pipeline warm-up took 8,473 ms (versus approximately 2,300 ms in the previous reference), and guest thread creation occurred at 24.833 s. The 14.525 s patch phase misses the 2–4 s target; phase timing and serial re-decode counts are needed before selecting an optimization.
+
+Paired automated runs on November 29 used the same staged binary and produced identical digest and all 16 patch counts. Parallel is 66.0% of serial time, not the required 25%. Batch timing: 5,888 ms decode, 6,506 ms serial apply, 3,219 batches, zero serial re-decodes. Pipeline warm-up varied from 4,535 ms (serial) to 27,342 ms (parallel); the 41.433 s / 58.834 s first frames were also affected by the automated hidden launches and are not comparable gameplay startup benchmarks. A first detached attempt blocked on inherited console output; redirecting output fixed it. Default stays serial; full-match verification and memory measurement remain open.
 
 ## Baseline
 
