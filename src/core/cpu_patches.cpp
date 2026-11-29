@@ -1163,6 +1163,8 @@ struct DecodedCodeInstruction {
     uintptr_t address{};
     ZydisDecodedInstruction instruction{};
     std::array<ZydisDecodedOperand, ZYDIS_MAX_OPERAND_COUNT> operands{};
+    std::array<u8, ZYDIS_MAX_INSTRUCTION_LENGTH> original_bytes{};
+    bool has_original_bytes{};
     RedZoneMask red_zone_use{};
     RedZoneMask red_zone_def{};
     RedZoneMask red_zone_live{};
@@ -1230,6 +1232,11 @@ DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
     if (!ZYAN_SUCCESS(status)) {
         decoded.instruction.length = 0;
         return decoded;
+    }
+    if (decoder != nullptr) {
+        std::memcpy(decoded.original_bytes.data(), reinterpret_cast<const void*>(address),
+                    decoded.instruction.length);
+        decoded.has_original_bytes = true;
     }
 
     for (u8 index = 0; index < decoded.instruction.operand_count; ++index) {
@@ -2189,7 +2196,12 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         // the relocation pass below.
         for (auto& [address, decoded] : function.instructions) {
             const PatchInfo* matching_patch = FindMatchingPatch(decoded);
-            const auto [patched, _] = TryPatch(reinterpret_cast<u8*>(address), module);
+            const bool unchanged_unmatched =
+                parallel && matching_patch == nullptr && decoded.has_original_bytes &&
+                std::memcmp(decoded.original_bytes.data(), reinterpret_cast<const void*>(address),
+                            decoded.instruction.length) == 0;
+            const bool patched =
+                !unchanged_unmatched && TryPatch(reinterpret_cast<u8*>(address), module).first;
             result.inplace_cpu_patch_instruction_count += patched;
             if (IsInPlaceMemoryPatch(decoded.instruction.mnemonic)) {
                 const RedZoneMask red_zone_live = decoded.red_zone_live;

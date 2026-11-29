@@ -15,6 +15,10 @@ Session `20261128-173645` used 12 workers, decoded 308,875 functions / 33,661,62
 
 Paired automated runs on November 29 used the same staged binary and produced identical digest and all 16 patch counts. Parallel is 66.0% of serial time, not the required 25%. Batch timing: 5,888 ms decode, 6,506 ms serial apply, 3,219 batches, zero serial re-decodes. Pipeline warm-up varied from 4,535 ms (serial) to 27,342 ms (parallel); the 41.433 s / 58.834 s first frames were also affected by the automated hidden launches and are not comparable gameplay startup benchmarks. A first detached attempt blocked on inherited console output; redirecting output fixed it. Default stays serial; full-match verification and memory measurement remain open.
 
+Three additional parallel startup runs (`20261129-031216`, `031249`, `031317`) measured patching at 13,775 / 14,182 / 14,200 ms; decode 6,423 / 6,634 / 6,593 ms; apply 7,337 / 7,521 / 7,602 ms. All three had 3,219 batches, zero re-decodes, identical counts and digest `a9b6177463170c12`. Pipeline warm-up was 6,075 / 2,583 / 2,459 ms. The first two were stopped after patching before a first-frame CSV record; the third first frame was 26.008 s. These are hidden automated launches, not gameplay validation.
+
+Byte-validated skip of redundant `TryPatch` decoding: paired run `20261129-031933` / `032006` measured serial 17,248 ms and parallel 10,113 ms (decode 6,607 ms, apply 3,498 ms). All counts and digest `a9b6177463170c12` match. Previous parallel apply was 7,337–7,602 ms; total remains above the 25% speed gate. This is a single paired run, and gameplay and memory gates remain open.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.
