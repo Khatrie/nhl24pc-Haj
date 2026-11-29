@@ -12,11 +12,11 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | TR-02 | `perf_report.py --transitions` | W1 | TR-00 | VERIFIED | `2af11440` | Baseline report in `build/tr_work/baseline-20261129-132854/transitions_report.txt`; finds 14 windows (plan said 24), see findings |
 | TR-03 | `tools\run_transition.cmd`, `run_transition_profile.cmd` | W1/Lead | TR-01 | VERIFIED | `6f8eb0ed` | Both set `NHLPORT_DIAG=1` (diagnostics are off by default) |
 | TR-04 | Build, stage, static checks | Lead | TR-01..03, QA-0 | VERIFIED | `6f8eb0ed` | `nhl24.exe` `cd8f0ffd…` staged; hashes match; strings present; no compiler warnings |
-| TR-05 | Owner checkpoint 1 (standard run + 5-min profile) | Owner + Perf | TR-04 | GAMEPLAY_REQUIRED | — | Owner asked Nov 29 |
-| TR-06 | Rank P1 from TR-05 profile | Lead | TR-05 | READY | — | |
-| P1-A | Texture-binding memo (`NHLPORT_OPT_TEX_MEMO`, `_VERIFY`) | W2 | TR-06 | READY | — | |
-| P1-B | Stream-buffer copy (`NHLPORT_OPT_STREAM_COPY`) | W3 | TR-06 | READY | — | |
-| P1-C | Page-protection batching (measure first) | W5 | TR-06 | READY | — | |
+| TR-05 | Owner checkpoint 1 (standard run + 5-min profile) | Owner + Perf | TR-04 | VERIFIED | — | Runs `20261129-152925` / `154033`; no flicker; results in `PERFORMANCE_FINDINGS.md` |
+| TR-06 | Rank P1 from TR-05 profile | Lead | TR-05 | VERIFIED | — | P1-B, P1-A, P1-C; pipeline lookup 10.2% needs owner approval (escalation) |
+| P1-A | Texture-binding memo (`NHLPORT_OPT_TEX_MEMO`, `_VERIFY`) | W2 | TR-06 | RUNNING | — | |
+| P1-B | Stream-buffer copy (`NHLPORT_OPT_STREAM_COPY`) | W3 | TR-06 | RUNNING | — | |
+| P1-C | Page-protection batching (measure first) | W5 | TR-06 | RUNNING | — | |
 | P2-D | Heavy-frame refresh off the command thread (`NHLPORT_T2_COPY_WORKER`) | W4 | TR-08, P1-A | READY | — | |
 | P2-E | Overlap-lookup cost (measure first) | W2 | TR-08 | READY | — | |
 | TR-07..11 | Builds, checkpoints 2–3, QA-F, handoff | Lead / Owner / QA | per plan §4 | READY | — | |

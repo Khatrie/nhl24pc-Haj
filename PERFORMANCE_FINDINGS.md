@@ -456,6 +456,35 @@ Full notes: `build/t1_work/W5_findings.md` (untracked).
   - The only safe shape is per draw: clear the bits and queue protects for all buffers, flush the protects, then do all the copies.
   - The gain is uncertain because `VirtualProtect` takes one range per call. Measure calls per draw first.
 
+## TR-05 checkpoint 1: camera transitions with the recorder (Nov 29, build `cd8f0ffd` from `6f8eb0ed`)
+
+Standard run `20261129-152925` (`tools\run_transition.cmd`: recorder on, diagnostics on, 10.1 min) against baseline `20261129-132854` (build `2c32a69d`, recorder off). Profile run `20261129-154033` (`run_transition_profile.cmd`, 4 min, 97,623 samples at 500 Hz). Owner: no flicker, no crash. Reports in `build/tr_work/cp1-20261129-152925_154033/` (`compare_152925_vs_132854.txt`, `transitions_152925.txt`, `profile_154033.md`).
+
+| Metric | Baseline 132854 | Recorder 152925 |
+|---|---:|---:|
+| P99.9 frame time | 66.8 ms | 50.3 ms (gate ≤ 50) |
+| Frames > 50 ms | 63 | 47 |
+| Seconds sustained < 45 FPS | 37 | 19 |
+| Transition windows (`--transitions`) | 14, 105 s, mean 47.9 FPS | 14, 98 s, mean 50.1 FPS |
+| Frames ≥ 25 ms inside windows | 22.7% | 18.1% (gate < 2%) |
+| CP µs/draw in windows | 9.84 | 8.64 (gate ≤ 7.5) |
+| CP µs/draw, whole-run median busy second | 11.62 | 10.69 |
+| CP % of a core in windows / normal | 91.4 / 80.5 | 89.4 / 73.6 |
+| GpuRecorder % of a core in windows | — | 74.2 |
+
+The scene mixes differ (heavy frames ~3,600 → ~4,000 draws), so treat window means as indicative. The µs/draw gap to the gate is about 13%.
+
+**Profile, slow seconds (< 55 FPS), command thread, recorder on (13,547 samples), inclusive:**
+- `ObtainBuffer` 21.5%, of which `CopySparseMemory` 12.9% (memcpy is 78% of VCRUNTIME self time).
+- `BindTextures` 16.2%: `FindImage` 6.5%, `FindTexture` 4.3%, `RefreshImage` 4.6%, `ResolveOverlap` 2.3%, `FindView` 2.0%.
+- `GetGraphicsPipeline` 10.2%: `RefreshGraphicsStages` 8.7%, `GetProgram` 8.4%, `StageSpecialization::Assign` 3.2%.
+- `SynchronizeMemory` 8.7%; `UpdatePageWatchersForRegion` 3.8%; `Protect` 3.5%.
+- Recorder hand-off: `CommandStream::Writer` 5.7%, `DrainSlow` 1.3%, `Publish` 1.2%.
+- `_Cnd_timedwait_for` under `Liverpool::Process` 6.9%: idle waiting for guest submissions, not work.
+- VMA allocate/free ~2.1%.
+
+**TR-06 decision (P1 order):** P1-B stream copy (largest, 12.9%), P1-A texture-binding memo (~10% addressable), P1-C protect stats then batching only if justified. Pipeline lookup (10.2%) is the next lever after P1 but is the escalation item "register dirty tracking for the pipeline key and `RefreshGraphicsStages`"; it needs the owner's approval before it starts.
+
 ## T1-03.7 checkpoint: recorder thread (Nov 28, session `20261128-162921`, build `4984c364`)
 
 One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorder.cmd`), compared with `20261128-142716` (same defaults and counters, recorder off). The owner saw no flicker and no crash; cutscenes look faster; the remaining slowdowns are at faceoffs; startup feels slower.
