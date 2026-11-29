@@ -10,11 +10,14 @@ Usage:
                             [--json summary.json] [--top N]
   python tools/perf_report.py LOG_DIR --list-sessions
   python tools/perf_report.py LOG_DIR --trend [--session SEL] [--out trend.md]
+  python tools/perf_report.py LOG_DIR --session SEL --transitions [--transitions-csv windows.csv]
 
 The game stacks every run into the same log files (see tools/diag_sessions.py). A report covers
 the latest run unless --session selects others (latest, all, last:N, or IDs or any unique part of
 one, such as 1531). --trend prints one row per run so builds can be tracked over many
 sessions; --compare can point at the same directory with a different --compare-session.
+--transitions appends the camera-transition window section (slow windows, 33 ms cadence, acceptance
+gates of CAMERA_TRANSITION_60FPS_PLAN.md, command-thread load and µs/draw in windows vs normal play).
 
 Standard library only. Per-frame thread CPU columns (cpu_ms, gpu_thr_ms, ...) are sampled with
 Windows thread-time granularity (15.625 ms) and are only meaningful when aggregated, so thread
@@ -593,6 +596,269 @@ def concat_sessions(frames_path, threads_path, sessions):
     return frames, threads
 
 
+# --- Camera-transition windows (--transitions; CAMERA_TRANSITION_60FPS_PLAN.md §1, §2, TR-02) ---
+
+TR_FPS = 58.0             # a second is slow when it presents fewer frames than this
+TR_MERGE_GAP_S = 2        # slow runs separated by at most this many seconds are merged
+TR_MIN_LEN_S = 2          # shortest window kept
+TR_MIN_DRAWS = 800        # median draws/frame a window needs to count as gameplay (not loading/menu)
+TR_HEAVY_MS = 25.0        # dt >= this is a missed-vsync ("33 ms") frame
+TR_GATE_33 = 2.0          # % of 33 ms frames allowed inside windows
+TR_GATE_P999 = 50.0       # whole-session P99.9 frame time gate, ms
+TR_RECORDER = "Recorder"  # substring of the T1 recorder thread name, when that build is used
+
+
+def median(values):
+    v = sorted(values)
+    return percentile(v, 50) if v else float("nan")
+
+
+def load_thread_samples(path, sid):
+    """Raw one-second samples of one run: {name: [(t_start, t_end, pct)]}. Each sample covers
+    the time since the previous sample of the same thread (the first one is taken as 1 s)."""
+    out = defaultdict(list)
+    if not path:
+        return out
+    last = {}
+    for raw in diag_sessions.iter_rows(path, [sid]):
+        name = raw.get("name") or ""
+        t = fnum(raw.get("t_s"))
+        t0 = last.get(name, t - 1.0)
+        last[name] = t
+        if t > t0:
+            out[name].append((t0, t, fnum(raw.get("cpu_pct"))))
+    return out
+
+
+def busy_seconds(samples, a, b):
+    """CPU seconds a thread spent in [a, b), sharing each sample out by time overlap."""
+    total = 0.0
+    for t0, t1, pct in samples:
+        ov = min(b, t1) - max(a, t0)
+        if ov > 0:
+            total += pct / 100.0 * ov
+    return total
+
+
+def transition_windows(frames):
+    """Per-second buckets plus the slow windows; see the definitions printed by the report."""
+    secs = defaultdict(list)
+    for r in frames:
+        secs[int(math.floor(r["t_s"]))].append(r)
+    if not secs:
+        return secs, []
+    first, last = min(secs), max(secs)
+    # The first and last seconds of a run are partial; never let them start a window.
+    slow = [t for t in range(first + 1, last) if len(secs.get(t, [])) < TR_FPS]
+    runs = []
+    for t in slow:
+        if runs and t - runs[-1][1] - 1 <= TR_MERGE_GAP_S:
+            runs[-1][1] = t
+        else:
+            runs.append([t, t])
+    windows = []
+    gameplay = lambda t: bool(secs.get(t)) and median(r["draws"] for r in secs[t]) >= TR_MIN_DRAWS
+    for a, b in runs:
+        # A loading second can be bridged onto a window by the gap merge; trim such edges.
+        while a <= b and not gameplay(a):
+            a += 1
+        while b >= a and not gameplay(b):
+            b -= 1
+        if b - a + 1 < TR_MIN_LEN_S:
+            continue
+        rows = [r for t in range(a, b + 1) for r in secs.get(t, [])]
+        if not rows or median(r["draws"] for r in rows) < TR_MIN_DRAWS:
+            continue
+        windows.append((a, b, rows))
+    return secs, windows
+
+
+def cadence(rows):
+    heavy = [r for r in rows if r["dt_ms"] >= TR_HEAVY_MS]
+    light = [r for r in rows if r["dt_ms"] < TR_HEAVY_MS]
+    gaps = defaultdict(int)
+    prev = None
+    for r in rows:
+        if r["dt_ms"] >= TR_HEAVY_MS:
+            if prev is not None and r["frame"] - prev <= 10:
+                gaps[int(r["frame"] - prev)] += 1
+            prev = r["frame"]
+    return heavy, light, gaps
+
+
+def class_medians(rows):
+    keys = ("dt_ms", "draws", "refresh_kb", "tc_overlap", "gpu_thr_ms")
+    return {k: median(r[k] for r in rows) if rows else float("nan") for k in keys}
+
+
+def transitions_session(sid, frames, samples):
+    L = []
+    secs, windows = transition_windows(frames)
+    cp = samples.get(CP_THREAD, [])
+    rec_names = [n for n in samples if TR_RECORDER in n]
+    jobs = [n for n in samples if n.startswith("Job")]
+    has_phases = sum(r.get("draw_total_cpu_ms", 0.0) for r in frames) > 0
+    in_win = set(t for a, b, _ in windows for t in range(a, b + 1))
+    first, last = (min(secs), max(secs)) if secs else (0, -1)
+    normal = [t for t in range(first + 1, last)
+              if t not in in_win and len(secs.get(t, [])) >= TR_FPS
+              and median(r["draws"] for r in secs[t]) >= TR_MIN_DRAWS]
+
+    def span_stats(spans):
+        """spans: list of (a, b_exclusive, rows). Thread load and µs/draw over the spans."""
+        length = sum(b - a for a, b, _ in spans)
+        work = sum(r["draws"] + r["dispatches"] for _, _, rows in spans for r in rows)
+        st = {"seconds": length, "draws_dispatches": work}
+        if cp and length:
+            cps = sum(busy_seconds(cp, a, b) for a, b, _ in spans)
+            st["cp_pct"] = 100.0 * cps / length
+            st["cp_us_per_draw"] = 1e6 * cps / work if work else float("nan")
+        for n in rec_names:
+            st[n] = 100.0 * sum(busy_seconds(samples[n], a, b) for a, b, _ in spans) / length if length else 0.0
+        if jobs and length:
+            st["job_pct"] = 100.0 * sum(busy_seconds(samples[n], a, b) for n in jobs
+                                        for a, b, _ in spans) / length / len(jobs)
+        if has_phases and work:
+            st["draw_phase_us"] = 1000.0 * sum(r["draw_total_cpu_ms"] for _, _, rows in spans
+                                               for r in rows) / sum(r["draws"] for _, _, rows in spans
+                                                                    for r in rows)
+        return st
+
+    L.append(f"### Session {sid}\n")
+    if not windows:
+        L.append("No slow windows.\n")
+    else:
+        L.append("| # | Start–end s | Len s | Mean FPS | Min FPS | Frames | 33 ms % | Heavy period | Light draws | Heavy draws | Heavy refresh KiB | Heavy overlap | Heavy GPU-thr ms | CP CPU | CP µs/draw |")
+        L.append("|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+    rows_csv, all_rows, all_gaps = [], [], defaultdict(int)
+    for i, (a, b, rows) in enumerate(windows, 1):
+        per = [len(secs.get(t, [])) for t in range(a, b + 1)]
+        heavy, light, gaps = cadence(rows)
+        for k, v in gaps.items():
+            all_gaps[k] += v
+        all_rows.extend(rows)
+        hm, lm = class_medians(heavy), class_medians(light)
+        period = max(gaps, key=lambda k: gaps[k]) if gaps else 0
+        share = 100.0 * gaps[period] / sum(gaps.values()) if gaps else 0.0
+        st = span_stats([(a, b + 1, rows)])
+        row = {"session": sid, "window": i, "start_s": a, "end_s": b, "len_s": b - a + 1,
+               "mean_fps": sum(per) / len(per), "min_fps": min(per), "frames": len(rows),
+               "heavy_pct": 100.0 * len(heavy) / len(rows), "heavy_period": period,
+               "heavy_period_share_pct": share,
+               "light_draws": lm["draws"], "light_dt_ms": lm["dt_ms"], "light_refresh_kb": lm["refresh_kb"],
+               "light_overlap": lm["tc_overlap"], "light_gpu_thr_ms": lm["gpu_thr_ms"],
+               "heavy_draws": hm["draws"], "heavy_dt_ms": hm["dt_ms"], "heavy_refresh_kb": hm["refresh_kb"],
+               "heavy_overlap": hm["tc_overlap"], "heavy_gpu_thr_ms": hm["gpu_thr_ms"],
+               "cp_pct": st.get("cp_pct", float("nan")), "cp_us_per_draw": st.get("cp_us_per_draw", float("nan"))}
+        rows_csv.append(row)
+        pstr = f"{period} ({share:.0f}%)" if gaps else "–"
+        L.append(f"| {i} | {a}–{b} | {b - a + 1} | {row['mean_fps']:.1f} | {row['min_fps']} | {len(rows)} |"
+                 f" {row['heavy_pct']:.0f} | {pstr} | {lm['draws']:,.0f} | {hm['draws']:,.0f} |"
+                 f" {hm['refresh_kb']:,.0f} | {hm['tc_overlap']:,.0f} | {hm['gpu_thr_ms']:.1f} |"
+                 f" {row['cp_pct']:.1f}% | {row['cp_us_per_draw']:.2f} |")
+    L.append("")
+
+    dts = sorted(r["dt_ms"] for r in frames)
+    p999 = percentile(dts, 99.9)
+    heavy, light, _ = cadence(all_rows)
+    share33 = 100.0 * len(heavy) / len(all_rows) if all_rows else 0.0
+    passing = sum(1 for r in rows_csv if r["min_fps"] >= TR_FPS)
+    win_s = sum(r["len_s"] for r in rows_csv)
+    agg = {"session": sid, "window_count": len(windows), "window_seconds": win_s, "frames_in_windows": len(all_rows),
+           "share_33ms_pct": share33, "p999_ms": p999, "windows": rows_csv}
+    L.append("**All windows:** "
+             f"{len(windows)} windows, {win_s} s, {len(all_rows):,} frames, "
+             + (f"mean FPS {len(all_rows) / win_s:.1f}, " if win_s else "")
+             + f"{share33:.1f}% of frames >= {TR_HEAVY_MS:.0f} ms.\n")
+    if all_rows:
+        L.append("| Frame class (all windows) | Frames | Median dt ms | Median draws | Median refresh KiB | Median overlap lookups | Median GPU-thr ms |")
+        L.append("|---|---:|---:|---:|---:|---:|---:|")
+        for label, cls in (("light (dt < 25 ms)", light), ("heavy (dt >= 25 ms)", heavy)):
+            m = class_medians(cls)
+            L.append(f"| {label} | {len(cls):,} | {m['dt_ms']:.2f} | {m['draws']:,.0f} | {m['refresh_kb']:,.0f} |"
+                     f" {m['tc_overlap']:,.0f} | {m['gpu_thr_ms']:.2f} |")
+        tot = sum(all_gaps.values())
+        if tot:
+            hist = ", ".join(f"{k}: {100.0 * v / tot:.0f}%" for k, v in sorted(all_gaps.items()))
+            L.append(f"\nFrames between consecutive heavy frames (all windows, gaps <= 10): {hist}."
+                     " A gap of 3 is the two-light-one-heavy cycle (about 45 FPS); 2 is light/heavy alternation (40 FPS); 1 is back-to-back 33 ms frames (30 FPS).")
+        L.append("")
+
+    L.append("**Acceptance (plan §1):**\n")
+    L.append(f"- Windows with min per-second FPS >= {TR_FPS:.0f}: {passing}/{len(windows)}"
+             " (a detected window always contains a second below the threshold, so the gate passes only when no window is detected)"
+             f" — {'PASS' if not windows else 'FAIL'}")
+    L.append(f"- 33 ms frames inside windows: {share33:.1f}% (gate < {TR_GATE_33:.0f}%)"
+             f" — {'PASS' if share33 < TR_GATE_33 else 'FAIL'}")
+    L.append(f"- Whole-session P99.9 frame time: {p999:.1f} ms (gate <= {TR_GATE_P999:.0f} ms)"
+             f" — {'PASS' if p999 <= TR_GATE_P999 else 'FAIL'}")
+    L.append("")
+
+    inside = span_stats([(a, b + 1, rows) for a, b, rows in windows])
+    outside = span_stats([(t, t + 1, secs[t]) for t in normal])
+    dips = span_stats([(t, t + 1, secs[t]) for t in sorted(in_win) if len(secs.get(t, [])) < TR_FPS])
+    agg["in_windows"], agg["normal_play"], agg["slow_seconds"] = inside, outside, dips
+    if cp:
+        L.append("**Thread load, windows vs normal play:**\n")
+        L.append(f"| Metric | Windows | Slow seconds in windows (FPS < {TR_FPS:.0f}) | Normal play |")
+        L.append("|---|---:|---:|---:|")
+        cols = (inside, dips, outside)
+        nan = float("nan")
+        def line(label, fn):
+            L.append(f"| {label} | " + " | ".join(fn(c) for c in cols) + " |")
+        line("Seconds", lambda c: f"{c['seconds']}")
+        line("Draws+dispatches per second",
+             lambda c: f"{c['draws_dispatches'] / c['seconds']:,.0f}" if c["seconds"] else "–")
+        line(f"{CP_THREAD} % of a core", lambda c: f"{c.get('cp_pct', nan):.1f}")
+        for n in rec_names:
+            line(f"{n} % of a core", lambda c, n=n: f"{c.get(n, 0.0):.1f}")
+        if jobs:
+            line(f"Guest job threads ({len(jobs)}× Job*) mean % per thread", lambda c: f"{c.get('job_pct', 0.0):.1f}")
+        line("CP µs per draw/dispatch", lambda c: f"{c.get('cp_us_per_draw', nan):.2f}")
+        if has_phases:
+            line("Draw-phase µs/draw (draw_total_cpu_ms)", lambda c: f"{c.get('draw_phase_us', nan):.2f}")
+        L.append("")
+        if not rec_names:
+            L.append(f"No thread named like *{TR_RECORDER}* in this run (recorder off or not in this build).\n")
+    else:
+        L.append("No GPU command thread samples (nhl24_threads.csv missing); thread load and µs/draw not derivable.\n")
+    if not has_phases:
+        L.append("draw_total_cpu_ms is zero in this run (NHLPORT_DIAG_DRAW_PHASES off), so only the"
+                 " thread-sample µs/draw is shown.\n")
+    return L, agg
+
+
+def transitions_report(frames_path, threads_path, sessions, csv_path=None):
+    L = ["## Camera-transition windows (--transitions)\n",
+         "Definitions: per-second FPS = frames whose t_s falls in that wall-clock second (first and last"
+         f" second of each run skipped as partial). A window is a run of seconds with FPS < {TR_FPS:.0f},"
+         f" runs separated by <= {TR_MERGE_GAP_S} s merged (the bridged seconds are counted in the window),"
+         f" kept when >= {TR_MIN_LEN_S} s long and the median draws/frame over its frames is >= {TR_MIN_DRAWS}"
+         f" (excludes loading and menus); leading/trailing seconds with median draws/frame below that are"
+         f" trimmed first. Heavy (\"33 ms\") frame: dt >= {TR_HEAVY_MS:.0f} ms; light: dt < {TR_HEAVY_MS:.0f} ms."
+         " Heavy period: most common frame-number gap between consecutive heavy frames (gaps > 10 ignored), with its"
+         " share. Thread load comes from nhl24_threads.csv: each sample covers the time since the previous sample of"
+         " that thread and is shared out to windows by time overlap. CP µs/draw = command-thread CPU seconds in the"
+         " span × 10^6 ÷ (draws + dispatches of the frames in the span). Normal play = seconds outside windows with"
+         f" FPS >= {TR_FPS:.0f} and median draws/frame >= {TR_MIN_DRAWS}. Each run is analysed separately.\n"]
+    aggs = []
+    for sid in sessions:
+        frames = load_frames(frames_path, [sid])
+        samples = load_thread_samples(threads_path, sid)
+        text, agg = transitions_session(sid, frames, samples)
+        L.extend(text)
+        aggs.append(agg)
+    if csv_path:
+        rows = [w for agg in aggs for w in agg["windows"]]
+        cols = list(rows[0]) if rows else ["session", "window", "start_s", "end_s"]
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            wr = csv.DictWriter(f, fieldnames=cols)
+            wr.writeheader()
+            for r in rows:
+                wr.writerow({k: (f"{v:.3f}" if isinstance(v, float) else v) for k, v in r.items()})
+    return "\n".join(L), aggs
+
+
 def trend(path, spec, top):
     frames_path, threads_path = resolve_paths(path, None)
     rows = diag_sessions.scan(frames_path)
@@ -643,6 +909,9 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--json")
     ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--transitions", action="store_true",
+                    help="append the camera-transition window section for each selected run")
+    ap.add_argument("--transitions-csv", metavar="CSV", help="write one row per transition window (implies --transitions)")
     a = ap.parse_args()
     if a.list_sessions:
         frames_path, _ = resolve_paths(a.target, None)
@@ -655,6 +924,12 @@ def main():
     if a.compare and not a.trend:
         _, base = analyze(a.compare, None, a.top, a.compare_session)
         text += "\n" + compare(base, summary)
+    if (a.transitions or a.transitions_csv) and not a.trend:
+        frames_path, threads_path = resolve_paths(a.target, a.threads)
+        tr_text, tr = transitions_report(frames_path, threads_path, pick_sessions(frames_path, a.session or "latest"),
+                                         a.transitions_csv)
+        text += "\n" + tr_text
+        summary["transitions"] = tr
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             f.write(text + "\n")
