@@ -30,3 +30,7 @@ Staged executable SHA-256: `d147927e9d5f96e506c0483d37b514d29ba882073252fa55040e
 | Simulated stale segment key and rebuild | 4.708 s | 11.077 s |
 
 All six launches reached first frame and closed cleanly with matching digest `a9b6177463170c12` and patch counts. The stale-key test changed only a generated cache header. Cache checksums detect corruption. Use only locally generated cache data. Bump the cache schema when changing analysis semantics, including in dirty builds at the same revision. Extraction-time generation, real changed-patch testing, and full gameplay on the cached path remain open.
+
+## Default enabled
+
+The staged default-on build has SHA-256 `a7dc9dbd99d18af615252772e927fbd01c1bf1dc2e730b7830f69fd96c741e8f`. A launch with the cache variable unset created the cache (4.727 s patching, 11.433 s first frame), and the next launch reused it (2.844 s, 9.282 s). The `NHLPORT_REDZONE_CACHE=0` override bypassed the cache. All three runs reached first frame, shut down cleanly, and matched the baseline digest and patch counts.
