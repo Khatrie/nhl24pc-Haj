@@ -434,3 +434,69 @@ FPS at equal draws per frame (one-second windows; windows in brackets):
 - 11.34 µs/draw with the counters on (they add overhead), 57.0 FPS.
 
 **Conclusion:** the T1-02 decision rule is met. With the binds in the tail, a recorder thread would run without draining on about 93% of draws. T1-03 (bounded command stream and recorder lifecycle) is unblocked. Barrier flushes and `EndRendering` are the next sites to turn into packets, and dispatches can get their own tail later.
+
+## T1-A audits and T1-03 lifetime audit (Nov 28, W5, read-only)
+
+Full notes: `build/t1_work/W5_findings.md` (untracked).
+
+- **T1 lifetimes:**
+  - Image/view deletion, blit views, descriptor pool resets, command-buffer recycling and staging trims are all deferred to a completed tick, so they are safe, because every submit drains first.
+  - Arenas, the stream buffer and pipelines are never destroyed, except by the debug shader editor.
+  - Two exceptions:
+    - Sampler GC (`texture_cache.cpp:2858`) runs in `OnSubmit` before `Flush`. It now drains first.
+    - `ReplaceShader` (debug only) is unsafe already in HEAD.
+  - CPU-rewritten stream and staging memory is not a T1 issue: packets hold handles and offsets, and the GPU reads the data after the drain-first submit.
+- **M03 (`FindImage` memo):**
+  - Bump a GPU-thread generation counter in `RegisterImage` (`texture_cache.cpp:2619`) and `UnregisterImage` (`:2647`); that covers create, expand and all `FreeImage` callers.
+  - Dirty flags, refresh, view and format changes need no bump, but `FindTexture` / `UpdateImage` / `FindView` must still run.
+  - A hit must replay `tick_accessed_last`, `TouchImage` and the view mip/slice write.
+  - Memoize only exact matches, plus overlap results that neither freed nor created an image. Add a verify mode.
+- **M04 (protect batching):**
+  - Deferring a protect past the guest-memory copy loses guest writes, and deferring an unprotect makes the faulting instruction fault forever.
+  - The only safe shape is per draw: clear the bits and queue protects for all buffers, flush the protects, then do all the copies.
+  - The gain is uncertain because `VirtualProtect` takes one range per call. Measure calls per draw first.
+
+## T1-03.7 checkpoint: recorder thread (Nov 28, session `20261128-162921`, build `4984c364`)
+
+One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorder.cmd`), compared with `20261128-142716` (same defaults and counters, recorder off). The owner saw no flicker and no crash; cutscenes look faster; the remaining slowdowns are at faceoffs; startup feels slower.
+
+| Metric | Baseline `142716` | Recorder `162921` | Change |
+|---|---:|---:|---:|
+| Command thread µs per draw/dispatch | 11.15 | 9.80 | −12.1% |
+| FPS, 1.5–2k draws/frame | 54.0 | 58.7 | +4.7 |
+| FPS, 2–2.5k | 45.5 | 55.1 | +9.6 |
+| FPS, 2.5–3k | 38.1 | 43.8 | +5.7 |
+| FPS, ≥3k | 33.4 | 39.2 | +5.8 |
+| P99.9 frame time | 66.5 ms | 50.0 ms | −16.5 ms |
+| Seconds below 45 FPS (≥3 s clusters) | 64 s in 19.4 min | 41 s in 25.8 min | |
+| Frames over 50 ms per minute | 6.1 | 3.4 | |
+| Max frame time | 483 ms | 19,566 ms (see below) | |
+
+- **Recorder counters** (`T1 recorder:` lines) at about 100k draws/s:
+  - drains on 5.5–11% of draws, costing 9–11 ms/s of command-thread wait (about 1%);
+  - no backpressure; peak queue under 100 KiB;
+  - recorder busy (inside batches) 14–16%.
+- **Thread CSV:** `GpuRecorder` averages 58% CPU. Most of that is the 30 µs yield spin, not recording.
+- **Errors:** no new error lines; only the existing stub messages.
+- **Hitch categories:** a subset of the baseline's (texture streaming, unattributed, readback, no rendering).
+- **Reading:**
+  - The streamed tail was about 1.4 µs per draw, not the larger share the mandate estimated, which is why µs/draw fell 12%, short of the 15% gate.
+  - Overlapping that tail with the next draw's preparation still lifted FPS by 5–10 in every bucket of 1,500+ draws per frame, well outside the ±1.5 noise.
+  - Faceoff slowdowns remain command-thread bound (CP 96–98%, GPU 43–55%). That is the prepare side: about 9.8 µs per draw.
+- **Open item:**
+  - At t ≈ 227 s a single 19.6 s frame occurred (719 draws, 219k page faults, unattributed), followed by a 5.1 s frame spent in `vmaCreateImage`. This is probably the load into the match, matching the owner's "slower startup". The baseline's worst frame was 483 ms.
+  - Not yet attributed to the recorder; it needs a recorder-off control load, or the same load with `NHLPORT_T1_RECORDER_SYNC=1`.
+  - **Follow-up analysis:**
+    - During the freeze, `GpuCommandProcessor` and `GpuRecorder` used 0% CPU (the diag summary at 222 s shows no frames, 65% process CPU, all in guest jobs).
+    - `shad_log` shows `GetRenderFrame: waited 8s … 18s for the present fence` on the command thread, plus `GfxEopQueue waited 10s` and `SendCommand … waited 15s for the GPU thread`.
+    - The present fence belongs to the presentation path (present/flip scheduler), which the recorder does not touch.
+    - Most likely cause: presentation blocked (FIFO present while the window was minimized or switched away), followed by a driver memory restore (5.1 s `vmaCreateImage`). This is not a recorder deadlock: a recorder deadlock would show the recorder spinning at 100%.
+    - Pending the owner's confirmation that the window was switched away during the load.
+- **Decision:**
+  - Keep the recorder (behind its switch) on `performance/t1-recorder`.
+  - By the letter, T1-03.7 is not VERIFIED (µs/draw −12.1% < 15%), though the FPS, P99.9 and stability gates all pass.
+  - Before default-on or a merge back: explain the 19.6 s load stall.
+  - **Spin decision:** keep the 30 µs spin.
+    - It is what keeps drains (about 7% of draws) cheap: drain wait is about 1% of the command thread.
+    - Sleeping sooner would add a condition-variable wake (≥1 µs) on most of about 100k publishes/s, and turn each drain into wake-plus-backlog.
+    - Cutting the recorder's CPU needs fewer drains first (T1-03.8), then lazy wakes. T1-03.8 is therefore worth more than its drain-wait share alone suggests.

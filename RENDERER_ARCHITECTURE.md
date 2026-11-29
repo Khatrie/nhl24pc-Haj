@@ -107,6 +107,86 @@ Requires the transfer-queue readback path (default; `NHLPORT_READBACK_DRAIN=1` d
 - Limits: recording through a `vk::CommandBuffer` copy obtained earlier is attributed to the site that obtained it. Vertex/index binds currently sit before `FlushBarriers`, so they show up as prepare-side sites even though the contract streams them; read them out of the site list before deciding.
 - **Decision rule for T1-03:** if most draws are drained by sites that cannot move into the tail (uploads, detiling, barriers), T1 needs those moved to a pre-pass first (or T2); if the drains come from the vertex/index binds and `FlushBarriers` alone, reorder those into the tail and go ahead with the recorder.
 
+## T1-03: recorder thread (spec from T1-03.1, binding on W2/W3)
+
+Switch: `NHLPORT_T1_RECORDER=1` (default off). Only the rasterizer's scheduler (`Presenter::draw_scheduler`) gets a stream; `Rasterizer::Rasterizer` calls `scheduler.EnableCommandStream()` when the variable is `1`. The present and flip schedulers never stream.
+
+### Shape: one tail, two sinks
+
+The draw tail is written once as templates over a *command sink* `Cmd`, instantiated twice:
+- `vk::CommandBuffer`: switch off. The same Vulkan calls in the same order as HEAD. The only extra per-draw cost is the `TailWriter()` null check.
+- `CommandStream::Writer`: switch on. Each call copies its arguments into the ring as a packet; the recorder thread replays it on the target command buffer.
+
+Templated functions (explicitly instantiated for both sinks in their `.cpp`; each non-template original stays and forwards with `CommandBuffer()`, so prepare-side callers drain):
+
+| Function | File (owner) | Prepare side (stays on command thread) | Packets |
+|---|---|---|---|
+| `Rasterizer::RecordPendingBinds<Cmd>` | `vk_rasterizer.cpp` (W3) | clears `pending_binds` flags | `setVertexInputEXT`, `bindVertexBuffers[2]`, `bindIndexBuffer` |
+| `Pipeline::BindResources<Cmd>` | `vk_pipeline_common.cpp/.h` (W3) | template-payload build, `desc_heap.Commit`, `updateDescriptorSet*` | `pushConstants`, `pushDescriptorSetWithTemplateKHR` (used bytes only), `pushDescriptorSetKHR` (deep copy), `bindDescriptorSets` |
+| `DynamicState::Commit<Cmd>` | `vk_scheduler.cpp` (W2) | dirty bits | the `set*` calls |
+| `Scheduler::BeginRendering<Cmd>` / `EndRendering<Cmd>` | `vk_scheduler.cpp` (W2) | `render_state`, `is_rendering` | `endRendering`, `beginRendering` (deep copy of `RenderingInfo`) |
+| `Scheduler::BindPipeline<Cmd>` | `vk_scheduler.cpp` (W2) | `session.graphics/compute_pipeline` | `bindPipeline` |
+| `Rasterizer::RecordDrawTail<Cmd>` (new, from the `Draw`/`DrawIndirect` tails) | `vk_rasterizer.cpp` (W3) | `UpdateDynamicState` register decoding, phase marks, `DebugState`, draw trace | `draw*` |
+
+`Draw` / `DrawIndirect` after `SetRecordTail(true)`:
+```cpp
+if (auto* writer = scheduler.TailWriter()) [[unlikely]] {
+    RecordDrawTail(*writer, ...);
+    scheduler.EndTail();   // publish + per-draw metrics
+} else {
+    auto cmdbuf = scheduler.CommandBuffer();
+    RecordDrawTail(cmdbuf, ...);
+}
+```
+`UpdateDynamicState` is split: `PrepareDynamicState(pipeline, is_indexed)` (register decoding into `DynamicState`) runs first, then `dynamic_state.Commit(instance, cmd)` inside the tail.
+
+The non-template `Scheduler::BindPipeline` must record through `CommandBuffer()` (today it uses `session.primary` directly, which would bypass the drain).
+
+### Writer interface (`vk_command_stream.h`, W2)
+
+Member functions with the same names and argument types as the `vk::CommandBuffer` calls the tail makes today (vulkan-hpp `ArrayProxy` or pointer overloads as used), so templated bodies compile unchanged:
+`pushConstants(layout, stages, offset, size, const void*)`; `pushDescriptorSetKHR(bind_point, layout, set, ArrayProxy<const vk::WriteDescriptorSet>)`; `pushDescriptorSetWithTemplateKHR(tmpl, layout, set, const void* data, size_t size)` (**extra size argument**; the template body uses `if constexpr` for the sink type); `bindDescriptorSets(bind_point, layout, first, ArrayProxy<const vk::DescriptorSet>, ArrayProxy<const u32>)`; `setVertexInputEXT(ArrayProxy<bindings2>, ArrayProxy<attributes2>)`; `bindVertexBuffers(first, count, const vk::Buffer*, const vk::DeviceSize*)`; `bindVertexBuffers2(first, count, buffers*, offsets*, sizes*, strides*)`; `bindIndexBuffer`; every `set*` used by `DynamicState::Commit`; `beginRendering(const vk::RenderingInfo&)`; `endRendering()`; `bindPipeline`; `draw`, `drawIndexed`, `drawIndirect`, `drawIndexedIndirect`, `drawIndirectCount`, `drawIndexedIndirectCount`.
+
+Deep copies: `WriteDescriptorSet` arrays copy `pBufferInfo` / `pImageInfo` / `pTexelBufferView` by `descriptorCount` and assert `pNext == nullptr`; `RenderingInfo` copies its color attachments, depth and stencil attachments and asserts `pNext == nullptr`. Pointers are fixed up to the copies in ring memory at write time. Non-template push-descriptor deep copies are counted.
+
+### Ring
+
+- One byte ring, 4 MiB, allocated once by `CommandStream`. Variable-size packets (`{RecordFn fn; u32 size; u16 type;}` header, 16-byte aligned) instead of fixed slots plus a slab: same properties (bounded, no per-packet allocation) and no slot-size waste. A packet that does not fit before the end writes a wrap marker and starts at offset 0. A packet larger than a quarter of the ring is an `ASSERT`.
+- `RecordFn = void (*)(vk::CommandBuffer, const std::byte*)`; the recorder calls `fn(target, payload)`.
+- Backpressure: when the free space is too small, the producer waits on the condition variable; waits and their time are counted.
+
+### Handover and drains (mutex + condition variable)
+
+- The producer appends packets into unpublished space. `Publish()` (end of each tail, and the first step of every drain) sets `published` **under the mutex** and notifies only if the recorder is sleeping. The recorder takes `published` under the mutex, records the batch without the lock, then sets `consumed` under the mutex and notifies a waiting drain or backpressured producer. Every hand-over of the command buffer, both ways, therefore goes through the mutex (happens-before), never through bare atomics.
+- `Drain(reason)`: returns immediately if nothing has been published since the last drain (producer-local flag, no shared state touched). Otherwise publish, wait until `consumed == published`, count the reason and the wait time.
+- The recorder idles with a bounded spin (pause/yield, about 20–50 µs, on a relaxed hint copy of `published`) and then sleeps on the condition variable; this is only a wake-up heuristic, not a handover.
+- Drain points (W2): `Scheduler::CommandBuffer()` (one combined flag check with the T1-02 drain stats, so no extra branch when off); `SubmitExecution` (start, before `on_submit`); `EndSession` (before `primary.end()`); `BeginSession` (then `SetTarget(new primary)`, asserted idle); `Wait`; the non-template `BeginRendering` / `EndRendering` / `BindPipeline` through `CommandBuffer()`; `~Scheduler` / `~CommandStream`. `Flush` and `Finish` reach `SubmitExecution`. Presenter, ImGui, host passes, the blit helper and tile manager get `draw_scheduler.CommandBuffer()` and drain there. Readback paths use their own command buffers and are untouched.
+- A `CommandBuffer()` call *inside* a streamed tail is still correct: the drain publishes the tail's packets first, then records inline.
+
+### Shutdown and errors
+
+- `~CommandStream`: `Drain(Shutdown)`, request stop, notify, join. The stream is declared after `command_pool` in `Scheduler`, so it is destroyed first. The producer never blocks during destruction (it is the destroying thread or already stopped); the recorder keeps consuming until stop, so a backpressured producer is always released.
+- Recorder thread: unknown packet type → `ASSERT_MSG` with type, offset, `published` and `consumed`. Any exception is logged with the same context, then rethrown (terminates, as on the command thread).
+
+### Metrics (`T1 recorder:` line every 500,000 streamed draws, W2)
+
+Interval seconds; draws/s; packets/s; MiB/s; peak queue depth (bytes and packets); drains/s by reason; drain wait ms/s; backpressure waits/s and ms/s; recorder busy % (time inside batches / wall time); non-template push-descriptor deep copies per draw. Thread name `shadPS4:GpuRecorder`.
+
+### Lifetime rule
+
+The recorder lags the producer by at most one drain interval. Any Vulkan object referenced by a packet must survive until the next drain. Objects freed through `DeferOperation` or tick-based recycling are safe, because submit drains first. Any **immediate** destroy on the command thread of a buffer, image, view, pipeline, layout, template or sampler must drain first (`scheduler.CommandBuffer()` or an explicit drain). The W5 audit lists these sites.
+
+### As built (`4f103d54`, staged `e925001e…`)
+
+- Files: `vk_command_stream.h/.cpp` (new); `vk_scheduler.h/.cpp`; `vk_rasterizer.h/.cpp`; `vk_pipeline_common.h/.cpp`; `CMakeLists.txt`; `diag_log.cpp` (env list).
+- Differences from the spec above:
+  - `Scheduler::Wait` does **not** drain. Queued packets belong to the current tick, which is only waited on after its `Flush`, and `SubmitExecution` drains (QA S3).
+  - `EndSession` drains at its top, before `on_session` and `upload.end()`.
+  - `Rasterizer::OnSubmit` drains (`Scheduler::DrainCommandStream()`, counted as *submit*) before sampler GC, which destroys samplers immediately (W5 A3).
+  - `CommandStream::EndTail` asserts a single producer thread. Drains may come from any thread; they are mutex-protected. `~Presenter` finishes from the main thread after the GPU thread has been joined.
+- Known limitation: the devtools shader editor (`PipelineCache::ReplaceShader`, ImGui thread) destroys pipelines immediately. That is already a race in HEAD, and it is not made safe by T1 (W5 A5). Do not use the shader editor with the recorder on.
+- With `NHLPORT_T1_DRAIN_STATS=1`, the per-site counts are not comparable with T1-02 runs: the tail takes one `CommandBuffer()`, and the non-template `BindPipeline` is now a prepare-side site.
+
 ## S: shader/pipeline cache fixes (design input from S01/S02 audit)
 
 - **S01.** Port the two hunks of HajDEO `6b08321a` in `shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp`:

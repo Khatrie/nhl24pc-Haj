@@ -2,6 +2,14 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0t. Camera-transition 60 FPS mandate (TR, Nov 29) — read first
+
+- **Mandate:** `CAMERA_TRANSITION_60FPS_PLAN.md`. Task states in `PERFORMANCE_TASKS.md` (TR block).
+- **Branch:** `performance/transition-60` = `performance/redzone-startup` `a8bf2a05` + snapshot `d7fe6cbc` (the uncommitted tree behind staged build `2c32a69d`: padding-alias reuse in `FindImage`, diagnostics off by default, `Diag::Enabled()` gating) + merge of `performance/t1-recorder` `9a604fe1`. The same snapshot is also kept as `wip/release-2c32-snapshot` for the image-overlap work.
+- **Known-good build kept:** `build/known_good/redzone-startup_2C32/` (`nhl24.exe` `2c32a69d…`, `launcher.exe`, `nhl24.map`). To restore, copy both exes over `release\`.
+- **Diagnostics are off by default** in this tree; every perf launcher must set `NHLPORT_DIAG=1`.
+- **Recorder** stays default off (`NHLPORT_T1_RECORDER=1` turns it on).
+
 ## 0s. R-STARTUP working status
 
 - Branch `performance/redzone-startup` starts at `adbe8cd7`, the requested renderer branch tip (a handoff-only commit after `5e0eef5c`). The T1 branch remains separate.
@@ -26,6 +34,26 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 - Time to first frame rose from 8–10 s to 24–27 s at `adb7ff53` (red-zone protection always on). The main thread statically analyses and patches the whole eboot on one thread at launch.
 - **Mandate:** `REDZONE_STARTUP_HANDOFF.md`. It covers the parallel decode/analysis, a serial patch phase, a digest-identity gate, workers W1–W3 plus QA, and the owner checkpoint.
 - **T1 recorder work** is on `performance/t1-recorder` (not merged). Its status is in that branch's `AGENT_HANDOFF.md` §0a. The staged build `8854aa46…` comes from it.
+
+## 0a. T1-03 session status (Nov 28, afternoon)
+
+- **T1-03.0 re-verified:** HEAD was `5e0eef5c` (the handoff-doc commit on top of `e5d0a816`); touched files clean with `core.autocrlf=true`; `build` and `release` `nhl24.exe` both `8ed3b057…`.
+- **Branch:** all T1-03 work is on `performance/t1-recorder` (from `5e0eef5c`). Do not merge back before T1-03.7 is VERIFIED.
+- **T1-03.1 spec:** `RENDERER_ARCHITECTURE.md` §T1-03 (commit `7a204c7f`). Ownership change: `DynamicState::Commit` moved to W2 (it lives in `vk_scheduler.cpp`).
+- **Launcher:** `tools\run_t1_recorder.cmd` sets `NHLPORT_T1_RECORDER=1`.
+- **Done:** .2/.4 (W2: `vk_command_stream.*`, scheduler drains, metrics), .3 (W3: templated draw tail), .5 QA (no blockers; 3 should-fix applied in `4f103d54`), T1-A + lifetime audit (W5, `PERFORMANCE_FINDINGS.md`). Worker notes and the QA review are in `build/t1_work/` (untracked).
+- **Staged build (T1-03.6):** `release\nhl24.exe` = `build\nhl24.exe` SHA-256 `e925001e…`, built 4:07 PM Nov 28 from `4f103d54` (`# port:` reads `4f103d54b-dirty`). Clean build, no compiler warnings, hashes match, `NHLPORT_T1_RECORDER` / `T1 recorder:` / `shadPS4:GpuRecorder` strings present. Recorder **off** by default; the default launcher runs the inline path.
+- **T1-03.7 first attempt (4:10 PM): crashed on 3 of 3 launches.** It is an access violation in `nvoglv64.dll+0xebac11` on `shadPS4:GpuRecorder`, while replaying a `pushDescriptorSetWithTemplate` packet (dumps `crash_1795900207/239.dmp`). The packet payload in the dump is sane: 20 entries, with aligned view, sampler and buffer handles. The driver faulted inside its own memory reached through one of them, which suggests a freed or concurrently changed object. A static audit found no immediate free (images and views are deferred to a completed tick; sampler GC drains), no stray recording, and no foreign-thread `draw_scheduler` use.
+- **Bisect build staged:** `e8fe311f…` from `04368561`. `tools\run_t1_recorder_inline.cmd` replays packets on the command thread; `tools\run_t1_recorder_sync.cmd` replays them on the recorder thread but waits after each tail. Inline crash → packet encode/replay bug. Only sync crashes → cross-thread recording. Neither crashes → lifetime/timing between enqueue and replay.
+- **Bisect result:** INLINE crashed too, so the cause was packet replay, not threading. The `pushDescriptorSetWithTemplate` replay passed a `const std::byte*`, which binds vulkan-hpp's `DataType const&` template overload and passes the address of the pointer as `pData`. Fixed in `4984c364` (cast to `const void*`); the disassembly of the staged build confirms the pointer itself is passed. Lesson for QA: a compile probe does not show overload *binding*; check the disassembly for ambiguous vulkan-hpp calls.
+- **Staged:** `8854aa46…` from `4984c364`.
+- **T1-03.7 run done** (`20261128-162921`); results are in `PERFORMANCE_FINDINGS.md`. FPS +4.7/+9.6/+5.7/+5.8 in the 1.5–2k/2–2.5k/2.5–3k/≥3k buckets, P99.9 50 ms, stable. µs/draw is 9.80 (−12.1%), which misses the 15% gate.
+- **Next:**
+  - (1) The 19.6 s frame at t ≈ 227 s was the command thread waiting on the **present fence** (logged 8–18 s), not the recorder. It is probably presentation blocked while the window was switched away. Waiting on the owner's confirmation.
+  - (2) Spin: keep 30 µs (see `PERFORMANCE_FINDINGS.md`). Do T1-03.8 (fewer drains) before any lazy-wake change.
+  - (3) A `NHLPORT_CP_SAMPLE` profile of the prepare side with the recorder on: `tools\run_t1_recorder_profile.cmd`, analysed with `tools/cp_profile.py` (demangle in the cloud container with `llvm-undname`). Faceoffs are still command-thread bound.
+  - T1-03.8 (barrier/EndRendering packets) is low value: drains cost only about 1% of the command thread.
+- **Merge back:** do not merge into `performance/cinematic-renderer-overhaul` until the owner decides. The owner plays one long Play Now / CPU game with `tools\run_t1_recorder.cmd`. Analyse per `T1_03_HANDOFF.md` §9 (`perf_report.py --session`, draws-per-frame table vs `20261128-*`; `T1 recorder:` lines; thread CSV `GpuCommandProcessor` vs `GpuRecorder`). Acceptance: ≥15% lower command-thread µs/draw vs 11.15, FPS above ±1.5 in the ≥2k buckets, P99.9 ≤ 67 ms, no new errors or hitch categories.
 
 ## 0. November 28 update (read first)
 

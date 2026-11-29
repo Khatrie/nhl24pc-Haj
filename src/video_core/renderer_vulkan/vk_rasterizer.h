@@ -19,6 +19,10 @@ namespace Core {
 class MemoryManager;
 }
 
+namespace Diag {
+class DrawPhaseTimer;
+}
+
 namespace Vulkan {
 
 class GraphicsPipeline;
@@ -116,7 +120,7 @@ private:
     /// shader reads (see TextureCache::MarkMetaShaderRead).
     vk::ClearValue ColorClearValue(const AmdGpu::ColorBuffer& col_buf) const;
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
+    void PrepareDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool is_indexed) const;
@@ -135,6 +139,13 @@ private:
     /// nhlport (T1-03a): records the vertex-input state and vertex/index binds prepared by the
     /// two functions above. Called at the start of the draw tail (after the last FlushBarriers).
     void RecordPendingBinds();
+    template <typename Cmd>
+    void RecordPendingBinds(Cmd& cmdbuf);
+    /// nhlport (T1-03): binds, descriptors, dynamic state, rendering scope, pipeline and the draw
+    /// call, recorded into a vk::CommandBuffer or a CommandStream::Writer.
+    template <typename Cmd, typename DrawFn>
+    void RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases, const GraphicsPipeline* pipeline,
+                        const RenderState& state, bool is_indexed, DrawFn&& draw);
 
     void LogDrawTrace(const char* kind, const void* pipeline, const Shader::Info* cs_info = nullptr);
     void DumpBoundImages();

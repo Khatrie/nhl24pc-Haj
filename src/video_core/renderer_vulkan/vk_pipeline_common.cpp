@@ -3,9 +3,11 @@
 
 #include <cstddef>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 
 #include "shader_recompiler/resource.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
@@ -43,8 +45,10 @@ void Pipeline::BuildDescriptorTemplateEntries(
         });
         offset += binding.descriptorCount * sizeof(DescriptorPayload);
     }
+    descriptor_payload_size = offset;
     if (offset > MaxTemplateDescriptors * sizeof(DescriptorPayload)) {
         descriptor_entries.clear();
+        descriptor_payload_size = 0;
     }
 }
 
@@ -71,7 +75,13 @@ void Pipeline::CreateDescriptorTemplate() {
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,
                              const Shader::PushData& push_data) const {
-    const auto cmdbuf = scheduler.CommandBuffer();
+    auto cmdbuf = scheduler.CommandBuffer();
+    BindResources(cmdbuf, set_writes, push_data);
+}
+
+template <typename Cmd>
+void Pipeline::BindResources(Cmd& cmdbuf, DescriptorWrites& set_writes,
+                             const Shader::PushData& push_data) const {
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
 
@@ -108,8 +118,13 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
 
     if (uses_push_descriptors) {
         if (use_template) {
-            cmdbuf.pushDescriptorSetWithTemplateKHR(*descriptor_template, *pipeline_layout, 0,
-                                                   payload);
+            if constexpr (std::is_same_v<Cmd, vk::CommandBuffer>) {
+                cmdbuf.pushDescriptorSetWithTemplateKHR(*descriptor_template, *pipeline_layout, 0,
+                                                       payload);
+            } else {
+                cmdbuf.pushDescriptorSetWithTemplateKHR(*descriptor_template, *pipeline_layout, 0,
+                                                       payload, descriptor_payload_size);
+            }
         } else {
             cmdbuf.pushDescriptorSetKHR(bind_point, *pipeline_layout, 0, set_writes);
         }
@@ -128,6 +143,13 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     }
     cmdbuf.bindDescriptorSets(bind_point, *pipeline_layout, 0, desc_set, {});
 }
+
+template void Pipeline::BindResources<vk::CommandBuffer>(vk::CommandBuffer&,
+                                                         Pipeline::DescriptorWrites&,
+                                                         const Shader::PushData&) const;
+template void Pipeline::BindResources<CommandStream::Writer>(CommandStream::Writer&,
+                                                             Pipeline::DescriptorWrites&,
+                                                             const Shader::PushData&) const;
 
 std::string Pipeline::GetDebugString() const {
     std::string stage_desc;

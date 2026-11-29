@@ -59,6 +59,10 @@ public:
 
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
+    /// nhlport (T1-03): records into a vk::CommandBuffer or a CommandStream::Writer.
+    template <typename Cmd>
+    void BindResources(Cmd& cmdbuf, DescriptorWrites& set_writes,
+                       const Shader::PushData& push_data) const;
 
 protected:
     [[nodiscard]] std::string GetDebugString() const;
@@ -78,6 +82,7 @@ protected:
 
 private:
     boost::container::small_vector<vk::DescriptorUpdateTemplateEntry, 32> descriptor_entries;
+    size_t descriptor_payload_size{}; ///< nhlport (T1-03): bytes of the template payload used
     vk::UniqueDescriptorUpdateTemplate descriptor_template;
 };
 
