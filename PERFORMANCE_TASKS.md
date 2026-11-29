@@ -14,12 +14,14 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | TR-04 | Build, stage, static checks | Lead | TR-01..03, QA-0 | VERIFIED | `6f8eb0ed` | `nhl24.exe` `cd8f0ffd…` staged; hashes match; strings present; no compiler warnings |
 | TR-05 | Owner checkpoint 1 (standard run + 5-min profile) | Owner + Perf | TR-04 | VERIFIED | — | Runs `20261129-152925` / `154033`; no flicker; results in `PERFORMANCE_FINDINGS.md` |
 | TR-06 | Rank P1 from TR-05 profile | Lead | TR-05 | VERIFIED | — | P1-B, P1-A, P1-C; pipeline lookup 10.2% needs owner approval (escalation) |
-| P1-A | Texture-binding memo (`NHLPORT_OPT_TEX_MEMO`, `_VERIFY`) | W2 | TR-06 | RUNNING | — | |
-| P1-B | Stream-buffer copy (`NHLPORT_OPT_STREAM_COPY`) | W3 | TR-06 | RUNNING | — | |
-| P1-C | Page-protection batching (measure first) | W5 | TR-06 | RUNNING | — | |
+| P1-A | Texture-binding memo (`NHLPORT_OPT_TEX_MEMO`, `_VERIFY`) | W2 | TR-06 | GAMEPLAY_REQUIRED | `0c84536a` | QA-1 clean after verify-impure fix; expected 2–4% CP |
+| P1-B | Stream copies to host memory (`NHLPORT_OPT_STREAM_COPY`, `_VERIFY`) | W3 | TR-06 | GAMEPLAY_REQUIRED | `0c84536a` | Skip-unchanged rejected (no proof of unchanged memory); host-memory target instead; 0–5% CP |
+| P1-C | Page-protection batching (measure first) | W5 | TR-06 | GAMEPLAY_REQUIRED | `0c84536a` | Stats only (`NHLPORT_OPT_PROTECT_STATS`); batching deferred, decide from stats |
 | P2-D | Heavy-frame refresh off the command thread (`NHLPORT_T2_COPY_WORKER`) | W4 | TR-08, P1-A | READY | — | |
 | P2-E | Overlap-lookup cost (measure first) | W2 | TR-08 | READY | — | |
-| TR-07..11 | Builds, checkpoints 2–3, QA-F, handoff | Lead / Owner / QA | per plan §4 | READY | — | |
+| TR-07 | Build with P1 switches, default off | Lead | QA-1 | VERIFIED | `0c84536a` | `nhl24.exe` `b5ceb019…`; copy in `build/known_good/transition-60-p1_b5ce/` |
+| TR-08 | Owner checkpoint 2 (P1 on/off A/B + verify run) | Owner + Perf | TR-07 | GAMEPLAY_REQUIRED | — | |
+| TR-09..11 | Defaults, QA-F, checkpoint 3, handoff | Lead / Owner / QA | per plan §4 | READY | — | |
 | R-STARTUP | Parallel red-zone startup patching | Lead + workers | — | RUNNING | — | Audit, implementation, review, build and gameplay gates below; R-08 deferred |
 | R-00 | Verify branch, staged build and startup evidence | Lead | — | VERIFIED | — | Baseline `adbe8cd7`; staged T1 `8854aa46…` |
 | R-01 | Audit decode dependencies | W3 | R-00 | VERIFIED | — | Cross-function jump-table reads identified |
