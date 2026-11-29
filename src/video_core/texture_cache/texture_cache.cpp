@@ -65,8 +65,10 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     pressure_gc_samplers = max_samplers * 7 / 8;
     critical_gc_samplers = max_samplers * 15 / 16;
 
-    // nhlport (TR P1-A): texture lookup memo, off by default.
-    if (const char* v = std::getenv("NHLPORT_OPT_TEX_MEMO"); v && v[0] == '1') {
+    // nhlport (TR P1-A): texture lookup memo.
+    // nhlport (TR-09): on by default after checkpoint 2 (0 verify mismatches in 80M lookups);
+    // NHLPORT_OPT_TEX_MEMO=0 restores the unmemoized lookup.
+    if (const char* v = std::getenv("NHLPORT_OPT_TEX_MEMO"); !(v && v[0] == '0')) {
         tex_memo_enabled = true;
         tex_memo.resize(TEX_MEMO_ENTRIES);
         const char* verify = std::getenv("NHLPORT_OPT_TEX_MEMO_VERIFY");
