@@ -17,8 +17,10 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | P1-A | Texture-binding memo (`NHLPORT_OPT_TEX_MEMO`, `_VERIFY`) | W2 | TR-06 | VERIFIED | `782c8915` | On by default; 0 mismatches in 80M lookups; with P1-B: CP −3.9% in windows |
 | P1-B | Stream copies to host memory (`NHLPORT_OPT_STREAM_COPY`, `_VERIFY`) | W3 | TR-06 | REJECTED | `0c84536a` | Opt-in only: GPU busy +6–10%; 68% of copy bytes are same-tick repeats (0 changed) — evidence for a future provable reuse |
 | P1-C | Page-protection batching (measure first) | W5 | TR-06 | REJECTED | `0c84536a` | 0.03 calls/draw; batching cannot help; stats kept opt-in |
-| P2-F | Barrier-tracking cost (`NHLPORT_OPT_BARRIER_FAST`) | W6 | TR-08 | RUNNING | — | IntervalList::Add / AccessBuffer ~2–4% |
-| P2-D | Heavy-frame refresh off the command thread (`NHLPORT_T2_COPY_WORKER`) | W4 | TR-08, P1-A | RUNNING | — | |
+| P2-F | Barrier-tracking cost (`NHLPORT_OPT_BARRIER_FAST`, `_VERIFY`) | W6 | TR-08 | GAMEPLAY_REQUIRED | `5d78c1d1` | QA-2 clean; est. 0.1–0.15 µs/draw |
+| P2-G | Pipeline reuse (`NHLPORT_OPT_PIPE_REUSE`, `_VERIFY`) — escalation, owner-approved | W7 | TR-08 | GAMEPLAY_REQUIRED | `5d78c1d1` | QA-2 should-fixes applied; est. 0.35–0.7 µs/draw if reuse ≥ ~40% |
+| P2-H | GPU timestamps (`NHLPORT_DIAG_GPU_TIMESTAMPS`) | W8 | — | GAMEPLAY_REQUIRED | `62a6ead3` | Measurement only; `gpu_exec_ms` column when on |
+| P2-D | Refresh skip on RT shrink + refresh stats (`NHLPORT_OPT_REFRESH_SKIP`, `_STATS`); copy worker deferred | W4 | TR-08, P1-A | GAMEPLAY_REQUIRED | — | |
 | P2-E | Overlap-lookup cost (measure first) | W2 | TR-08 | REJECTED | — | |
 | TR-07 | Build with P1 switches, default off | Lead | QA-1 | VERIFIED | `0c84536a` | `nhl24.exe` `b5ceb019…`; copy in `build/known_good/transition-60-p1_b5ce/` |
 | TR-08 | Owner checkpoint 2 (P1 on/off A/B + verify run) | Owner + Perf | TR-07 | VERIFIED | — | Sessions 160901 / 161528 / 162420 |
