@@ -31,6 +31,10 @@ With compact results and 256 KiB / 512-function batches, three parallel runs mea
 
 Final 256 KiB same-binary paired startup sessions `20261129-035528` / `035601`: serial patching 17,457 ms, parallel 4,211 ms (24.1%); first frame 23.168 / 10.691 s; warm-up 2,398 / 2,547 ms. Digest `a9b6177463170c12` and all patch counts match. Automated launches reached first frame and exited, not a match. Full-match gameplay and a defensible peak extra-memory measurement remain open before default-on.
 
+Owner completed the CPU match in session `20261129-045451`. The process exited after cache dump and play-time update, with no fatal exception in the log. Parallel patching took 4.523 s and first frame was 11.607 s. Digest `a9b6177463170c12` and all patch counts match the serial baseline. The only additional error site versus the two saved comparison logs was one renderer image-overlap error, also present in older diagnostic sessions. Visual status was not reported. Peak extra memory remains unverified and parallel remains opt-in.
+
+The owner authorized enabling the tested path by default after gameplay. Default smoke test `20261129-115841` matched digest `a9b6177463170c12` with 4.107 s patching. The extra peak-memory gate remains unverified.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.

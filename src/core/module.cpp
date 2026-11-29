@@ -309,7 +309,7 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         const char* parallel_override = std::getenv("NHLPORT_REDZONE_PARALLEL");
         const bool parallel = red_zone_protection && is_executable && id == 0 &&
                               base_virtual_addr == MemoryPatcher::g_eboot_address &&
-                              parallel_override && std::string_view{parallel_override} == "1";
+                              (!parallel_override || std::string_view{parallel_override} != "0");
         const auto patch_start = std::chrono::steady_clock::now();
         RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
