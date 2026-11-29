@@ -23,6 +23,8 @@ Parallel-only visited tracking experiment reuses the decoded-instruction map for
 
 Direct construction of parallel decode records was independently reviewed and measured once at 8,898 ms total (5,568 ms decode, 3,280 ms apply), with matching digest and counts. This 220 ms difference against the prior single run is within unmeasured noise; benefit is not established.
 
+Follow-up experiments (Nov 29): doubling batch limits gave 9,288 ms (4,902 decode / 4,379 apply), deferred parallel record cleanup 9,330 ms (5,619 / 3,655), and map insertion hints 8,844 / 9,081 ms. All checked digests and counts matched; none showed a reliable total improvement over the 8,898 ms result, so all were dropped. One-second private-memory samples through the digest were 1,588 MiB serial and 1,558 MiB larger-batch parallel; these whole-process samples are not a bound on extra memory or transient peaks.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.
