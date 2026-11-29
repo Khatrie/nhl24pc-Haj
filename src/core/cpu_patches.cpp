@@ -2147,8 +2147,8 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
             ++batch_count;
             batch_start = function_index;
             batch_end = batch_start + 1;
-            constexpr size_t MaxBatchFunctions = 128;
-            constexpr uintptr_t MaxBatchCodeBytes = 64 * 1024;
+            constexpr size_t MaxBatchFunctions = 512;
+            constexpr uintptr_t MaxBatchCodeBytes = 256 * 1024;
             while (batch_end < starts.size() && batch_end - batch_start < MaxBatchFunctions) {
                 const uintptr_t end =
                     batch_end + 1 < starts.size() ? starts[batch_end + 1] : segment_end;
