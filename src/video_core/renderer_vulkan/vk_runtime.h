@@ -112,6 +112,45 @@ private:
     std::vector<BufferBarriers> resources;
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
+
+    // nhlport (TR P2-F): NHLPORT_OPT_BARRIER_FAST. Same sets of tracked ranges as `resources`
+    // (so the same IsBufferAccessed answers, the same flushes and the same barriers), but:
+    // entries and their interval storage are kept across FlushBarriers (only [0, fast_active)
+    // are live), handles are scanned in a dense array, ranges are merged in place (AddMerge),
+    // and an access inside the last range added to that list skips the list. Only the command
+    // thread touches this; nothing outside Runtime holds pointers into it, and no recorder
+    // packet refers to it (FlushBarriers records through CommandBuffer(), which drains).
+    static constexpr u8 BARRIER_FAST_OFF = 0;
+    static constexpr u8 BARRIER_FAST_ON = 1;
+    static constexpr u8 BARRIER_FAST_VERIFY = 2; ///< both trackers; the old one decides.
+    struct FastBarriers {
+        const VideoCore::Buffer* handle{};
+        BufferBarriers::AccessList read_ranges;
+        BufferBarriers::AccessList write_ranges;
+        Interval last_read{};  ///< subset of read_ranges (sets only grow until the flush)
+        Interval last_write{}; ///< subset of write_ranges
+    };
+    FastBarriers& MakeCurrentFast(const VideoCore::Buffer* handle);
+    bool IsBufferAccessedFast(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                              bool check_read_access);
+    void AccessBufferFast(const VideoCore::Buffer* handle, const Interval& range, bool is_write,
+                          bool is_read);
+    void VerifyBarrierFast(bool decision_mismatch);
+
+    u8 barrier_fast_mode{BARRIER_FAST_OFF};
+    FastBarriers* fast_resource{};
+    std::vector<FastBarriers> fast_resources;
+    std::vector<const VideoCore::Buffer*> fast_handles; ///< same index as fast_resources
+    std::size_t fast_active{};
+    struct {
+        u64 accesses{};
+        u64 skipped{};   ///< list updates skipped by the last-range check
+        u64 checks{};    ///< verify: comparisons made
+        u64 decision_mismatches{};
+        u64 range_mismatches{};
+        u64 flush_mismatches{};
+        u64 next_log{1ULL << 20};
+    } barrier_fast_stats;
 };
 
 } // namespace Vulkan

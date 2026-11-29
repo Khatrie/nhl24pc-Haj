@@ -86,6 +86,40 @@ public:
         Coalesce(at, m);
     }
 
+    /// nhlport (TR P2-F): adds a range like Add() and leaves exactly the same intervals (sorted,
+    /// disjoint, touching ranges merged), but merges in place: no split pieces, no insert followed
+    /// by erase, nothing inserted when the range is already covered. Plain Interval only, where
+    /// CanMergeWith is always true and SubRange carries no payload. Returns a copy of the interval
+    /// that now covers the range (empty for an empty range).
+    Interval AddMerge(Interval value)
+        requires std::same_as<IV, Interval>
+    {
+        if (value.start >= value.end) [[unlikely]] {
+            return {};
+        }
+        if (intervals.empty() || intervals.back().end < value.start) {
+            intervals.push_back(value);
+            return value;
+        }
+        // First interval that overlaps or touches the range (end >= start); exists, see above.
+        auto first = std::ranges::lower_bound(intervals, value.start, {}, &IV::end);
+        if (first->start > value.end) {
+            return *intervals.insert(first, value);
+        }
+        if (first->start <= value.start && value.end <= first->end) {
+            return *first;
+        }
+        auto last = std::next(first);
+        while (last != intervals.end() && last->start <= value.end) {
+            ++last;
+        }
+        first->start = std::min(first->start, value.start);
+        first->end = std::max(std::prev(last)->end, value.end);
+        const Interval merged = *first;
+        intervals.erase(std::next(first), last);
+        return merged;
+    }
+
     /// Returns immutable iterator to an interval that contains provided address.
     const_iterator Find(u64 addr) const {
         auto it = std::ranges::upper_bound(intervals, addr, {}, &IV::end);

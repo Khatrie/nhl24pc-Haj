@@ -687,8 +687,9 @@ def cadence(rows):
 
 
 def class_medians(rows):
-    keys = ("dt_ms", "draws", "refresh_kb", "tc_overlap", "gpu_thr_ms")
-    return {k: median(r[k] for r in rows) if rows else float("nan") for k in keys}
+    keys = ("dt_ms", "draws", "refresh_kb", "tc_overlap", "gpu_thr_ms", "gpu_busy_ms",
+            "gpu_exec_ms")
+    return {k: median(r.get(k, 0.0) for r in rows) if rows else float("nan") for k in keys}
 
 
 def transitions_session(sid, frames, samples):
@@ -771,12 +772,19 @@ def transitions_session(sid, frames, samples):
              + (f"mean FPS {len(all_rows) / win_s:.1f}, " if win_s else "")
              + f"{share33:.1f}% of frames >= {TR_HEAVY_MS:.0f} ms.\n")
     if all_rows:
-        L.append("| Frame class (all windows) | Frames | Median dt ms | Median draws | Median refresh KiB | Median overlap lookups | Median GPU-thr ms |")
-        L.append("|---|---:|---:|---:|---:|---:|---:|")
+        # GPU execution time from timestamp queries, when the run had NHLPORT_DIAG_GPU_TIMESTAMPS=1.
+        has_exec = any(r.get("gpu_exec_ms", 0.0) > 0 for r in all_rows)
+        extra_h = " Median GPU exec ms | Median GPU busy est. ms |" if has_exec else ""
+        L.append("| Frame class (all windows) | Frames | Median dt ms | Median draws | Median refresh KiB | Median overlap lookups | Median GPU-thr ms |" + extra_h)
+        L.append("|---|---:|---:|---:|---:|---:|---:|" + ("---:|---:|" if has_exec else ""))
         for label, cls in (("light (dt < 25 ms)", light), ("heavy (dt >= 25 ms)", heavy)):
             m = class_medians(cls)
+            extra = f" {m['gpu_exec_ms']:.2f} | {m['gpu_busy_ms']:.2f} |" if has_exec else ""
             L.append(f"| {label} | {len(cls):,} | {m['dt_ms']:.2f} | {m['draws']:,.0f} | {m['refresh_kb']:,.0f} |"
-                     f" {m['tc_overlap']:,.0f} | {m['gpu_thr_ms']:.2f} |")
+                     f" {m['tc_overlap']:,.0f} | {m['gpu_thr_ms']:.2f} |" + extra)
+        if has_exec:
+            L.append("GPU exec = timestamp-measured GPU execution per presented frame (lower bound: present/flip"
+                     " and readback queues not covered); compare it with the 16.7 ms budget.\n")
         tot = sum(all_gaps.values())
         if tot:
             hist = ", ".join(f"{k}: {100.0 * v / tot:.0f}%" for k, v in sorted(all_gaps.items()))

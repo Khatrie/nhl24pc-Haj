@@ -2163,6 +2163,167 @@ static u64 ElapsedNanoseconds(std::chrono::steady_clock::time_point start) {
         .count();
 }
 
+// nhlport (TR P2-D): NHLPORT_OPT_REFRESH_STATS=1 logs refresh count, bytes and command-thread time
+// by size class, per heavy frame and every 600 frames.
+static bool RefreshStatsEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_OPT_REFRESH_STATS");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+// nhlport (TR P2-D): NHLPORT_OPT_REFRESH_SKIP=1 skips the refresh of an expanded image when the
+// image copy that follows overwrites all of it.
+static bool RefreshSkipEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_OPT_REFRESH_SKIP");
+        const bool on = v && v[0] == '1';
+        if (on) {
+            LOG_INFO(Render, "TR refresh skip enabled (expand refresh fully covered by the copy)");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// nhlport (TR P2-D): true when Runtime::CopyImage(src, dst) writes every texel of every
+// subresource of dst: same format and type, no 3D/depth/block special cases, and src at least as
+// large as dst in size, mips and layers.
+static bool ImageCopyCoversImage(const ImageInfo& src, const ImageInfo& dst) {
+    return src.pixel_format == dst.pixel_format && src.type == dst.type &&
+           dst.type != AmdGpu::ImageType::Color3D && !dst.props.is_block && !dst.props.is_depth &&
+           !src.props.is_depth && src.num_samples == dst.num_samples &&
+           src.resources.levels >= dst.resources.levels &&
+           src.resources.layers >= dst.resources.layers && src.size.width >= dst.size.width &&
+           src.size.height >= dst.size.height;
+}
+
+namespace {
+
+struct RefreshClassCounters {
+    std::atomic<u64> count{};
+    std::atomic<u64> bytes{};
+    std::atomic<u64> ns{};
+};
+
+struct RefreshStats {
+    static constexpr u64 SUMMARY_INTERVAL_FRAMES = 600;
+    static constexpr u64 HEAVY_FRAME_NS = 1'000'000;
+    std::array<RefreshClassCounters, 3> total;
+    std::array<RefreshClassCounters, 3> frame;
+    std::atomic<u64> expand_count{};
+    std::atomic<u64> expand_ns{};
+    std::atomic<u64> streamed_count{};
+    std::atomic<u64> streamed_bytes{};
+    std::atomic<u64> buffer_source_count{};
+    std::atomic<u64> buffer_source_bytes{};
+    std::atomic<u64> skipped_count{};
+    std::atomic<u64> skipped_bytes{};
+    std::atomic<u64> current_frame{};
+    std::atomic<u64> last_summary_frame{};
+    std::atomic<u64> heavy_frames{};
+};
+
+RefreshStats refresh_stats;
+
+u32 RefreshSizeClass(u64 bytes) {
+    return bytes < 64_KB ? 0 : bytes < 1_MB ? 1 : 2;
+}
+
+double NsToMs(u64 ns) {
+    return static_cast<double>(ns) / 1e6;
+}
+
+void RefreshStatsSummary() {
+    auto& s = refresh_stats;
+    constexpr auto r = std::memory_order_relaxed;
+    LOG_INFO(Render,
+             "TR refresh stats: <64K {} / {} KiB / {:.1f} ms, <1M {} / {} KiB / {:.1f} ms, >=1M {} / "
+             "{} KiB / {:.1f} ms; expand {} / {:.1f} ms; streamed {} / {} KiB; from GPU buffer {} / "
+             "{} KiB; skipped {} / {} KiB",
+             s.total[0].count.load(r), s.total[0].bytes.load(r) >> 10, NsToMs(s.total[0].ns.load(r)),
+             s.total[1].count.load(r), s.total[1].bytes.load(r) >> 10, NsToMs(s.total[1].ns.load(r)),
+             s.total[2].count.load(r), s.total[2].bytes.load(r) >> 10, NsToMs(s.total[2].ns.load(r)),
+             s.expand_count.load(r), NsToMs(s.expand_ns.load(r)), s.streamed_count.load(r),
+             s.streamed_bytes.load(r) >> 10, s.buffer_source_count.load(r),
+             s.buffer_source_bytes.load(r) >> 10, s.skipped_count.load(r),
+             s.skipped_bytes.load(r) >> 10);
+}
+
+void RefreshStatsAdvanceFrame(u64 frame) {
+    auto& s = refresh_stats;
+    constexpr auto r = std::memory_order_relaxed;
+    u64 prev = s.current_frame.load(r);
+    if (prev == frame || !s.current_frame.compare_exchange_strong(prev, frame, r)) {
+        return;
+    }
+    std::array<u64, 3> count{};
+    std::array<u64, 3> bytes{};
+    std::array<u64, 3> ns{};
+    u64 frame_ns = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        count[i] = s.frame[i].count.exchange(0, r);
+        bytes[i] = s.frame[i].bytes.exchange(0, r);
+        ns[i] = s.frame[i].ns.exchange(0, r);
+        frame_ns += ns[i];
+    }
+    if (frame_ns >= RefreshStats::HEAVY_FRAME_NS) {
+        const u64 k = s.heavy_frames.fetch_add(1, r);
+        if (k < 300 || k % 50 == 0) {
+            LOG_INFO(Render,
+                     "TR refresh frame f{}: {:.2f} ms; <64K {} / {} KiB / {:.2f} ms, <1M {} / {} KiB "
+                     "/ {:.2f} ms, >=1M {} / {} KiB / {:.2f} ms (heavy #{})",
+                     prev, NsToMs(frame_ns), count[0], bytes[0] >> 10, NsToMs(ns[0]), count[1],
+                     bytes[1] >> 10, NsToMs(ns[1]), count[2], bytes[2] >> 10, NsToMs(ns[2]), k);
+        }
+    }
+    if (frame - s.last_summary_frame.load(r) >= RefreshStats::SUMMARY_INTERVAL_FRAMES) {
+        s.last_summary_frame.store(frame, r);
+        RefreshStatsSummary();
+    }
+}
+
+void NoteRefreshStats(u64 bytes, u64 ns, bool expanding, bool streamed, bool from_buffer) {
+    auto& s = refresh_stats;
+    constexpr auto r = std::memory_order_relaxed;
+    RefreshStatsAdvanceFrame(VideoCore::Perf::gpu_frame.load(r));
+    const u32 size_class = RefreshSizeClass(bytes);
+    for (auto* counters : {&s.total[size_class], &s.frame[size_class]}) {
+        counters->count.fetch_add(1, r);
+        counters->bytes.fetch_add(bytes, r);
+        counters->ns.fetch_add(ns, r);
+    }
+    if (expanding) {
+        s.expand_count.fetch_add(1, r);
+        s.expand_ns.fetch_add(ns, r);
+    }
+    if (streamed) {
+        s.streamed_count.fetch_add(1, r);
+        s.streamed_bytes.fetch_add(bytes, r);
+    }
+    if (from_buffer) {
+        s.buffer_source_count.fetch_add(1, r);
+        s.buffer_source_bytes.fetch_add(bytes, r);
+    }
+}
+
+void NoteRefreshSkip(const ImageInfo& src, const ImageInfo& dst) {
+    auto& s = refresh_stats;
+    constexpr auto r = std::memory_order_relaxed;
+    const u64 k = s.skipped_count.fetch_add(1, r);
+    const u64 total = s.skipped_bytes.fetch_add(dst.guest_size, r) + dst.guest_size;
+    if (k < 20 || k % 1000 == 0) {
+        LOG_INFO(Render,
+                 "TR refresh skip #{}: expand {}x{} -> {}x{} {} @ {:#x}, {} KiB skipped ({} MiB total)",
+                 k, src.size.width, src.size.height, dst.size.width, dst.size.height,
+                 vk::to_string(dst.pixel_format), dst.guest_address, dst.guest_size >> 10,
+                 total >> 20);
+    }
+}
+
+} // Anonymous namespace
+
 ImageId TextureCache::CreateImage(const ImageInfo& info) {
     using Clock = std::chrono::steady_clock;
     const bool measure = Diag::Enabled();
@@ -2207,7 +2368,14 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
     const bool copy_gpu_data = src_image.SafeToDownload();
-    RefreshImage(new_image, true);
+    // nhlport (TR P2-D): with copy_gpu_data the copy below overwrites every texel the refresh would
+    // upload, so the guest read, detile and upload are dead work.
+    if (copy_gpu_data && new_image.info.num_samples == 1 && RefreshSkipEnabled() &&
+        ImageCopyCoversImage(src_image.info, new_image.info)) {
+        NoteRefreshSkip(src_image.info, new_image.info);
+    } else {
+        RefreshImage(new_image, true);
+    }
     u64 copy_ns = 0;
     if (copy_gpu_data) {
         new_image.content_hash = src_image.content_hash ? src_image.content_hash : 1ULL;
@@ -2853,6 +3021,14 @@ void TextureCache::RefreshImage(Image& image, bool expanding) {
         return;
     }
 
+    // nhlport (TR P2-D)
+    const bool refresh_stats_on = RefreshStatsEnabled();
+    const auto refresh_stats_start =
+        refresh_stats_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool refresh_from_buffer =
+        refresh_stats_on &&
+        buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size);
+
     scheduler.EndRendering();
 
     using Clock = std::chrono::steady_clock;
@@ -2898,6 +3074,10 @@ void TextureCache::RefreshImage(Image& image, bool expanding) {
     ApplyPortraitOverride(image);
     ApplyTextureOverride(image, guest_hash_before_upload);
     DumpImageToDisk(image);
+    if (refresh_stats_on) {
+        NoteRefreshStats(image.info.guest_size, ElapsedNanoseconds(refresh_stats_start), expanding,
+                         image.streamed, refresh_from_buffer);
+    }
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,

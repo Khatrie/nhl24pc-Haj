@@ -8,6 +8,7 @@
 #include <memory>
 #include <thread>
 #include <variant>
+#include <vector>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
@@ -129,6 +130,14 @@ private:
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
 
+    // nhlport (TR P2-G): the unmodified lookup, and the consecutive-draw reuse around it.
+    const GraphicsPipeline* GetGraphicsPipelineFull(const DrawIndirectParams params);
+    const GraphicsPipeline* TryReuseGraphicsPipeline(const DrawIndirectParams params);
+    void InitGraphicsReuse();
+    bool SameReuseRegs() const;
+    void CaptureGraphicsReuse(const GraphicsPipeline* pipeline);
+    void ReportGraphicsReuse();
+
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
     std::optional<std::vector<u32>> GetShaderPatch(u64 hash, Shader::HwStage stage, size_t perm_idx,
@@ -177,6 +186,62 @@ private:
     GraphicsPipelineKey graphics_key{};
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+
+    // nhlport (TR P2-G): memo of the last successful full graphics lookup (VS+PS stage
+    // configuration only). GPU command thread only; ReplaceShader only raises p2g_flush.
+    struct ReuseRegSpan {
+        u32 offset;
+        u32 size;
+    };
+    struct ReuseStage {
+        bool active{};
+        bool flatbuf_ok{};   // no fetch shader: the flattened user data alone feeds the spec
+        u64 hash{};
+        Program* program{};
+        Shader::Info* perm_info{}; // permutation info the pipeline was built with
+        std::vector<u32> flatbuf{};
+        Shader::Backend::Bindings start{}; // binding the stage's specialization started at
+    };
+    struct ReuseMemo {
+        bool valid{};
+        const GraphicsPipeline* pipeline{};
+        DrawIndirectParams params{};
+        std::vector<u8> regs{};
+        std::array<ReuseStage, 2> stages{}; // 0 = Fragment, 1 = Vertex
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        Shader::Gcn::FetchShaderData* fetch_shader{};
+        std::array<size_t, MaxShaderStages> stage_hashes{};
+        const void* scratch_owner{}; // thread whose specialization scratch matches
+    };
+    struct ReuseStats {
+        u64 lookups{};
+        u64 reuses{};
+        u64 reuse_flatbuf{};
+        u64 reuse_spec{};
+        u64 miss_invalid{};
+        u64 miss_state{};
+        u64 miss_program{};
+        u64 miss_spec{};
+        u64 miss_vfmt{};
+        u64 miss_bind{};
+        u64 no_capture{};
+        u64 verified{};
+        u64 mismatches{};
+        u64 replay_mismatches{};
+        u64 reported{};
+    };
+    bool p2g_enabled{};
+    bool p2g_verify{};
+    bool p2g_capture_ok{};
+    std::atomic<bool> p2g_flush{false};
+    std::vector<ReuseRegSpan> p2g_spans;
+    ReuseMemo p2g_memo{};
+    ReuseStats p2g_stats{};
+    std::array<Program*, MaxShaderStages> p2g_stage_program{};
+    std::array<Shader::Info*, MaxShaderStages> p2g_stage_perm_info{};
+    std::array<u64, MaxShaderStages> p2g_stage_hash{};
+    std::array<Shader::StageSpecialization, 2> p2g_probe{};
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

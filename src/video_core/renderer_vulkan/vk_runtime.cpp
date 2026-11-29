@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <boost/container/small_vector.hpp>
 #include "common/alignment.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -103,6 +104,18 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
     memory_barrier.dstAccessMask =
         vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+
+    // nhlport (TR P2-F): exact, cheaper buffer barrier tracking; default off.
+    const auto env_is_1 = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && v[0] == '1' && v[1] == '\0';
+    };
+    if (env_is_1("NHLPORT_OPT_BARRIER_FAST")) {
+        barrier_fast_mode =
+            env_is_1("NHLPORT_OPT_BARRIER_FAST_VERIFY") ? BARRIER_FAST_VERIFY : BARRIER_FAST_ON;
+        LOG_INFO(Render_Vulkan, "Barrier fast tracking on (NHLPORT_OPT_BARRIER_FAST=1){}",
+                 barrier_fast_mode == BARRIER_FAST_VERIFY ? ", verify mode" : "");
+    }
 }
 
 void Runtime::TickFrame() {
@@ -721,10 +734,21 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
         // Writes to it are never recorded, so a read-side check can never find one.
         return false;
     }
+    // nhlport (TR P2-F)
+    bool fast_access = false;
+    if (barrier_fast_mode != BARRIER_FAST_OFF) {
+        fast_access = IsBufferAccessedFast(handle, offset, size, check_read_access);
+        if (barrier_fast_mode == BARRIER_FAST_ON) {
+            return fast_access;
+        }
+    }
     MakeCurrent(handle);
     bool has_access = resource->write_ranges.Overlaps(offset, offset + size);
     if (check_read_access && !has_access) {
         has_access |= resource->read_ranges.Overlaps(offset, offset + size);
+    }
+    if (barrier_fast_mode == BARRIER_FAST_VERIFY) [[unlikely]] {
+        VerifyBarrierFast(fast_access != has_access);
     }
     return has_access;
 }
@@ -738,7 +762,10 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         // A read of a region nothing on the GPU writes needs no write-after-read barrier.
         return;
     }
-    MakeCurrent(handle);
+    // nhlport (TR P2-F): the fast tracker replaces this lookup when it is on alone.
+    if (barrier_fast_mode != BARRIER_FAST_ON) {
+        MakeCurrent(handle);
+    }
 
     const Interval range = {
         .start = offset,
@@ -757,11 +784,34 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
 
-    if (src_access & WRITE_MASK) {
-        resource->write_ranges.Add(range);
+    // nhlport (TR P2-F): the barrier masks below are the same either way; only the range sets
+    // (which feed IsBufferAccessed) are kept by the fast tracker.
+    if (barrier_fast_mode != BARRIER_FAST_OFF) {
+        AccessBufferFast(handle, range, static_cast<bool>(src_access & WRITE_MASK),
+                         static_cast<bool>(src_access & READ_MASK));
     }
-    if (src_access & READ_MASK) {
-        resource->read_ranges.Add(range);
+    if (barrier_fast_mode != BARRIER_FAST_ON) {
+        if (src_access & WRITE_MASK) {
+            resource->write_ranges.Add(range);
+        }
+        if (src_access & READ_MASK) {
+            resource->read_ranges.Add(range);
+        }
+        if (barrier_fast_mode == BARRIER_FAST_VERIFY) [[unlikely]] {
+            const auto same = [](const BufferBarriers::AccessList& a,
+                                 const BufferBarriers::AccessList& b) {
+                return std::ranges::equal(a, b, [](const Interval& x, const Interval& y) {
+                    return x.start == y.start && x.end == y.end;
+                });
+            };
+            const bool differs = fast_resource->handle != resource->handle ||
+                                 !same(fast_resource->read_ranges, resource->read_ranges) ||
+                                 !same(fast_resource->write_ranges, resource->write_ranges);
+            VerifyBarrierFast(false);
+            if (differs) {
+                ++barrier_fast_stats.range_mismatches;
+            }
+        }
     }
 
     memory_barrier.srcStageMask |= src_stage;
@@ -814,6 +864,21 @@ void Runtime::FlushBarriers() {
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
 
     image_barriers.clear();
+    // nhlport (TR P2-F): keep the entries and their storage; only the live ones are reset.
+    if (barrier_fast_mode == BARRIER_FAST_VERIFY && fast_active != resources.size()) [[unlikely]] {
+        ++barrier_fast_stats.flush_mismatches;
+    }
+    for (std::size_t i = 0; i < fast_active; ++i) {
+        auto& entry = fast_resources[i];
+        entry.read_ranges.Clear();
+        entry.write_ranges.Clear();
+        entry.last_read = {};
+        entry.last_write = {};
+        entry.handle = nullptr;
+        fast_handles[i] = nullptr;
+    }
+    fast_active = 0;
+    fast_resource = nullptr;
     for (auto& resource : resources) {
         resource.read_ranges.Clear();
         resource.write_ranges.Clear();
@@ -832,6 +897,84 @@ void Runtime::MakeCurrent(const VideoCore::Buffer* handle) {
         return;
     }
     resource = &resources.emplace_back(handle);
+}
+
+// nhlport (TR P2-F): same lookup as MakeCurrent over a dense handle array; entries past
+// fast_active are reused with their interval storage instead of being allocated again.
+Runtime::FastBarriers& Runtime::MakeCurrentFast(const VideoCore::Buffer* handle) {
+    if (fast_resource && fast_resource->handle == handle) {
+        return *fast_resource;
+    }
+    for (std::size_t i = 0; i < fast_active; ++i) {
+        if (fast_handles[i] == handle) {
+            fast_resource = &fast_resources[i];
+            return *fast_resource;
+        }
+    }
+    if (fast_active == fast_resources.size()) {
+        fast_resources.emplace_back();
+        fast_handles.push_back(nullptr);
+    }
+    FastBarriers& entry = fast_resources[fast_active];
+    entry.handle = handle;
+    fast_handles[fast_active] = handle;
+    ++fast_active;
+    fast_resource = &entry;
+    return entry;
+}
+
+bool Runtime::IsBufferAccessedFast(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                                   bool check_read_access) {
+    const FastBarriers& entry = MakeCurrentFast(handle);
+    const u64 end = offset + size;
+    bool has_access = entry.write_ranges.Overlaps(offset, end);
+    if (check_read_access && !has_access) {
+        has_access = entry.read_ranges.Overlaps(offset, end);
+    }
+    return has_access;
+}
+
+void Runtime::AccessBufferFast(const VideoCore::Buffer* handle, const Interval& range,
+                               bool is_write, bool is_read) {
+    FastBarriers& entry = MakeCurrentFast(handle);
+    // A range inside an interval already in the set leaves the set unchanged, as with Add().
+    const auto update = [&](BufferBarriers::AccessList& list, Interval& last) {
+        if (range.start >= last.start && range.end <= last.end) {
+            ++barrier_fast_stats.skipped;
+            return;
+        }
+        if (range.start < range.end) {
+            last = list.AddMerge(range);
+        }
+    };
+    if (is_write) {
+        update(entry.write_ranges, entry.last_write);
+    }
+    if (is_read) {
+        update(entry.read_ranges, entry.last_read);
+    }
+    if (++barrier_fast_stats.accesses >= barrier_fast_stats.next_log) [[unlikely]] {
+        barrier_fast_stats.next_log += 1ULL << 20;
+        LOG_INFO(Render_Vulkan,
+                 "Barrier fast: accesses={} skipped={} live_buffers={} pooled={} | verify "
+                 "checks={} decision_mismatch={} range_mismatch={} flush_mismatch={}",
+                 barrier_fast_stats.accesses, barrier_fast_stats.skipped, fast_active,
+                 fast_resources.size(), barrier_fast_stats.checks,
+                 barrier_fast_stats.decision_mismatches, barrier_fast_stats.range_mismatches,
+                 barrier_fast_stats.flush_mismatches);
+    }
+}
+
+void Runtime::VerifyBarrierFast(bool decision_mismatch) {
+    ++barrier_fast_stats.checks;
+    if (decision_mismatch) {
+        ++barrier_fast_stats.decision_mismatches;
+        // Bounded: the first few, then only the periodic counter line.
+        if (barrier_fast_stats.decision_mismatches <= 8) {
+            LOG_INFO(Render_Vulkan, "Barrier fast verify: IsBufferAccessed differs (#{})",
+                     barrier_fast_stats.decision_mismatches);
+        }
+    }
 }
 
 } // namespace Vulkan
