@@ -512,14 +512,22 @@ public:
     void EnableDiagTimeline() {
         diag_timeline = true;
         work_semaphore.SetDiagTracked(true);
+        EnableGpuTimestamps();
     }
 
     static std::mutex submit_mutex;
 
 private:
-    void EndSession();
+    void EndSession(bool for_submit = false);
 
     void SubmitExecution(SubmitInfo& info);
+
+    // nhlport (TR P2-H): GPU timestamps around every submit (NHLPORT_DIAG_GPU_TIMESTAMPS=1).
+    struct GpuTimestamps;
+    void EnableGpuTimestamps();
+    void OpenGpuTimestamp(vk::CommandBuffer cmdbuf);
+    void CloseGpuTimestamp(vk::CommandBuffer cmdbuf);
+    void ReadGpuTimestamps(u64 completed_tick);
 
     void PriorityPendingOpsThread(std::stop_token stoken);
 
@@ -529,6 +537,7 @@ private:
     CommandPool command_pool;
     // nhlport (T1-03): declared after command_pool so the recorder stops before the pool goes.
     std::unique_ptr<CommandStream> stream;
+    std::unique_ptr<GpuTimestamps> gpu_ts;
     DynamicState dynamic_state;
     SessionFunc on_session{};
     SubmitFunc on_submit{};

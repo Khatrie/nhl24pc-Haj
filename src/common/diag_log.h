@@ -120,6 +120,12 @@ inline std::atomic<u64> gpu_lat_ns{0};          ///< submit -> completion latenc
 inline std::atomic<u64> gpu_lat_count{0};
 inline std::atomic<u64> gpu_lat_max_ns{0};      ///< max latency since the last frame (reset per frame)
 inline std::atomic<u64> gpu_busy_ns{0};         ///< estimated GPU busy time (draw queue)
+/// nhlport (TR P2-H): GPU execution time from timestamp queries (draw queue, union of submits,
+/// NHLPORT_DIAG_GPU_TIMESTAMPS=1).
+inline std::atomic<u64> gpu_exec_ns{0};
+inline std::atomic<u64> gpu_exec_submits{0}; ///< submits measured
+inline std::atomic<u64> gpu_exec_missed{0};  ///< submits whose timestamps could not be used
+inline std::atomic<bool> gpu_exec_active{false};
 inline std::atomic<u64> vk_submits{0};          ///< queue submits of the draw scheduler
 inline std::atomic<u64> swapchain_recreates{0};
 inline std::atomic<u64> cs_meta_clear{0};  ///< dispatches replaced by a metadata clear
@@ -321,6 +327,13 @@ void NoteLog(std::string_view log_class, int level, const char* file, int line, 
 /// Submit -> completion timeline of the draw scheduler (GPU latency / busy estimate).
 void OnGpuSubmit(u64 tick);
 void OnGpuComplete(u64 from_tick, u64 to_tick);
+
+/// nhlport (TR P2-H): called from OnGpuComplete with the highest completed draw-queue tick, one
+/// call at a time. nullptr unregisters and waits for a call in progress. Kept in constant-initialised,
+/// trivially destructible storage, so unregistering is safe after Shutdown and during static
+/// destruction. Returns false (not registered) once Shutdown has run.
+using GpuTimestampReader = void (*)(void* ctx, u64 completed_tick);
+bool SetGpuTimestampReader(GpuTimestampReader reader, void* ctx);
 
 /// Probes polled by the sampler thread / the present thread.
 using VramProbe = std::function<std::pair<u64, u64>()>; ///< (used bytes, budget bytes)

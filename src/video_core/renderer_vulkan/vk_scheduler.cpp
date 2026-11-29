@@ -4,6 +4,8 @@
 #include <vector>
 #include <unordered_map>
 #include <string>
+#include <array>
+#include <atomic>
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/thread.h"
@@ -22,6 +24,60 @@ namespace Vulkan {
 
 std::mutex Scheduler::submit_mutex;
 
+// nhlport (TR P2-H): two timestamp queries per tick (top of the first command buffer, bottom of
+// the last one), in a ring indexed by tick. The recording side runs on the thread that owns the
+// command buffer; the reading side runs under Diag's reader mutex.
+struct Scheduler::GpuTimestamps {
+    static constexpr u64 Ring = 1024;
+    static constexpr u64 RetryTicks = 8;
+
+    vk::Device device;
+    vk::QueryPool pool;
+    double period_ns = 1.0;
+    u64 mask = ~0ULL;
+    u64 open_tick = 0;
+    std::array<std::atomic<u64>, Ring> tags{};
+
+    u64 read_tick = 0;
+    bool have_prev = false;
+    u64 prev_raw = 0;
+    u64 prev_ext = 0;
+    u64 last_end = 0;
+    double frac_ns = 0.0;
+
+    u64 Extend(u64 raw) {
+        raw &= mask;
+        if (!have_prev) {
+            have_prev = true;
+            prev_raw = raw;
+            prev_ext = raw;
+            return raw;
+        }
+        const u64 forward = (raw - prev_raw) & mask;
+        if (forward <= (mask >> 1)) {
+            prev_ext += forward;
+        } else {
+            prev_ext -= (prev_raw - raw) & mask;
+        }
+        prev_raw = raw;
+        return prev_ext;
+    }
+
+    void Accumulate(u64 begin_raw, u64 end_raw) {
+        const u64 begin = Extend(begin_raw);
+        const u64 end = Extend(end_raw);
+        const u64 from = std::max(begin, last_end);
+        if (end > from) {
+            frac_ns += double(end - from) * period_ns;
+            const u64 whole = static_cast<u64>(frac_ns);
+            frac_ns -= double(whole);
+            Diag::C::gpu_exec_ns.fetch_add(whole, std::memory_order_relaxed);
+        }
+        last_end = std::max(last_end, end);
+        Diag::C::gpu_exec_submits.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
 Scheduler::Scheduler(const Instance& instance)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
     if (const char* v = std::getenv("NHLPORT_T1_DRAIN_STATS"); v && v[0] == '1') {
@@ -38,8 +94,15 @@ Scheduler::Scheduler(const Instance& instance)
 }
 
 Scheduler::~Scheduler() {
+    if (gpu_ts) {
+        Diag::SetGpuTimestampReader(nullptr, nullptr);
+    }
     // nhlport (T1-03): ~CommandStream drains, stops and joins the recorder.
     stream.reset();
+    if (gpu_ts) {
+        gpu_ts->device.destroyQueryPool(gpu_ts->pool);
+        gpu_ts.reset();
+    }
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif
@@ -51,6 +114,124 @@ void Scheduler::EnableCommandStream() {
     stream->SetTarget(sessions.back().primary);
     command_buffer_hook = true;
     LOG_INFO(Render_Vulkan, "T1 recorder on (NHLPORT_T1_RECORDER=1)");
+}
+
+void Scheduler::EnableGpuTimestamps() {
+    static const bool requested = [] {
+        const char* v = std::getenv("NHLPORT_DIAG_GPU_TIMESTAMPS");
+        return v && v[0] == '1';
+    }();
+    if (!requested || gpu_ts) {
+        return;
+    }
+    if (!Diag::Enabled()) {
+        LOG_WARNING(Render_Vulkan,
+                    "NHLPORT_DIAG_GPU_TIMESTAMPS=1 ignored: diagnostics are off (NHLPORT_DIAG=1)");
+        return;
+    }
+    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+    const u32 family = instance.GetGraphicsQueueFamilyIndex();
+    const u32 valid_bits = family < families.size() ? families[family].timestampValidBits : 0;
+    const float period = instance.GetTimestampPeriod();
+    if (valid_bits == 0 || !(period > 0.f)) {
+        LOG_WARNING(Render_Vulkan, "GPU timestamps unsupported on queue family {} ({} bits, {} ns)",
+                    family, valid_bits, period);
+        Diag::Eventf("gpu", "GPU timestamps unsupported ({} valid bits, period {} ns)", valid_bits,
+                     period);
+        return;
+    }
+    const vk::QueryPoolCreateInfo pool_ci = {
+        .queryType = vk::QueryType::eTimestamp,
+        .queryCount = static_cast<u32>(GpuTimestamps::Ring * 2),
+    };
+    auto [pool_result, pool] = instance.GetDevice().createQueryPool(pool_ci);
+    if (pool_result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "GPU timestamp query pool: {}", vk::to_string(pool_result));
+        return;
+    }
+    auto ts = std::make_unique<GpuTimestamps>();
+    ts->device = instance.GetDevice();
+    ts->pool = pool;
+    ts->period_ns = double(period);
+    ts->mask = valid_bits >= 64 ? ~0ULL : (1ULL << valid_bits) - 1;
+    ts->read_tick = CurrentTick();
+    gpu_ts = std::move(ts);
+    const bool registered = Diag::SetGpuTimestampReader(
+        [](void* ctx, u64 completed_tick) {
+            static_cast<Scheduler*>(ctx)->ReadGpuTimestamps(completed_tick);
+        },
+        this);
+    if (!registered) {
+        gpu_ts->device.destroyQueryPool(gpu_ts->pool);
+        gpu_ts.reset();
+        return;
+    }
+    LOG_INFO(Render_Vulkan, "GPU timestamps on (NHLPORT_DIAG_GPU_TIMESTAMPS=1): {} bits, {} ns",
+             valid_bits, period);
+    Diag::Eventf("gpu",
+                 "GPU timestamps on (draw scheduler, graphics queue): {} valid bits, {:.3f} ns per "
+                 "tick, ring of {} submits",
+                 valid_bits, period, GpuTimestamps::Ring);
+}
+
+void Scheduler::OpenGpuTimestamp(vk::CommandBuffer cmdbuf) {
+    auto& ts = *gpu_ts;
+    const u64 tick = CurrentTick();
+    const u32 query = static_cast<u32>(tick % GpuTimestamps::Ring) * 2;
+    ts.tags[tick % GpuTimestamps::Ring].store(0, std::memory_order_release);
+    cmdbuf.resetQueryPool(ts.pool, query, 2);
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, ts.pool, query);
+    ts.open_tick = tick;
+}
+
+void Scheduler::CloseGpuTimestamp(vk::CommandBuffer cmdbuf) {
+    auto& ts = *gpu_ts;
+    const u64 tick = ts.open_tick;
+    ts.open_tick = 0;
+    if (tick == 0) {
+        return;
+    }
+    const u32 query = static_cast<u32>(tick % GpuTimestamps::Ring) * 2;
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, ts.pool, query + 1);
+    if (tick + 1 != CurrentTick()) {
+        Diag::C::gpu_exec_missed.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    ts.tags[tick % GpuTimestamps::Ring].store(tick, std::memory_order_release);
+}
+
+void Scheduler::ReadGpuTimestamps(u64 completed_tick) {
+    auto& ts = *gpu_ts;
+    constexpr u64 Ring = GpuTimestamps::Ring;
+    const u64 oldest = completed_tick >= Ring ? completed_tick - Ring + 1 : 1;
+    if (ts.read_tick + 1 < oldest) {
+        Diag::C::gpu_exec_missed.fetch_add(oldest - (ts.read_tick + 1), std::memory_order_relaxed);
+    }
+    u64 t = std::max(ts.read_tick + 1, oldest);
+    for (; t <= completed_tick; ++t) {
+        auto& tag = ts.tags[t % Ring];
+        if (tag.load(std::memory_order_acquire) != t) {
+            continue;
+        }
+        std::array<u64, 4> data{};
+        const vk::Result result = ts.device.getQueryPoolResults(
+            ts.pool, static_cast<u32>(t % Ring) * 2, 2, sizeof(data),
+            static_cast<void*>(data.data()), vk::DeviceSize{2 * sizeof(u64)},
+            vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+        if (tag.load(std::memory_order_acquire) != t) {
+            continue;
+        }
+        if ((result != vk::Result::eSuccess && result != vk::Result::eNotReady) ||
+            ((data[1] == 0 || data[3] == 0) && completed_tick - t >= GpuTimestamps::RetryTicks)) {
+            Diag::C::gpu_exec_missed.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (data[1] == 0 || data[3] == 0) {
+            break;
+        }
+        ts.Accumulate(data[0], data[2]);
+    }
+    ts.read_tick = t - 1;
 }
 
 void Scheduler::CommandBufferHook(const std::source_location& loc) const {
@@ -260,6 +441,11 @@ void Scheduler::BeginSession() {
     };
     session.primary = command_pool.Commit();
     Check(session.primary.begin(begin_info));
+    // nhlport (TR P2-H): first command of the tick's first primary; the recorder is idle (drained
+    // by EndSession) and does not target this buffer yet.
+    if (gpu_ts && sessions.size() == 1) [[unlikely]] {
+        OpenGpuTimestamp(session.primary);
+    }
     if (stream) {
         stream->Drain(DrainReason::BeginSession);
         stream->SetTarget(session.primary);
@@ -278,7 +464,7 @@ void Scheduler::BeginSession() {
 #endif
 }
 
-void Scheduler::EndSession() {
+void Scheduler::EndSession(bool for_submit) {
     if (sessions.empty()) {
         return;
     }
@@ -298,6 +484,10 @@ void Scheduler::EndSession() {
     EndRendering();
     if (stream) {
         stream->Drain(DrainReason::EndSession);
+    }
+    // nhlport (TR P2-H): last command of the submitted primary, after the final drain.
+    if (gpu_ts && for_submit) [[unlikely]] {
+        CloseGpuTimestamp(session.primary);
     }
     Check(session.primary.end());
 }
@@ -322,7 +512,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         on_submit(info);
     }
 
-    EndSession();
+    EndSession(true);
 
     std::vector<vk::CommandBuffer> cmd_buffers;
     cmd_buffers.reserve(sessions.size() * 2);

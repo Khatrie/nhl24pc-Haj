@@ -127,6 +127,7 @@ struct Counters {
     u64 bound_buffers, bound_textures, stream_copy_bytes;
     std::array<u64, static_cast<size_t>(BufferStep::Count)> buffer_step_ns;
     u64 stream_buffers, cached_buffers;
+    u64 gpu_exec_ns, gpu_exec_submits, gpu_exec_missed;
 };
 
 /// A compute dispatch kind replaced by an emulator fast path (one entry per kind + shader).
@@ -235,6 +236,9 @@ Counters Snapshot() {
         .buffer_step_ns = buffer_step_ns,
         .stream_buffers = ld(C::draw_profile.stream_buffers),
         .cached_buffers = ld(C::draw_profile.cached_buffers),
+        .gpu_exec_ns = ld(C::gpu_exec_ns),
+        .gpu_exec_submits = ld(C::gpu_exec_submits),
+        .gpu_exec_missed = ld(C::gpu_exec_missed),
     };
 }
 
@@ -310,6 +314,7 @@ struct State {
     GpuRefreshProbe gpu_refresh_probe;
     std::thread gpu_poll;
     std::atomic<bool> gpu_poll_stop{false};
+    bool gpu_exec_column = false;
 
     // Audio starvation detection (present thread only).
     double last_audio_t = -1.0;
@@ -862,9 +867,11 @@ void FlushFrames(State& s) {
 void WriteSummary(State& s, double interval) {
     const Counters cur = Snapshot();
     std::string frames_part;
+    size_t window_frames = 0;
     {
         std::scoped_lock lk{s.frame_mutex};
         const size_t n = s.dts.size() - s.window_begin;
+        window_frames = n;
         if (n > 0) {
             std::vector<float> win(s.dts.begin() + s.window_begin, s.dts.end());
             std::sort(win.begin(), win.end());
@@ -924,8 +931,23 @@ void WriteSummary(State& s, double interval) {
         d(&Counters::audio_out), double(d(&Counters::audio_wait_ns)) / 1e6,
         d(&Counters::threads_created), d(&Counters::flip_full), d(&Counters::swap_recreates),
         ResolutionHistogram(s, true));
+    std::string gpu_exec_line;
+    if (C::gpu_exec_active.load(std::memory_order_relaxed)) {
+        const double exec_ms = double(d(&Counters::gpu_exec_ns)) / 1e6;
+        gpu_exec_line = fmt::format(
+            "gpu timestamps {:.0f} s: draw queue executing {:.0f}% ({:.1f} ms; {:.2f} ms per "
+            "presented frame, {:.2f} ms per gpu frame) over {} submits ({} not measured); "
+            "submit-to-completion estimate {:.0f}%",
+            interval, interval > 0 ? exec_ms / (interval * 10.0) : 0.0, exec_ms,
+            window_frames ? exec_ms / double(window_frames) : 0.0, exec_ms / frames,
+            d(&Counters::gpu_exec_submits), d(&Counters::gpu_exec_missed),
+            interval > 0 ? 100.0 * double(d(&Counters::busy_ns)) / (interval * 1e9) : 0.0);
+    }
     s.prev_summary = cur;
     WriteStamped(s, "summary", line);
+    if (!gpu_exec_line.empty()) {
+        WriteStamped(s, "summary", gpu_exec_line);
+    }
 }
 
 void SamplerThread() {
@@ -1467,8 +1489,14 @@ void Init() {
         LOG_ERROR(Config, "nhlport diag log: cannot open {}", (dir / "nhl24_diag.log").string());
         return;
     }
+    // nhlport (TR P2-H): the gpu_exec_ms column exists only with NHLPORT_DIAG_GPU_TIMESTAMPS=1, so
+    // the default CSV layout is unchanged.
+    if (const char* v = std::getenv("NHLPORT_DIAG_GPU_TIMESTAMPS"); v && v[0] == '1') {
+        s.gpu_exec_column = true;
+    }
     if (s.frames_csv) {
-        const std::string header = std::string{"session,"} + FramesHeader;
+        const std::string header =
+            std::string{"session,"} + FramesHeader + (s.gpu_exec_column ? ",gpu_exec_ms" : "");
         s.frames = OpenStacked(dir / "nhl24_frames.csv", header, append, max_bytes, s.session_id);
     }
     s.threads = OpenStacked(dir / "nhl24_threads.csv", "session,t_s,tid,name,cpu_pct", append,
@@ -1513,6 +1541,9 @@ void Init() {
         "NHLPORT_REDZONE_PARALLEL", "NHLPORT_REDZONE_DIGEST", "NHLPORT_REDZONE_CACHE",
         "NHLPORT_OPT_TEX_MEMO", "NHLPORT_OPT_TEX_MEMO_VERIFY", "NHLPORT_OPT_STREAM_COPY",
         "NHLPORT_OPT_STREAM_COPY_VERIFY", "NHLPORT_OPT_PROTECT_STATS",
+        "NHLPORT_DIAG_GPU_TIMESTAMPS", "NHLPORT_OPT_REFRESH_SKIP", "NHLPORT_OPT_REFRESH_STATS",
+        "NHLPORT_OPT_BARRIER_FAST", "NHLPORT_OPT_BARRIER_FAST_VERIFY", "NHLPORT_OPT_PIPE_REUSE",
+        "NHLPORT_OPT_PIPE_REUSE_VERIFY",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -1572,12 +1603,58 @@ void Flush() {
     }
 }
 
+namespace {
+// nhlport (TR P2-H): the timestamp reader slot lives outside State (a function-local static that
+// is destroyed at exit before the presenter's schedulers): constinit atomics with trivial
+// destructors, guarded by a spin flag, so ~Scheduler can unregister at any time.
+constinit std::atomic<GpuTimestampReader> gpu_ts_fn{nullptr};
+constinit std::atomic<void*> gpu_ts_ctx{nullptr};
+constinit std::atomic<bool> gpu_ts_busy{false};
+constinit std::atomic<bool> gpu_ts_closed{false};
+
+/// Bounded: gives up after 200 ms (Shutdown on a crash path).
+bool LockGpuTimestampSlot(bool bounded) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (gpu_ts_busy.exchange(true, std::memory_order_acquire)) {
+        if (bounded && std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void UnlockGpuTimestampSlot() {
+    gpu_ts_busy.store(false, std::memory_order_release);
+}
+} // namespace
+
+bool SetGpuTimestampReader(GpuTimestampReader reader, void* ctx) {
+    LockGpuTimestampSlot(false);
+    const bool accepted = !reader || !gpu_ts_closed.load(std::memory_order_relaxed);
+    if (accepted) {
+        gpu_ts_fn.store(reader, std::memory_order_relaxed);
+        gpu_ts_ctx.store(reader ? ctx : nullptr, std::memory_order_relaxed);
+        C::gpu_exec_active.store(reader != nullptr, std::memory_order_release);
+    }
+    UnlockGpuTimestampSlot();
+    return accepted;
+}
+
 void Shutdown(const char* reason) {
     State& s = S();
     if (!s.initialized.load(std::memory_order_acquire) || s.shutdown_done.exchange(true)) {
         return;
     }
     C::enabled.store(false, std::memory_order_release);
+    // nhlport (TR P2-H): stop timestamp reads; bounded wait for a read in progress (crash paths).
+    gpu_ts_closed.store(true, std::memory_order_relaxed);
+    C::gpu_exec_active.store(false, std::memory_order_release);
+    if (LockGpuTimestampSlot(true)) {
+        gpu_ts_fn.store(nullptr, std::memory_order_relaxed);
+        gpu_ts_ctx.store(nullptr, std::memory_order_relaxed);
+        UnlockGpuTimestampSlot();
+    }
 #ifdef _WIN32
     if (CpSampler::thread.joinable()) {
         CpSampler::stop.store(true, std::memory_order_relaxed);
@@ -1871,7 +1948,7 @@ void OnGpuComplete(u64 from_tick, u64 to_tick) {
         from_tick = to_tick - TimelineRing;
     }
     const s64 now = NowNs();
-    std::scoped_lock lk{s.tl_mutex};
+    std::unique_lock lk{s.tl_mutex};
     for (u64 t = from_tick + 1; t <= to_tick; ++t) {
         const s64 submit = s.submit_ns[t % TimelineRing].exchange(0, std::memory_order_relaxed);
         if (submit == 0 || submit > now) {
@@ -1889,6 +1966,15 @@ void OnGpuComplete(u64 from_tick, u64 to_tick) {
             C::gpu_busy_ns.fetch_add(u64(now - busy_from), std::memory_order_relaxed);
         }
         s.last_complete_ns = now;
+    }
+    lk.unlock();
+    // nhlport (TR P2-H): read the GPU timestamps of the completed ticks (no wait).
+    if (C::gpu_exec_active.load(std::memory_order_acquire) &&
+        LockGpuTimestampSlot(false)) {
+        if (const auto fn = gpu_ts_fn.load(std::memory_order_relaxed)) {
+            fn(gpu_ts_ctx.load(std::memory_order_relaxed), to_tick);
+        }
+        UnlockGpuTimestampSlot();
     }
 }
 
@@ -2127,6 +2213,10 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
         }
         fmt::format_to(std::back_inserter(row), ",{},{}", d(&Counters::stream_buffers),
                        d(&Counters::cached_buffers));
+        if (s.gpu_exec_column) {
+            fmt::format_to(std::back_inserter(row), ",{:.3f}",
+                           double(d(&Counters::gpu_exec_ns)) / 1e6);
+        }
         row += '\n';
         std::scoped_lock lk{s.frame_mutex};
         s.frames_buf += row;
