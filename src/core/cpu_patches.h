@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <span>
 
 #include "common/types.h"
@@ -83,7 +84,8 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size);
 /// Keeps Windows exception dispatch outside live guest red zones at faultable memory accesses.
 RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,
                                                   std::span<const uintptr_t> function_starts,
-                                                  bool parallel = false);
+                                                  bool parallel = false,
+                                                  const std::filesystem::path& analysis_cache_path = {});
 
 unsigned GetRedZonePatchThreadCount(bool parallel);
 u64 GetPatchTrampolineUsedSize(u64 module_addr);

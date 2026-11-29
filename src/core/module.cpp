@@ -12,6 +12,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
+#include "common/path_util.h"
 #include "common/sha1.h"
 #include "common/string_util.h"
 #include "core/aerolib/aerolib.h"
@@ -310,13 +311,22 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
         const bool parallel = red_zone_protection && is_executable && id == 0 &&
                               base_virtual_addr == MemoryPatcher::g_eboot_address &&
                               (!parallel_override || std::string_view{parallel_override} != "0");
+        const char* cache_override = std::getenv("NHLPORT_REDZONE_CACHE");
+        const bool cache_enabled = parallel && cache_override &&
+                                   std::string_view{cache_override} == "1";
         const auto patch_start = std::chrono::steady_clock::now();
         RedZonePatchResult total{};
         for (const auto& [segment_addr, segment_size] : executable_segments) {
+            std::filesystem::path analysis_cache_path;
+            if (cache_enabled) {
+                analysis_cache_path = Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
+                                      "redzone" /
+                                      fmt::format("{:x}.bin", segment_addr - base_virtual_addr);
+            }
             total +=
                 red_zone_protection
                     ? PatchRedZoneMemoryInstructions(segment_addr, segment_size, function_starts,
-                                                     parallel)
+                                                     parallel, analysis_cache_path)
                     : PatchCpuInstructionsStatically(segment_addr, segment_size, function_starts);
         }
         const auto patch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
