@@ -34,3 +34,5 @@ All six launches reached first frame and closed cleanly with matching digest `a9
 ## Default enabled
 
 The staged default-on build has SHA-256 `a7dc9dbd99d18af615252772e927fbd01c1bf1dc2e730b7830f69fd96c741e8f`. A launch with the cache variable unset created the cache (4.727 s patching, 11.433 s first frame), and the next launch reused it (2.844 s, 9.282 s). The `NHLPORT_REDZONE_CACHE=0` override bypassed the cache. All three runs reached first frame, shut down cleanly, and matched the baseline digest and patch counts.
+
+Owner full-run checkpoint `20261129-121505` hit the default cache and reused 261,829 function summaries. Static patching took 2.822 s and first frame arrived at 8.835 s. The run recorded 69,303 frames through 1,214.840 s and shut down cleanly, with no new crash dump. Digest and patch counts matched the baseline.
