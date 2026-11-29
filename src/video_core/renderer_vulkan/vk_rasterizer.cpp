@@ -594,6 +594,8 @@ void Rasterizer::OnSubmit() {
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+    // nhlport (TR P1-C): NHLPORT_OPT_PROTECT_STATS log, outside fault handlers and page locks.
+    page_manager.LogProtectStatsIfDue();
 }
 
 void Rasterizer::OnFence() {

@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
@@ -15,6 +21,7 @@
 #include "core/memory.h"
 #include "core/signals.h"
 #include "video_core/page_manager.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #ifndef _WIN64
@@ -92,6 +99,12 @@ struct PageManager::Impl {
     static constexpr size_t NUM_ADDRESS_PAGES = 1ULL << (40 - PM_PAGE_BITS);
     static constexpr size_t NUM_ADDRESS_LOCKS = NUM_ADDRESS_PAGES / NUM_REGION_PAGES;
     inline static Vulkan::Rasterizer* rasterizer;
+    // nhlport (TR P1-C): NHLPORT_OPT_PROTECT_STATS=1 counts protection changes.
+    inline static bool protect_stats = false;
+
+    enum class ProtectSource : u32 { Region = 0, Watchers = 1 };
+    void ProtectCounted(ProtectSource source, VAddr address, size_t size,
+                        Core::MemoryPermission perms);
 
     Impl() = default;
     virtual ~Impl() = default;
@@ -126,7 +139,13 @@ struct PageManager::Impl {
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
-                Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS, perms);
+                if (protect_stats) [[unlikely]] {
+                    ProtectCounted(ProtectSource::Watchers, range_begin << PM_PAGE_BITS,
+                                   range_pages << PM_PAGE_BITS, perms);
+                } else {
+                    Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS,
+                            perms);
+                }
                 range_pages = 0;
                 potential_pages = 0;
             }
@@ -201,7 +220,13 @@ struct PageManager::Impl {
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
-                Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS, perms);
+                if (protect_stats) [[unlikely]] {
+                    ProtectCounted(ProtectSource::Region, range_begin << PM_PAGE_BITS,
+                                   range_pages << PM_PAGE_BITS, perms);
+                } else {
+                    Protect(range_begin << PM_PAGE_BITS, range_pages << PM_PAGE_BITS,
+                            perms);
+                }
                 range_pages = 0;
                 potential_pages = 0;
             }
@@ -277,6 +302,176 @@ struct PageManager::Impl {
     };
     Common::MultiLevelPageTable<MutexTraits> locks;
 };
+
+// nhlport (TR P1-C): protection-change statistics, only touched when protect_stats is on.
+// ProtectCounted can run inside the guest fault handler with page locks held: it only
+// bumps lock-free counters; the log line is written by LogProtectStatsIfDue.
+// "cmd" = GPU command thread, "other" = guest threads (write/read faults, readback waits).
+// Protect = access reduced (track), unprotect = back to read-write (untrack).
+namespace {
+struct ProtectClassStats {
+    std::atomic<u64> calls{0};
+    std::atomic<u64> pages{0};
+    std::atomic<u64> ns{0};
+    std::atomic<u64> max_ns{0};
+};
+struct ProtectStats {
+    std::array<ProtectClassStats, 4> cls{}; // [cmd prot, cmd unprot, other prot, other unprot]
+    std::array<std::atomic<u64>, 2> cmd_by_source{}; // Region, Watchers
+    std::array<std::atomic<u64>, 4> cmd_pages_hist{}; // 1, 2-16, 17-256, >256 pages
+    std::atomic<u64> cmd_draws_with_calls{0};
+    std::atomic<u64> cmd_same_draw_followups{0};
+    std::atomic<u64> cmd_same_draw_adjacent{0};
+    std::atomic<u64> cmd_hot_reprotect{0};
+    std::array<std::atomic<u64>, 4096> last_protect{}; // page << 16 | frame (direct-mapped)
+    std::atomic<u64> last_log_ns{0};
+    std::array<u64, 4> logged_calls{};
+    std::array<u64, 4> logged_pages{};
+    std::array<u64, 4> logged_ns{};
+    std::array<u64, 2> logged_source{};
+    std::array<u64, 4> logged_hist{};
+    u64 logged_draws_with_calls{};
+    u64 logged_followups{};
+    u64 logged_adjacent{};
+    u64 logged_hot{};
+    u64 logged_draws{};
+    u64 logged_frames{};
+};
+ProtectStats protect_stats_data;
+
+struct ProtectDrawState {
+    u64 draw_tag; // draw id + 1, 0 = none
+    VAddr begin;
+    VAddr end;
+    Core::MemoryPermission perms;
+};
+static_assert(std::is_trivially_default_constructible_v<ProtectDrawState>);
+thread_local ProtectDrawState protect_draw_state;
+
+constexpr u64 ProtectStatsLogIntervalNs = 10ULL * 1000 * 1000 * 1000;
+
+u64 TakeDelta(u64 now, u64& logged) {
+    const u64 delta = now - logged;
+    logged = now;
+    return delta;
+}
+
+void LogProtectStats() {
+    const u64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    auto& s = protect_stats_data;
+    u64 last = s.last_log_ns.load(std::memory_order_relaxed);
+    if (last == 0) {
+        s.last_log_ns.compare_exchange_strong(last, now_ns, std::memory_order_relaxed);
+        return;
+    }
+    if (now_ns - last < ProtectStatsLogIntervalNs ||
+        !s.last_log_ns.compare_exchange_strong(last, now_ns, std::memory_order_relaxed)) {
+        return;
+    }
+    std::array<u64, 4> calls{};
+    std::array<u64, 4> pages{};
+    std::array<u64, 4> us{};
+    std::array<u64, 4> max_us{};
+    for (size_t i = 0; i < 4; ++i) {
+        calls[i] = TakeDelta(s.cls[i].calls.load(std::memory_order_relaxed), s.logged_calls[i]);
+        pages[i] = TakeDelta(s.cls[i].pages.load(std::memory_order_relaxed), s.logged_pages[i]);
+        us[i] = TakeDelta(s.cls[i].ns.load(std::memory_order_relaxed), s.logged_ns[i]) / 1000;
+        max_us[i] = s.cls[i].max_ns.exchange(0, std::memory_order_relaxed) / 1000;
+    }
+    std::array<u64, 2> source{};
+    for (size_t i = 0; i < 2; ++i) {
+        source[i] = TakeDelta(s.cmd_by_source[i].load(std::memory_order_relaxed),
+                              s.logged_source[i]);
+    }
+    std::array<u64, 4> hist{};
+    for (size_t i = 0; i < 4; ++i) {
+        hist[i] = TakeDelta(s.cmd_pages_hist[i].load(std::memory_order_relaxed), s.logged_hist[i]);
+    }
+    const u64 draws_with_calls = TakeDelta(
+        s.cmd_draws_with_calls.load(std::memory_order_relaxed), s.logged_draws_with_calls);
+    const u64 followups = TakeDelta(s.cmd_same_draw_followups.load(std::memory_order_relaxed),
+                                    s.logged_followups);
+    const u64 adjacent =
+        TakeDelta(s.cmd_same_draw_adjacent.load(std::memory_order_relaxed), s.logged_adjacent);
+    const u64 hot = TakeDelta(s.cmd_hot_reprotect.load(std::memory_order_relaxed), s.logged_hot);
+    const u64 draws = TakeDelta(VideoCore::Perf::draws.load(std::memory_order_relaxed) +
+                                    VideoCore::Perf::dispatches.load(std::memory_order_relaxed),
+                                s.logged_draws);
+    const u64 frames =
+        TakeDelta(VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), s.logged_frames);
+    const u64 cmd_calls = calls[0] + calls[1];
+    const double secs = double(now_ns - last) / 1e9;
+    LOG_INFO(Render,
+             "Protect stats ({:.1f}s, {} draws+dispatches, {} frames): "
+             "cmd prot {} calls {} pages {} us (max {} us), cmd unprot {} calls {} pages {} us "
+             "(max {} us), other prot {} calls {} pages {} us, other unprot {} calls {} pages "
+             "{} us (max {} us); cmd calls/draw {:.3f}, cmd us/draw {:.3f}, draws with calls "
+             "{}, same-draw followups {} (adjacent {}), hot reprotect {}; cmd source region "
+             "{} watchers {}; cmd pages/call hist 1:{} 2-16:{} 17-256:{} >256:{}",
+             secs, draws, frames, calls[0], pages[0], us[0], max_us[0], calls[1], pages[1],
+             us[1], max_us[1], calls[2], pages[2], us[2], calls[3], pages[3], us[3],
+             max_us[3], draws ? double(cmd_calls) / double(draws) : 0.0,
+             draws ? double(us[0] + us[1]) / double(draws) : 0.0, draws_with_calls,
+             followups, adjacent, hot, source[0], source[1], hist[0], hist[1], hist[2],
+             hist[3]);
+}
+} // namespace
+
+void PageManager::Impl::ProtectCounted(ProtectSource source, VAddr address, size_t size,
+                                       Core::MemoryPermission perms) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    Protect(address, size, perms);
+    const auto end = Clock::now();
+    const u64 ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    const u64 pages = size >> PM_PAGE_BITS;
+    const bool is_cmd = std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
+    const bool is_unprotect = perms == Core::MemoryPermission::ReadWrite;
+    auto& s = protect_stats_data;
+    auto& cls = s.cls[(is_cmd ? 0 : 2) + (is_unprotect ? 1 : 0)];
+    cls.calls.fetch_add(1, std::memory_order_relaxed);
+    cls.pages.fetch_add(pages, std::memory_order_relaxed);
+    cls.ns.fetch_add(ns, std::memory_order_relaxed);
+    u64 prev_max = cls.max_ns.load(std::memory_order_relaxed);
+    while (ns > prev_max &&
+           !cls.max_ns.compare_exchange_weak(prev_max, ns, std::memory_order_relaxed)) {
+    }
+    if (!is_cmd) {
+        return;
+    }
+    s.cmd_by_source[std::to_underlying(source)].fetch_add(1, std::memory_order_relaxed);
+    const size_t bucket = pages <= 1 ? 0 : pages <= 16 ? 1 : pages <= 256 ? 2 : 3;
+    s.cmd_pages_hist[bucket].fetch_add(1, std::memory_order_relaxed);
+
+    const u64 draw_id = VideoCore::Perf::draws.load(std::memory_order_relaxed) +
+                        VideoCore::Perf::dispatches.load(std::memory_order_relaxed);
+    auto& d = protect_draw_state;
+    if (d.draw_tag != draw_id + 1) {
+        s.cmd_draws_with_calls.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        s.cmd_same_draw_followups.fetch_add(1, std::memory_order_relaxed);
+        if (d.perms == perms && (address == d.end || address + size == d.begin)) {
+            s.cmd_same_draw_adjacent.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    d.draw_tag = draw_id + 1;
+    d.begin = address;
+    d.end = address + size;
+    d.perms = perms;
+
+    if (!is_unprotect) {
+        const u64 page = address >> PM_PAGE_BITS;
+        const u64 frame = VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed) & 0xffff;
+        auto& slot = s.last_protect[(page * 0x9E3779B97F4A7C15ULL) >> 52];
+        const u64 old = slot.exchange((page << 16) | frame, std::memory_order_relaxed);
+        if ((old >> 16) == page && ((frame - (old & 0xffff)) & 0xffff) <= 1) {
+            s.cmd_hot_reprotect.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
 
 #ifdef __linux__
 struct UffdImpl : public PageManager::Impl {
@@ -446,6 +641,11 @@ struct SignalImpl : public PageManager::Impl {
 };
 
 PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
+    // nhlport (TR P1-C): opt-in protection statistics, off by default.
+    if (const char* v = std::getenv("NHLPORT_OPT_PROTECT_STATS"); v && v[0] == '1') {
+        Impl::protect_stats = true;
+        LOG_INFO(Render, "Page protection statistics on (NHLPORT_OPT_PROTECT_STATS=1)");
+    }
 #ifdef __linux__
     if (EmulatorSettings.IsUserfaultfdTracking()) {
         try {
@@ -480,6 +680,13 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bou
                                               const RegionBits& read_mask, PageOp write_op,
                                               PageOp read_op) const {
     impl->UpdatePageWatchersForRegion(base_addr, bounds, write_mask, read_mask, write_op, read_op);
+}
+
+// nhlport (TR P1-C): call from an ordinary command-thread point, never from a fault handler.
+void PageManager::LogProtectStatsIfDue() const {
+    if (Impl::protect_stats) [[unlikely]] {
+        LogProtectStats();
+    }
 }
 
 } // namespace VideoCore

@@ -32,6 +32,14 @@ namespace VideoCore {
 static constexpr size_t GDS_BUFFER_SIZE = 64_KB;
 static constexpr size_t STREAM_BUFFER_SIZE = 128_MB;
 
+// nhlport (TR P1-B): NHLPORT_OPT_STREAM_COPY=1 sends the read-only guest copies of ObtainBuffer
+// to a separate stream buffer in host memory, so they go to system RAM instead of across PCIe
+// (BAR). Every other stream_buffer user (LDS, flatbuf, clip planes, detile params) is unchanged.
+static bool StreamCopyHostMemory() {
+    const char* v = std::getenv("NHLPORT_OPT_STREAM_COPY");
+    return v && v[0] == '1';
+}
+
 static constexpr auto ARENA_USAGE =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
     vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
@@ -62,6 +70,39 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       transfer_semaphore{instance}, memory_semaphore{instance} {
+    // nhlport (TR P1-B): host-memory copy target, stream-copy counters and the repeat probe.
+    {
+        const char* verify_env = std::getenv("NHLPORT_OPT_STREAM_COPY_VERIFY");
+        stream_copy_probe = verify_env && verify_env[0] == '1';
+        if (StreamCopyHostMemory()) {
+            host_stream_buffer = std::make_unique<StreamBuffer>(
+                instance, scheduler, MemoryType::HostUncached, STREAM_BUFFER_SIZE);
+            // Same rule as the rasterizer's NHLPORT_OPT_STREAM_UNTRACKED (default on). The GPU
+            // never writes this buffer, so its reads need no barrier tracking either.
+            const char* untracked_env = std::getenv("NHLPORT_OPT_STREAM_UNTRACKED");
+            if (!(untracked_env && untracked_env[0] == '0')) {
+                runtime.SetUntrackedHostReadBuffer(host_stream_buffer.get());
+            }
+        }
+        stream_copy_stats = host_stream_buffer || stream_copy_probe;
+        if (stream_copy_probe) {
+            stream_copy_probes.resize(STREAM_COPY_PROBE_ENTRIES);
+        }
+        if (stream_copy_stats) {
+            const StreamBuffer& target = host_stream_buffer ? *host_stream_buffer : stream_buffer;
+            VkMemoryPropertyFlags flags{};
+            vmaGetAllocationMemoryProperties(instance.GetAllocator(), target.buffer.allocation,
+                                             &flags);
+            LOG_INFO(Render,
+                     "P1-B stream copies: {} buffer, flags {:#x} (device local {}, coherent {}, "
+                     "cached {}), repeat probe {}",
+                     host_stream_buffer ? "host" : "stream", flags,
+                     (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
+                     (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0,
+                     (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0,
+                     stream_copy_probe ? "on" : "off");
+        }
+    }
     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
     {
         const char* env = std::getenv("NHLPORT_READBACK_DRAIN");
@@ -711,6 +752,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         ImageBufferTiming* timing) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+        if (stream_copy_stats) [[unlikely]] {
+            return ObtainStreamCopy(device_addr, size);
+        }
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
         stream_buffer.Commit();
@@ -733,6 +777,68 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         NoteGpuWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
+}
+
+// nhlport (TR P1-B): the stream-copy branch of ObtainBuffer with either switch on. Same copy,
+// alignment and commit as the default branch; only the target buffer may differ.
+std::pair<const Buffer*, u64> BufferCache::ObtainStreamCopy(VAddr device_addr, u32 size) {
+    StreamBuffer& target = host_stream_buffer ? *host_stream_buffer : stream_buffer;
+    const auto [data, offset] = target.Map(size, instance.UniformMinAlignment());
+    memory->CopySparseMemory(device_addr, data, size);
+    target.Commit();
+    Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
+    CountStreamCopy(device_addr, size);
+    return {&target, offset};
+}
+
+// nhlport (TR P1-B): command-thread only, like the stream buffers themselves. A repeat is a bind
+// of an (address, size) already copied in the current tick; "changed" counts repeats whose
+// guest bytes differ from the earlier copy, i.e. binds a same-tick reuse would have served stale.
+void BufferCache::CountStreamCopy(VAddr device_addr, u32 size) {
+    const auto bump = [](std::atomic<u64>& counter, u64 n) {
+        counter.store(counter.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    };
+    bump(stream_copy.copies, 1);
+    bump(stream_copy.bytes, size);
+    if (stream_copy_probe) {
+        const u64 tick = scheduler.CurrentTick();
+        const u64 hash = memory->HashSparseMemory(device_addr, size);
+        const u64 slot = ((device_addr >> 6) ^ (device_addr >> 18) ^ size) &
+                         (STREAM_COPY_PROBE_ENTRIES - 1);
+        auto& entry = stream_copy_probes[slot];
+        if (entry.tick == tick && entry.addr == device_addr && entry.size == size) {
+            bump(stream_copy.repeats, 1);
+            bump(stream_copy.repeat_bytes, size);
+            if (!IsRegionCpuModified(device_addr, size)) {
+                bump(stream_copy.repeat_cpu_clean, 1);
+            }
+            if (entry.hash != hash) {
+                bump(stream_copy.changed, 1);
+            }
+        }
+        entry = {.addr = device_addr, .tick = tick, .hash = hash, .size = size};
+    }
+    const u64 copies = stream_copy.copies.load(std::memory_order_relaxed);
+    if (copies < stream_copy_next_log) {
+        return;
+    }
+    stream_copy_next_log = copies + STREAM_COPY_LOG_INTERVAL;
+    const auto load = [](const std::atomic<u64>& counter) {
+        return counter.load(std::memory_order_relaxed);
+    };
+    constexpr double MiB = 1024.0 * 1024.0;
+    if (!stream_copy_probe) {
+        LOG_INFO(Render, "P1-B stream copy ({}): {} copies, {:.1f} MiB copied",
+                 host_stream_buffer ? "host" : "stream", copies,
+                 load(stream_copy.bytes) / MiB);
+        return;
+    }
+    LOG_INFO(Render,
+             "P1-B stream copy ({}): {} copies, {:.1f} MiB copied; same-tick repeats {} "
+             "({:.1f} MiB), tracker-clean {}, changed {}",
+             host_stream_buffer ? "host" : "stream", copies, load(stream_copy.bytes) / MiB,
+             load(stream_copy.repeats), load(stream_copy.repeat_bytes) / MiB,
+             load(stream_copy.repeat_cpu_clean), load(stream_copy.changed));
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size,

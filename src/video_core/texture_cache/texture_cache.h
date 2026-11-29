@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -502,6 +503,44 @@ private:
 
     void RememberMips(const ImageInfo& info);
     void ApplyRememberedMips(ImageInfo& info) const;
+
+    // nhlport (TR P1-A): FindImage memo for texture and storage bindings
+    // (NHLPORT_OPT_TEX_MEMO=1). An entry is valid while image_set_generation is unchanged;
+    // RegisterImage and UnregisterImage bump it.
+    struct TexMemoEntry {
+        ImageInfo info{};
+        SubresourceRange view_range{};
+        u64 generation{};
+        ImageId image_id{};
+        s32 view_mip{-1};
+        s32 view_slice{-1};
+        BindingType type{};
+        bool exact_fmt{};
+        bool valid{};
+    };
+    static constexpr size_t TEX_MEMO_ENTRIES = 2048;
+    static constexpr u64 TEX_MEMO_REPORT_INTERVAL = 500'000;
+    bool tex_memo_enabled{};
+    bool tex_memo_verify{};
+    bool overlap_pure{};
+    u64 image_set_generation{};
+    u64 tex_memo_reported_generation{};
+    u64 tex_memo_reported_lookups{};
+    u64 tex_memo_reported_hits{};
+    std::vector<TexMemoEntry> tex_memo;
+    std::atomic<u64> tex_memo_lookups{};
+    std::atomic<u64> tex_memo_hits{};
+    std::atomic<u64> tex_memo_stores{};
+    std::atomic<u64> tex_memo_uncacheable{};
+    std::atomic<u64> tex_memo_mismatches{};
+    std::atomic<u64> tex_memo_stale{};
+    std::atomic<u64> tex_memo_impure{};
+
+    size_t TexMemoSlot(const ImageDesc& desc, bool exact_fmt) const;
+    bool TexMemoMatches(const TexMemoEntry& entry, const ImageDesc& desc,
+                        bool exact_fmt) const;
+    ImageId TexMemoReplay(const TexMemoEntry& entry, ImageDesc& desc);
+    void TexMemoReport();
 };
 
 } // namespace VideoCore

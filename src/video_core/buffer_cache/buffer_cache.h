@@ -267,6 +267,32 @@ private:
     u32 block_shift{};
     u32 blocks_per_arena_page{};
     u32 blocks_per_arena_page_shift{};
+
+    // nhlport (TR P1-B): NHLPORT_OPT_STREAM_COPY / NHLPORT_OPT_STREAM_COPY_VERIFY state.
+    struct StreamCopyProbe {
+        VAddr addr{};
+        u64 tick{};
+        u64 hash{};
+        u32 size{};
+    };
+    struct StreamCopyStats {
+        std::atomic<u64> copies{0};
+        std::atomic<u64> bytes{0};
+        std::atomic<u64> repeats{0};
+        std::atomic<u64> repeat_bytes{0};
+        std::atomic<u64> repeat_cpu_clean{0};
+        std::atomic<u64> changed{0};
+    };
+    static constexpr u64 STREAM_COPY_LOG_INTERVAL = 3'000'000;
+    static constexpr u64 STREAM_COPY_PROBE_ENTRIES = 4096;
+    std::pair<const Buffer*, u64> ObtainStreamCopy(VAddr device_addr, u32 size);
+    void CountStreamCopy(VAddr device_addr, u32 size);
+    std::unique_ptr<StreamBuffer> host_stream_buffer;
+    bool stream_copy_stats{};
+    bool stream_copy_probe{};
+    u64 stream_copy_next_log{STREAM_COPY_LOG_INTERVAL};
+    StreamCopyStats stream_copy;
+    std::vector<StreamCopyProbe> stream_copy_probes;
 };
 
 } // namespace VideoCore

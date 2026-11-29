@@ -65,6 +65,16 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     pressure_gc_samplers = max_samplers * 7 / 8;
     critical_gc_samplers = max_samplers * 15 / 16;
 
+    // nhlport (TR P1-A): texture lookup memo, off by default.
+    if (const char* v = std::getenv("NHLPORT_OPT_TEX_MEMO"); v && v[0] == '1') {
+        tex_memo_enabled = true;
+        tex_memo.resize(TEX_MEMO_ENTRIES);
+        const char* verify = std::getenv("NHLPORT_OPT_TEX_MEMO_VERIFY");
+        tex_memo_verify = verify && verify[0] == '1';
+        LOG_INFO(Render, "texture lookup memo enabled ({} entries, verify {})",
+                 TEX_MEMO_ENTRIES, tex_memo_verify ? "on" : "off");
+    }
+
     // Set up garbage collection parameters.
     if (!instance.CanReportMemoryUsage()) {
         trigger_gc_memory = 0;
@@ -1798,6 +1808,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     VideoCore::Perf::tc_overlap.fetch_add(1, std::memory_order_relaxed);
     VideoCore::Perf::current_request = &image_info;
     VideoCore::Perf::current_binding = static_cast<u32>(binding);
+    overlap_pure = false; // nhlport (TR P1-A): set only by info-only results below
 
     auto& cache_image = slot_images[cache_image_id];
     const bool safe_to_delete =
@@ -1820,6 +1831,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         }
 
         if (const auto depth_image_id = ResolveDepthOverlap(image_info, binding, cache_image_id)) {
+            overlap_pure = depth_image_id == cache_image_id; // nhlport (TR P1-A): no recreate
             return {depth_image_id, -1, -1};
         }
 
@@ -1877,6 +1889,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 VideoCore::Perf::tc_incompatible.fetch_add(1, std::memory_order_relaxed);
                 NoteStaleAlias(cache_image_id);
             }
+            overlap_pure = is_compatible; // nhlport (TR P1-A)
             return {is_compatible ? result_id : ImageId{}, -1, -1};
         }
 
@@ -2046,6 +2059,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     }
                 }
                 VideoCore::Perf::tc_right_view.fetch_add(1, std::memory_order_relaxed);
+                overlap_pure = true; // nhlport (TR P1-A)
                 return {cache_image_id, mip, slice};
             }
         }
@@ -2264,11 +2278,144 @@ static bool HasSameColorBaseMipLayout(const ImageInfo& requested, const ImageInf
            valid_mip(cached);
 }
 
+// nhlport (TR P1-A): every request field that FindImage, ResolveOverlap and
+// HasSameColorBaseMipLayout can read; mips past the requested level count are never read.
+static bool SameImageRequest(const ImageInfo& a, const ImageInfo& b) {
+    if (a.guest_address != b.guest_address || a.guest_size != b.guest_size ||
+        a.pixel_format != b.pixel_format || a.type != b.type || a.resources != b.resources ||
+        a.size != b.size || a.num_bits != b.num_bits || a.num_samples != b.num_samples ||
+        a.pitch != b.pitch || a.tile_mode != b.tile_mode || a.array_mode != b.array_mode ||
+        a.micro_tiled_mips != b.micro_tiled_mips || a.bank_swizzle != b.bank_swizzle ||
+        a.alt_tile != b.alt_tile || a.stencil_addr != b.stencil_addr ||
+        a.stencil_size != b.stencil_size || a.meta_info.cmask_addr != b.meta_info.cmask_addr ||
+        a.meta_info.fmask_addr != b.meta_info.fmask_addr ||
+        a.meta_info.htile_addr != b.meta_info.htile_addr ||
+        a.meta_info.htile_clear_mask != b.meta_info.htile_clear_mask) {
+        return false;
+    }
+    if (a.props.is_volume != b.props.is_volume || a.props.is_tiled != b.props.is_tiled ||
+        a.props.is_pow2 != b.props.is_pow2 || a.props.is_block != b.props.is_block ||
+        a.props.is_depth != b.props.is_depth || a.props.has_stencil != b.props.has_stencil) {
+        return false;
+    }
+    const u32 levels =
+        std::clamp<u32>(a.resources.levels, 1u, static_cast<u32>(MAX_MIPS));
+    for (u32 m = 0; m < levels; ++m) {
+        const auto& lhs = a.mips_layout[m];
+        const auto& rhs = b.mips_layout[m];
+        if (lhs.size != rhs.size || lhs.pitch != rhs.pitch || lhs.height != rhs.height ||
+            lhs.offset != rhs.offset) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t TextureCache::TexMemoSlot(const ImageDesc& desc, bool exact_fmt) const {
+    const auto& info = desc.info;
+    const auto& range = desc.view_info.range;
+    u64 h = info.guest_address ^ (u64{info.guest_size} << 40);
+    h ^= (u64{static_cast<u32>(info.pixel_format)} << 32 | u64{info.size.width} << 16 |
+          u64{info.size.height}) *
+         0x9E3779B97F4A7C15ULL;
+    h ^= (u64{info.resources.levels} | u64{info.resources.layers} << 16 |
+          u64{range.base.level} << 32 | u64{range.base.layer} << 48) *
+         0xC2B2AE3D27D4EB4FULL;
+    h ^= u64{range.extent.levels} << 3 ^ u64{range.extent.layers} << 19 ^
+         u64{static_cast<u32>(desc.type)} << 35 ^ u64{exact_fmt} << 38;
+    h ^= h >> 31;
+    h *= 0x165667B19E3779F9ULL;
+    h ^= h >> 29;
+    return static_cast<size_t>(h & (TEX_MEMO_ENTRIES - 1));
+}
+
+bool TextureCache::TexMemoMatches(const TexMemoEntry& entry, const ImageDesc& desc,
+                                  bool exact_fmt) const {
+    return entry.valid && entry.generation == image_set_generation &&
+           entry.type == desc.type && entry.exact_fmt == exact_fmt &&
+           entry.view_range == desc.view_info.range && SameImageRequest(entry.info, desc.info);
+}
+
+ImageId TextureCache::TexMemoReplay(const TexMemoEntry& entry, ImageDesc& desc) {
+    VideoCore::Perf::current_request = nullptr;
+    Image& image = slot_images[entry.image_id];
+    image.tick_accessed_last = scheduler.CurrentTick();
+    TouchImage(image);
+    if (entry.view_mip > 0) {
+        desc.view_info.range.base.level = entry.view_mip;
+    }
+    if (entry.view_slice > 0) {
+        desc.view_info.range.base.layer = entry.view_slice;
+    }
+    return entry.image_id;
+}
+
+void TextureCache::TexMemoReport() {
+    const u64 lookups = tex_memo_lookups.load(std::memory_order_relaxed);
+    const u64 hits = tex_memo_hits.load(std::memory_order_relaxed);
+    const u64 interval_lookups = lookups - tex_memo_reported_lookups;
+    const u64 interval_hits = hits - tex_memo_reported_hits;
+    LOG_INFO(Render,
+             "TR tex memo: {} lookups, {} hits ({:.1f}% this interval), {} stored, {} "
+             "uncacheable, {} image-set changes this interval, {} verify mismatches, {} "
+             "verify impure, {} stale",
+             lookups, hits,
+             interval_lookups ? 100.0 * static_cast<double>(interval_hits) /
+                                    static_cast<double>(interval_lookups)
+                              : 0.0,
+             tex_memo_stores.load(std::memory_order_relaxed),
+             tex_memo_uncacheable.load(std::memory_order_relaxed),
+             image_set_generation - tex_memo_reported_generation,
+             tex_memo_mismatches.load(std::memory_order_relaxed),
+             tex_memo_impure.load(std::memory_order_relaxed),
+             tex_memo_stale.load(std::memory_order_relaxed));
+    tex_memo_reported_generation = image_set_generation;
+    tex_memo_reported_lookups = lookups;
+    tex_memo_reported_hits = hits;
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
     ImageId image_id{};
+
+    // nhlport (TR P1-A): results that depend only on the request and the registered image
+    // set are memoized until the next RegisterImage / UnregisterImage.
+    TexMemoEntry* memo_entry = nullptr;
+    ImageId memo_hit_id{};
+    s32 memo_hit_mip = -1;
+    s32 memo_hit_slice = -1;
+    SubresourceBase requested_base{};
+    u64 memo_generation = 0;
+    bool memo_uncacheable = false;
+    if (tex_memo_enabled &&
+        (desc.type == BindingType::Texture || desc.type == BindingType::Storage)) {
+        memo_entry = &tex_memo[TexMemoSlot(desc, exact_fmt)];
+        requested_base = desc.view_info.range.base;
+        memo_generation = image_set_generation;
+        if (tex_memo_lookups.fetch_add(1, std::memory_order_relaxed) %
+                TEX_MEMO_REPORT_INTERVAL ==
+            TEX_MEMO_REPORT_INTERVAL - 1) {
+            TexMemoReport();
+        }
+        if (TexMemoMatches(*memo_entry, desc, exact_fmt)) {
+            const ImageId cached_id = memo_entry->image_id;
+            if (slot_images.IsAllocated(cached_id) &&
+                True(slot_images[cached_id].flags & ImageFlagBits::Registered)) {
+                tex_memo_hits.fetch_add(1, std::memory_order_relaxed);
+                if (!tex_memo_verify) {
+                    return TexMemoReplay(*memo_entry, desc);
+                }
+                memo_hit_id = cached_id;
+                memo_hit_mip = memo_entry->view_mip;
+                memo_hit_slice = memo_entry->view_slice;
+            } else {
+                tex_memo_stale.fetch_add(1, std::memory_order_relaxed);
+                memo_entry->valid = false;
+            }
+        }
+    }
 
     // Check for a perfect match first
     ForEachImageWithAddress(info.guest_address, [&](ImageId cache_id, Image& cache_image) {
@@ -2289,6 +2436,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             return;
         }
         if (image_id) {
+            memo_uncacheable = true; // nhlport (TR P1-A): NoteStaleAlias below
             // nhlport: two cached images match the same address and size (aliases that were
             // never freed); the last one wins. Count and sample these ambiguous picks.
             VideoCore::Perf::tc_alias_pick.fetch_add(1, std::memory_order_relaxed);
@@ -2331,11 +2479,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                     (cached.info.resources.levels == 1 ||
                      False(cached.flags & ImageFlagBits::Dirty)) &&
                     HasSameColorBaseMipLayout(info, cached.info)) {
+                    memo_uncacheable = true; // nhlport (TR P1-A): reads image flags
                     ++padding_alias_count;
                     padding_alias_id = cache_id;
                     if (cached.SafeToDownload()) {
                         gpu_padding_alias_id = cache_id;
                     }
+                } else if (memo_entry && cached.info.guest_address == info.guest_address &&
+                           cached.info.guest_size < info.guest_size &&
+                           HasSameColorBaseMipLayout(info, cached.info)) {
+                    // nhlport (TR P1-A): rejected only by the Dirty flag, which is not keyed.
+                    memo_uncacheable = true;
                 }
             }
             if (gpu_padding_alias_id || padding_alias_count == 1) {
@@ -2375,6 +2529,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                 const auto& merged_info = image_id ? slot_images[image_id].info : info;
                 auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                     ResolveOverlap(merged_info, desc.type, cache_id, image_id);
+                memo_uncacheable |= !overlap_pure; // nhlport (TR P1-A)
                 if (overlap_image_id) {
                     image_id = overlap_image_id;
                     view_mip = overlap_view_mip;
@@ -2418,6 +2573,54 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     if (view_slice > 0) {
         desc.view_info.range.base.layer = view_slice;
+    }
+
+    // nhlport (TR P1-A): a memo store needs an unchanged image set and info-only decisions.
+    if (memo_entry) {
+        if (memo_hit_id) {
+            SubresourceBase memo_base = requested_base;
+            if (memo_hit_mip > 0) {
+                memo_base.level = memo_hit_mip;
+            }
+            if (memo_hit_slice > 0) {
+                memo_base.layer = memo_hit_slice;
+            }
+            // A re-run that was not info-only means a dependency the key misses.
+            const bool impure =
+                memo_uncacheable || image_set_generation != memo_generation;
+            if (impure || memo_hit_id != image_id ||
+                memo_base != desc.view_info.range.base) {
+                auto& counter = impure ? tex_memo_impure : tex_memo_mismatches;
+                const u64 k = counter.fetch_add(1, std::memory_order_relaxed);
+                if (k < 20 || k % 1000 == 0) {
+                    LOG_WARNING(Render_Vulkan,
+                                "TR tex memo {} #{}: binding {} {}x{} {} @ {:#x}: memo id {} "
+                                "level {} layer {}, lookup id {} level {} layer {}",
+                                impure ? "impure" : "mismatch", k,
+                                static_cast<u32>(desc.type), info.size.width,
+                                info.size.height, vk::to_string(info.pixel_format),
+                                info.guest_address, memo_hit_id.index, memo_base.level,
+                                memo_base.layer, image_id.index,
+                                desc.view_info.range.base.level,
+                                desc.view_info.range.base.layer);
+                }
+                memo_entry->valid = false;
+            }
+        } else if (!memo_uncacheable && image_set_generation == memo_generation) {
+            memo_entry->info = info;
+            memo_entry->view_range = desc.view_info.range;
+            memo_entry->view_range.base = requested_base;
+            memo_entry->generation = memo_generation;
+            memo_entry->image_id = image_id;
+            memo_entry->view_mip = view_mip;
+            memo_entry->view_slice = view_slice;
+            memo_entry->type = desc.type;
+            memo_entry->exact_fmt = exact_fmt;
+            memo_entry->valid = true;
+            tex_memo_stores.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            tex_memo_uncacheable.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     return image_id;
@@ -2718,6 +2921,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    ++image_set_generation; // nhlport (TR P1-A)
     VideoCore::Perf::tc_images.fetch_add(1, std::memory_order_relaxed);
     VideoCore::Perf::tc_created.fetch_add(1, std::memory_order_relaxed);
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -2746,6 +2950,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
+    ++image_set_generation; // nhlport (TR P1-A)
     VideoCore::Perf::tc_images.fetch_sub(1, std::memory_order_relaxed);
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         const auto& i = image.info;

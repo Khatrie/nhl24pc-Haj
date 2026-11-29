@@ -85,10 +85,17 @@ public:
         untracked_read_buffer = buffer;
     }
 
+    /// nhlport (TR P1-B): the NHLPORT_OPT_STREAM_COPY host stream buffer, which the GPU never
+    /// writes; its reads are untracked like the stream buffer's. Null when the switch is off.
+    void SetUntrackedHostReadBuffer(const VideoCore::Buffer* buffer) {
+        untracked_host_read_buffer = buffer;
+    }
+
 private:
     void MakeCurrent(const VideoCore::Buffer* handle);
 
     const VideoCore::Buffer* untracked_read_buffer{};
+    const VideoCore::Buffer* untracked_host_read_buffer{};
 
 private:
     const Instance& instance;

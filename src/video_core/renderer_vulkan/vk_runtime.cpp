@@ -715,7 +715,9 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
-    if (handle == untracked_read_buffer && !check_read_access) {
+    if ((handle == untracked_read_buffer ||
+         (untracked_host_read_buffer && handle == untracked_host_read_buffer)) &&
+        !check_read_access) {
         // Writes to it are never recorded, so a read-side check can never find one.
         return false;
     }
@@ -729,7 +731,8 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
                            vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
-    if (handle == untracked_read_buffer &&
+    if ((handle == untracked_read_buffer ||
+         (untracked_host_read_buffer && handle == untracked_host_read_buffer)) &&
         !(src_access & (vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
                         vk::AccessFlagBits2::eMemoryWrite))) {
         // A read of a region nothing on the GPU writes needs no write-after-read barrier.

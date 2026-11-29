@@ -46,6 +46,9 @@ public:
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) const;
 
+    /// nhlport (TR P1-C): writes the NHLPORT_OPT_PROTECT_STATS line at most every 10 s.
+    void LogProtectStatsIfDue() const;
+
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
         return Common::AlignDown(addr, PM_PAGE_SIZE);
