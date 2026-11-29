@@ -1724,6 +1724,10 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
     std::vector<uintptr_t> blocks{function_start};
     std::unordered_set<uintptr_t> visited;
     std::set<uintptr_t> indirect_branches;
+    const auto was_visited = [&](uintptr_t address) {
+        return visited.contains(address) ||
+               (decoder != nullptr && function.instructions.contains(address));
+    };
 
     while (true) {
         while (!blocks.empty()) {
@@ -1731,10 +1735,15 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
             blocks.pop_back();
 
             while (address >= function_start && address < function_end &&
-                   !visited.contains(address)) {
-                visited.insert(address);
+                   !was_visited(address)) {
+                if (decoder == nullptr) {
+                    visited.insert(address);
+                }
                 auto decoded = DecodeCodeInstruction(address, function_end, decoder);
                 if (decoded.instruction.length == 0) {
+                    if (decoder != nullptr) {
+                        visited.insert(address);
+                    }
                     break;
                 }
 
@@ -1779,7 +1788,7 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
             }
             for (const uintptr_t target : *targets) {
                 function.branch_targets.insert(target);
-                if (!visited.contains(target)) {
+                if (!was_visited(target)) {
                     blocks.push_back(target);
                     discovered_block = true;
                 }

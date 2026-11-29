@@ -19,6 +19,8 @@ Three additional parallel startup runs (`20261129-031216`, `031249`, `031317`) m
 
 Byte-validated skip of redundant `TryPatch` decoding: paired run `20261129-031933` / `032006` measured serial 17,248 ms and parallel 10,113 ms (decode 6,607 ms, apply 3,498 ms). All counts and digest `a9b6177463170c12` match. Previous parallel apply was 7,337–7,602 ms; total remains above the 25% speed gate. This is a single paired run, and gameplay and memory gates remain open.
 
+Parallel-only visited tracking experiment reuses the decoded-instruction map for successful addresses and retains the visited set for failed decodes. One run measured 9,118 ms total: 5,744 ms decode, 3,364 ms apply; digest and counts match serial baseline. This is one measurement; the 25% speed gate and full-match/memory gates remain open.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.
