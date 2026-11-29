@@ -377,7 +377,7 @@ BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAd
             Common::GetCurrentThreadName(), ranges));
     }
     // nhlport: which GPU-written ranges a readback actually downloads (first 40, then every 500th)
-    {
+    if (Diag::Enabled()) {
         static std::atomic<u64> count{0};
         const u64 n = count.fetch_add(1, std::memory_order_relaxed);
         if (n < 40 || n % 500 == 0) {

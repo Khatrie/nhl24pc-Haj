@@ -11,7 +11,7 @@
 //   <user>/log/nhl24_frames.csv   one row per presented frame (counters, resolution, CPU/GPU time)
 //   <user>/log/nhl24_threads.csv  per-second CPU usage of every thread of the process
 //
-// Enabled by default; NHLPORT_DIAG=0 turns everything off, NHLPORT_DIAG_FRAMES=0 skips the
+// Disabled by default; NHLPORT_DIAG=1 enables it, NHLPORT_DIAG_FRAMES=0 skips the
 // per-frame CSV, NHLPORT_DIAG_INTERVAL=<seconds> changes the summary period (default 10).
 // A user marker ("I saw a glitch now") comes from the hotkey (hotkey_diag_mark, F1 by default)
 // or from writing a note into <user>/captures/diagmark.
@@ -66,6 +66,7 @@ enum class BindPhase : u32 {
 /// Cheap global counters incremented by the emulator subsystems; the present thread turns them
 /// into per-frame deltas. All are cumulative since process start.
 namespace C {
+inline std::atomic<bool> enabled{false};
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls
@@ -249,7 +250,9 @@ private:
 };
 
 /// Whether the diagnostic log is active (cheap check for callers that build strings).
-bool Enabled();
+inline bool Enabled() {
+    return C::enabled.load(std::memory_order_relaxed);
+}
 
 /// Opens the files and starts the sampler thread. Needs the user directory (log path).
 void Init();

@@ -239,7 +239,6 @@ Counters Snapshot() {
 }
 
 struct State {
-    std::atomic<bool> enabled{false};
     std::atomic<bool> initialized{false};
     std::atomic<bool> shutdown_done{false};
     bool frames_csv = true;
@@ -1416,10 +1415,6 @@ void RegisterGpuCommandThread() {
 #endif
 }
 
-bool Enabled() {
-    return S().enabled.load(std::memory_order_relaxed);
-}
-
 void SetSessionInfo(std::string key, std::string value) {
     State& s = S();
     if (s.initialized.load(std::memory_order_acquire)) {
@@ -1540,7 +1535,7 @@ void Init() {
         std::fflush(s.threads);
     }
     s.initialized.store(true, std::memory_order_release);
-    s.enabled.store(true, std::memory_order_release);
+    C::enabled.store(true, std::memory_order_release);
     s.sampler = std::thread(SamplerThread);
     s.gpu_poll = std::thread(GpuPollThread);
 #ifdef _WIN32
@@ -1580,7 +1575,7 @@ void Shutdown(const char* reason) {
     if (!s.initialized.load(std::memory_order_acquire) || s.shutdown_done.exchange(true)) {
         return;
     }
-    s.enabled.store(false, std::memory_order_release);
+    C::enabled.store(false, std::memory_order_release);
 #ifdef _WIN32
     if (CpSampler::thread.joinable()) {
         CpSampler::stop.store(true, std::memory_order_relaxed);
@@ -1628,7 +1623,7 @@ void Shutdown(const char* reason) {
 
 void Event(const char* category, std::string message) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     WriteStamped(s, category, message);
@@ -1636,7 +1631,7 @@ void Event(const char* category, std::string message) {
 
 static void MarkFrame(std::string note, bool screenshot) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     u64 frame = 0;
@@ -1695,7 +1690,7 @@ bool CaptureMatchesDispatch(u64 pgm_hash) {
 
 void ArmCapture(std::string note) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     if (const char* mode = std::getenv("NHLPORT_DIAG_MARKER_ONLY");
@@ -1730,7 +1725,7 @@ bool ConsumeMarkerScreenshot() {
 
 void OnGpuFrameBoundary() {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     const u64 scene = s.largest_depth ? s.largest_depth : s.largest_any;
@@ -1748,11 +1743,11 @@ void OnGpuFrameBoundary() {
 }
 
 void NoteRenderPass(u32 width, u32 height, bool has_depth) {
-    State& s = S();
-    C::render_passes.fetch_add(1, std::memory_order_relaxed);
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
+    State& s = S();
+    C::render_passes.fetch_add(1, std::memory_order_relaxed);
     ++s.rp_in_frame;
     const u64 packed = (u64(width) << 32) | height;
     const u64 area = u64(width) * height;
@@ -1774,7 +1769,7 @@ void NoteRenderPass(u32 width, u32 height, bool has_depth) {
 
 void NoteComputeShortcut(const char* kind, u64 shader_hash, u64 target, std::string details) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     bool first = false;
@@ -1805,7 +1800,7 @@ void NotePipelineCompile(bool compute, u64 hash, double ms) {
     C::pipeline_compiles.fetch_add(1, std::memory_order_relaxed);
     C::pipeline_compile_ns.fetch_add(u64(ms * 1e6), std::memory_order_relaxed);
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     WriteStamped(s, "compile",
@@ -1818,7 +1813,7 @@ void NoteShaderCompile(std::string_view stage, u64 hash, double ms, bool permuta
     C::shader_compiles.fetch_add(1, std::memory_order_relaxed);
     C::shader_compile_ns.fetch_add(u64(ms * 1e6), std::memory_order_relaxed);
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     WriteStamped(s, "compile",
@@ -1829,7 +1824,7 @@ void NoteShaderCompile(std::string_view stage, u64 hash, double ms, bool permuta
 void NoteLog(std::string_view log_class, int level, const char* file, int line, const char* func,
              std::string_view message) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     // Warnings and errors from everywhere; renderer info lines too (they describe cache events).
@@ -1859,7 +1854,7 @@ void NoteLog(std::string_view log_class, int level, const char* file, int line, 
 void OnGpuSubmit(u64 tick) {
     C::vk_submits.fetch_add(1, std::memory_order_relaxed);
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     s.submit_ns[tick % TimelineRing].store(NowNs(), std::memory_order_relaxed);
@@ -1867,7 +1862,7 @@ void OnGpuSubmit(u64 tick) {
 
 void OnGpuComplete(u64 from_tick, u64 to_tick) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed) || to_tick <= from_tick) {
+    if (!C::enabled.load(std::memory_order_relaxed) || to_tick <= from_tick) {
         return;
     }
     if (to_tick - from_tick > TimelineRing) {
@@ -1928,7 +1923,7 @@ void SetGpuRefreshProbe(GpuRefreshProbe probe) {
 void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pending,
                       u64 flip_count) {
     State& s = S();
-    if (!s.enabled.load(std::memory_order_relaxed)) {
+    if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
     const Counters cur = Snapshot();

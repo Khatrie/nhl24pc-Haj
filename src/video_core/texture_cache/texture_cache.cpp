@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string_view>
 #include <array>
+#include <bit>
 #include <span>
 #include "common/diag_log.h"
 #include "common/io_file.h"
@@ -2218,6 +2219,51 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
+static bool HasSameColorBaseMipLayout(const ImageInfo& requested, const ImageInfo& cached) {
+    using AmdGpu::ArrayMode;
+    using AmdGpu::ImageType;
+    using AmdGpu::TileMode;
+
+    if (requested.type != ImageType::Color2D || cached.type != requested.type ||
+        requested.pixel_format != cached.pixel_format || requested.size != cached.size ||
+        requested.size.depth != 1 || requested.resources.levels != 1 ||
+        requested.resources.layers != 1 || cached.resources.levels == 0 ||
+        cached.resources.layers != 1 || requested.num_samples != 1 || cached.num_samples != 1 ||
+        requested.props.is_depth || cached.props.is_depth || requested.props.is_block ||
+        cached.props.is_block || requested.num_bits != cached.num_bits ||
+        requested.pitch != cached.pitch || requested.tile_mode != cached.tile_mode ||
+        requested.alt_tile != cached.alt_tile || requested.bank_swizzle != cached.bank_swizzle ||
+        requested.array_mode != ArrayMode::Array2DTiledThin1 ||
+        cached.array_mode != requested.array_mode || requested.micro_tiled_mips != 0 ||
+        (cached.micro_tiled_mips & 1) != 0) {
+        return false;
+    }
+    if ((requested.tile_mode != TileMode::Thin2DThin &&
+         requested.tile_mode != TileMode::Display2DThin) ||
+        requested.num_bits < 8 || requested.num_bits > 128 ||
+        !std::has_single_bit(requested.num_bits)) {
+        return false;
+    }
+
+    const auto valid_mip = [](const ImageInfo& info) {
+        const auto& mip = info.mips_layout[0];
+        const auto [tile_width, tile_height] =
+            GetMacroTileExtents(info.tile_mode, info.num_bits, 1, info.alt_tile);
+        const auto [base_tile_width, base_tile_height] =
+            GetMacroTileExtents(info.tile_mode, info.num_bits, 1, false);
+        return mip.offset == 0 && mip.pitch == info.pitch && mip.pitch >= info.size.width &&
+               mip.height >= info.size.height &&
+               mip.pitch % std::max(tile_width, base_tile_width) == 0 &&
+               mip.height % std::max(tile_height, base_tile_height) == 0 &&
+               mip.size <= info.guest_size &&
+               mip.size == u64{mip.pitch} * mip.height * info.num_bits / 8;
+    };
+    // These color modes fit one sample's microtile in a single split. At slice zero,
+    // the padded height changes the footprint but not the addresses of visible texels.
+    return requested.mips_layout[0].size == requested.guest_size && valid_mip(requested) &&
+           valid_mip(cached);
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
@@ -2272,17 +2318,68 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         SmallVector<ImageId, 8> image_ids;
         ForEachImageInRegion(info.guest_address, info.guest_size,
                              [&](ImageId id, Image&) { image_ids.push_back(id); });
-        for (const auto& cache_id : image_ids) {
-            view_mip = -1;
-            view_slice = -1;
+        const auto& view = desc.view_info.range;
+        if (view.base.level == 0 && view.base.layer == 0 && view.extent.levels == 1 &&
+            view.extent.layers == 1 && info.resources.levels == 1 && info.resources.layers == 1) {
+            ImageId padding_alias_id{};
+            ImageId gpu_padding_alias_id{};
+            u32 padding_alias_count = 0;
+            for (const auto cache_id : image_ids) {
+                const auto& cached = slot_images[cache_id];
+                if (cached.info.guest_address == info.guest_address &&
+                    cached.info.guest_size < info.guest_size &&
+                    (cached.info.resources.levels == 1 ||
+                     False(cached.flags & ImageFlagBits::Dirty)) &&
+                    HasSameColorBaseMipLayout(info, cached.info)) {
+                    ++padding_alias_count;
+                    padding_alias_id = cache_id;
+                    if (cached.SafeToDownload()) {
+                        gpu_padding_alias_id = cache_id;
+                    }
+                }
+            }
+            if (gpu_padding_alias_id || padding_alias_count == 1) {
+                const auto alias_id =
+                    gpu_padding_alias_id ? gpu_padding_alias_id : padding_alias_id;
+                const auto base_mip_size = slot_images[alias_id].info.mips_layout[0].size;
+                const bool competing_gpu_image = std::ranges::any_of(image_ids, [&](ImageId id) {
+                    const auto& image = slot_images[id];
+                    return id != alias_id && True(image.flags & ImageFlagBits::GpuModified) &&
+                           image.Overlaps(info.guest_address, base_mip_size);
+                });
+                if (!competing_gpu_image) {
+                    image_id = alias_id;
+                    if (Diag::Enabled()) {
+                        static std::atomic<u32> reports{0};
+                        if (reports.load(std::memory_order_relaxed) < 3 &&
+                            reports.fetch_add(1, std::memory_order_relaxed) < 3) {
+                            const auto& alias = slot_images[alias_id];
+                            LOG_INFO(Render_Vulkan,
+                                     "Reusing image {} base mip at {:#x}: cached mip size {:#x}, "
+                                     "requested size {:#x}, cached levels {}, binding {}, "
+                                     "GPU data {}, candidates {}, tick {}",
+                                     alias_id.index, info.guest_address, base_mip_size,
+                                     info.guest_size, alias.info.resources.levels, u32(desc.type),
+                                     alias.SafeToDownload(), image_ids.size(),
+                                     scheduler.CurrentTick());
+                        }
+                    }
+                }
+            }
+        }
+        if (!image_id) {
+            for (const auto& cache_id : image_ids) {
+                view_mip = -1;
+                view_slice = -1;
 
-            const auto& merged_info = image_id ? slot_images[image_id].info : info;
-            auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
-                ResolveOverlap(merged_info, desc.type, cache_id, image_id);
-            if (overlap_image_id) {
-                image_id = overlap_image_id;
-                view_mip = overlap_view_mip;
-                view_slice = overlap_view_slice;
+                const auto& merged_info = image_id ? slot_images[image_id].info : info;
+                auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
+                    ResolveOverlap(merged_info, desc.type, cache_id, image_id);
+                if (overlap_image_id) {
+                    image_id = overlap_image_id;
+                    view_mip = overlap_view_mip;
+                    view_slice = overlap_view_slice;
+                }
             }
         }
     }

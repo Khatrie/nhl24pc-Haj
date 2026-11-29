@@ -45,7 +45,7 @@ The font helper checks the game archives before writing and reports unsupported 
 
 - **Wrong controller actions:** If a face button opens the wrong screen, check for Steam Input or another remapper. Close Steam or disable Steam Input for the launcher shortcut, then relaunch and test the controller.
 - **Black ice or flicker:** Start with **Compatibility** and **Relaxed** GPU readbacks, then restart. Intermittent **Be a Pro** conversation flicker has been observed. A short clip and captures of the affected scene help identify the cause.
-- **Match-load crash:** If the game exits with `0xc0000005` after team selection, try **Red zone protection (Windows)** in the launcher and relaunch.
+- **Match-load crash:** Red zone protection is enabled automatically on Windows. If the game still exits after team selection, share the relevant logs when reporting the problem.
 - **Measure or capture a problem:** Open **Advanced → Diagnostics → Play with diagnostics**. Press **F1** when the issue occurs. Keep **F1 marks timing only** enabled for performance measurements. Clear it to add screenshots, draw logs, and GPU image dumps for graphics issues. Use **Open logs** and **Open captures** to find the session output.
 - **Investigate stutter or high CPU use:** `user/log/nhl24_frames.csv` records presented-frame timing, `nhl24_threads.csv` records per-thread CPU usage, and `nhl24_diag.log` records events and summaries. Comparing the same sequence after the caches have warmed helps separate compilation and loading hitches from sustained frame-pacing issues.
 - **Missing runtime DLL:** If Windows reports a missing `VCRUNTIME140.dll` or `MSVCP140.dll`, install the Microsoft Visual C++ 2015–2022 x64 Redistributable.
@@ -63,7 +63,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher\build_launcher.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_release.ps1 -Out build\release-stage
 ```
 
-The emulator and launcher build into `build\`. Stage into a separate directory when updating an existing installation to preserve its `user\` configuration. The release script assembles the executables, launcher images and user template. Optional mod and DLSS assets depend on the distribution.
+The emulator and launcher build into `build\`. Use a new empty output directory for a distributable package: the release script preserves existing files, including game data, logs and saves. It assembles the executables, launcher images and user template. Optional mod and DLSS assets depend on the distribution.
 
 See [PROJECT_STATUS.md](PROJECT_STATUS.md) for implementation notes, known issues, verification status, and pending work. Diagnostic developers can use [the run script](tools/run_nhl24.ps1), [the measurement script](tools/measure_nhl24.ps1), and [the capture report tool](tools/capture_report.py).
 

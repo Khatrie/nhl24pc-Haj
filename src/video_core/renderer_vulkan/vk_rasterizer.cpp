@@ -243,7 +243,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
 
-    VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+    if (Diag::Enabled()) {
+        VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!FilterDraw()) {
         phases.Mark(Diag::DrawPhase::Filter);
         return;
@@ -254,7 +256,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
     phases.Mark(Diag::DrawPhase::Pipeline);
     if (!pipeline) {
-        VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
 
@@ -263,7 +267,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
     if (!resources_bound) {
-        VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -323,7 +329,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
 
-    VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+    if (Diag::Enabled()) {
+        VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!FilterDraw()) {
         phases.Mark(Diag::DrawPhase::Filter);
         return;
@@ -337,7 +345,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     phases.Mark(Diag::DrawPhase::Pipeline);
     if (!pipeline) {
-        VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
 
@@ -346,7 +356,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
     if (!resources_bound) {
-        VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -420,7 +432,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 }
 
 void Rasterizer::DispatchDirect() {
-    VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    if (Diag::Enabled()) {
+        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
     RENDERER_TRACE;
     Diag::DrawPhaseTimer phases;
     struct MarkOnExit {
@@ -436,7 +450,9 @@ void Rasterizer::DispatchDirect() {
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
 
@@ -473,7 +489,9 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
-    VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    if (Diag::Enabled()) {
+        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
     RENDERER_TRACE;
     Diag::DrawPhaseTimer phases;
     struct MarkOnExit {
@@ -489,7 +507,9 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
-        VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
     }
 
