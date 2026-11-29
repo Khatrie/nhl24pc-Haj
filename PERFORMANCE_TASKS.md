@@ -13,7 +13,7 @@ Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in 
 | R-03 | Parallel decode and analysis | W1 | R-01 | REVIEW | — | Preserve serial patch order |
 | R-04 | Independent review | QA | R-02, R-03 | VERIFIED | — | Review after implementation |
 | R-05 | Build and static checks | Lead | R-04 | REVIEW | — | Incremental build passed; matching staged hashes, strings present; clean build not performed |
-| R-06 | Gameplay and digest checkpoint | Lead | R-05 | GAMEPLAY_REQUIRED | — | 256 KiB batches: 4.084–4.149 s parallel vs prior 17.755 s serial; latest build needs paired startup, memory and full-match checks |
+| R-06 | Gameplay and digest checkpoint | Lead | R-05 | GAMEPLAY_REQUIRED | — | Same-binary serial/parallel 17.457 / 4.211 s; first frame 23.168 / 10.691 s; digest/counts match. Memory and full-match checks remain |
 | R-07 | Default on and results | Lead | R-06 | BLOCKED | — | Only after acceptance |
 | R-08 | Disk analysis cache | — | R-07 | BLOCKED | — | Deferred to separate mandate |
 | P00 | Verify local source, executable, docs, branch | Lead | — | VERIFIED | `4ecb3fda` | — |

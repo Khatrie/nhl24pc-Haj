@@ -29,6 +29,8 @@ Compact no-effect functions: workers retain full records through control-flow an
 
 With compact results and 256 KiB / 512-function batches, three parallel runs measured 4,084 / 4,149 / 4,113 ms, 763 batches and zero serial re-decodes, with all patch counts and digest `a9b6177463170c12` matching the serial result. This is 23.0–23.4% of the recent 17,755 ms serial run (from the 192 KiB build, whose serial path is the same). The preceding 192 KiB paired run reached first frame in 10.917 s parallel / 23.497 s serial, with patching 4,507 / 17,755 ms. The 256 KiB build needs its own paired serial and first-frame verification, full-match gameplay and a defensible peak extra-memory measurement. One-second whole-process private samples during the three 256 KiB runs peaked at 1,429 / 1,605 / 1,605 MiB; they are not a transient allocation bound. Default remains serial.
 
+Final 256 KiB same-binary paired startup sessions `20261129-035528` / `035601`: serial patching 17,457 ms, parallel 4,211 ms (24.1%); first frame 23.168 / 10.691 s; warm-up 2,398 / 2,547 ms. Digest `a9b6177463170c12` and all patch counts match. Automated launches reached first frame and exited, not a match. Full-match gameplay and a defensible peak extra-memory measurement remain open before default-on.
+
 ## Baseline
 
 Source: the 82-minute Be a Pro session from November 26, 2026 (`release/user/log`, build `d6fdc8bf-dirty`). That build differs from `d2d799b7` only in `texture_cache.cpp`, because of the controller prompt-pack commit. Its environment had `NHLPORT_DIAG_FRAMES=1`, FIFO at 60 Hz, a 1920×1080 internal resolution, Relaxed readbacks, and pipeline caching enabled.
