@@ -1223,15 +1223,15 @@ uintptr_t GetRelativeTarget(const DecodedCodeInstruction& decoded) {
     return 0;
 }
 
-DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
-                                             Common::DecoderImpl* decoder = nullptr) {
-    DecodedCodeInstruction decoded{.address = address};
+void DecodeCodeInstructionInto(DecodedCodeInstruction& decoded, uintptr_t address, uintptr_t end,
+                               Common::DecoderImpl* decoder) {
+    decoded.address = address;
     const auto status = (decoder != nullptr ? decoder : Common::Decoder::Instance())
                             ->decodeInstruction(decoded.instruction, decoded.operands.data(),
                                                 reinterpret_cast<void*>(address), end - address);
     if (!ZYAN_SUCCESS(status)) {
         decoded.instruction.length = 0;
-        return decoded;
+        return;
     }
     if (decoder != nullptr) {
         std::memcpy(decoded.original_bytes.data(), reinterpret_cast<const void*>(address),
@@ -1336,6 +1336,12 @@ DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
             }
         }
     }
+}
+
+DecodedCodeInstruction DecodeCodeInstruction(uintptr_t address, uintptr_t end,
+                                             Common::DecoderImpl* decoder = nullptr) {
+    DecodedCodeInstruction decoded{};
+    DecodeCodeInstructionInto(decoded, address, end, decoder);
     return decoded;
 }
 
@@ -1739,9 +1745,19 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
                 if (decoder == nullptr) {
                     visited.insert(address);
                 }
-                auto decoded = DecodeCodeInstruction(address, function_end, decoder);
+                std::optional<DecodedCodeInstruction> local_decoded;
+                DecodedCodeInstruction* decoded_ptr;
+                if (decoder != nullptr) {
+                    decoded_ptr = &function.instructions.try_emplace(address).first->second;
+                    DecodeCodeInstructionInto(*decoded_ptr, address, function_end, decoder);
+                } else {
+                    local_decoded.emplace(DecodeCodeInstruction(address, function_end));
+                    decoded_ptr = &*local_decoded;
+                }
+                auto& decoded = *decoded_ptr;
                 if (decoded.instruction.length == 0) {
                     if (decoder != nullptr) {
+                        function.instructions.erase(address);
                         visited.insert(address);
                     }
                     break;
@@ -1757,7 +1773,9 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
                 if (branch_target >= function_start && branch_target < function_end) {
                     function.branch_targets.insert(branch_target);
                 }
-                function.instructions.emplace(address, decoded);
+                if (decoder == nullptr) {
+                    function.instructions.emplace(address, decoded);
+                }
 
                 if (decoded.instruction.meta.category == ZYDIS_CATEGORY_COND_BR) {
                     if (branch_target >= function_start && branch_target < function_end) {
