@@ -591,6 +591,8 @@ public:
             // Notify rasterizer about the fault.
             const VAddr addr = msg.arg.pagefault.address;
             const auto ptid = msg.arg.pagefault.feat.ptid;
+            Core::Memory::Instance()->BeforeGuestWrite(PageManager::GetPageAddr(addr),
+                                                       PageManager::PM_PAGE_SIZE);
             rasterizer->InvalidateMemory(addr, 1,
                                          ptid == rasterizer->GetGpuCommandProcessorThreadId());
 
@@ -632,6 +634,8 @@ struct SignalImpl : public PageManager::Impl {
         const auto is_gpu_thread =
             std::this_thread::get_id() == rasterizer->GetGpuCommandProcessorThread();
         if (Common::IsWriteError(context)) {
+            Core::Memory::Instance()->BeforeGuestWrite(PageManager::GetPageAddr(addr),
+                                                       PageManager::PM_PAGE_SIZE);
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
         } else {
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);
