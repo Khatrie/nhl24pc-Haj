@@ -137,6 +137,21 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             }
         }
     }
+    // nhlport (CP60-09a): memo of the cached ObtainBuffer branch, off unless
+    // NHLPORT_OPT_OBTAIN_MEMO=1; NHLPORT_OPT_OBTAIN_MEMO_VERIFY=1 runs the full path on every hit
+    // and compares.
+    {
+        const char* env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO");
+        obtain_memo = env && env[0] == '1';
+        const char* verify_env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO_VERIFY");
+        obtain_memo_verify = obtain_memo && verify_env && verify_env[0] == '1';
+        if (obtain_memo) {
+            obtain_memo_entries.resize(OBTAIN_MEMO_ENTRIES);
+            LOG_INFO(Render, "CP60-09a obtain memo enabled (verify {})",
+                     obtain_memo_verify ? "on: runs the full path on every hit and compares"
+                                        : "off");
+        }
+    }
     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
     {
         const char* env = std::getenv("NHLPORT_READBACK_DRAIN");
@@ -401,6 +416,7 @@ BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAd
         };
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
         gpu_modified_ranges.Subtract(address, size);
+        BumpObtainMemoGeneration();
     });
     // nhlport: the submission that has to be complete before the copy may read the data.
     u64 max_tick = 0;
@@ -716,6 +732,7 @@ void BufferCache::FinalizeReadback(PendingReadback& slot) {
     const VAddr start = slot.start;
     const u64 size = slot.size;
     slot.copies.clear();
+    BumpObtainMemoGeneration();
     slot.state.store(PendingReadback::State::Free, std::memory_order_relaxed);
     readbacks_ready.fetch_sub(1, std::memory_order_relaxed);
     readbacks_in_flight.fetch_sub(1, std::memory_order_release);
@@ -808,6 +825,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
         return {&stream_buffer, offset};
     }
+    if (obtain_memo && !timing && (is_written || !is_texel_buffer)) [[unlikely]] {
+        return ObtainBufferMemo(device_addr, size, is_written);
+    }
+    return ObtainBufferFull(device_addr, size, is_written, is_texel_buffer, timing);
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferFull(VAddr device_addr, u32 size,
+                                                            bool is_written, bool is_texel_buffer,
+                                                            ImageBufferTiming* timing) {
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
@@ -824,6 +850,90 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         NoteGpuWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
+}
+
+// nhlport (CP60-09a): the cached branch of ObtainBuffer, skipped for a repeat of an earlier call
+// with the same range and access while no generation moved: no page of the range changed CPU or
+// GPU state, no download, arena or residency change happened, and nothing wrote through the
+// backing view. The full path would upload nothing then and return the same arena and offset;
+// a written repeat in a new tick still records the GPU write tick.
+std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u32 size,
+                                                            bool is_written) {
+    auto& stats = obtain_memo_stats;
+    ++stats.lookups;
+    if (stats.lookups >= obtain_memo_next_log) {
+        obtain_memo_next_log = stats.lookups + OBTAIN_MEMO_LOG_INTERVAL;
+        LOG_INFO(Render,
+                 "CP60-09a obtain memo: {} lookups, {} hits ({:.1f}%); repeats lost to region "
+                 "{} / cache {} / backing {}; verified {} mismatches {}",
+                 stats.lookups, stats.hits,
+                 100.0 * static_cast<double>(stats.hits + stats.verified) /
+                     static_cast<double>(stats.lookups),
+                 stats.miss_region, stats.miss_cache, stats.miss_backing, stats.verified,
+                 stats.mismatches);
+    }
+    const u64 tick = scheduler.CurrentTick();
+    auto& entry = obtain_memo_entries[((device_addr >> 6) ^ (device_addr >> 18) ^ size ^
+                                       (u64{is_written} << 11)) &
+                                      (OBTAIN_MEMO_ENTRIES - 1)];
+    bool hit = false;
+    if (entry.arena && entry.addr == device_addr && entry.size == size &&
+        entry.is_written == is_written) {
+        if (entry.region_generation != memory_tracker->Generation(device_addr, size)) {
+            ++stats.miss_region;
+        } else if (entry.cache_generation !=
+                   obtain_memo_generation.load(std::memory_order_acquire)) {
+            ++stats.miss_cache;
+        } else if (entry.backing_generation != memory->BackingWriteGeneration()) {
+            ++stats.miss_backing;
+        } else {
+            hit = true;
+        }
+    }
+    if (hit && !obtain_memo_verify) {
+        ++stats.hits;
+        if (is_written && entry.tick != tick) {
+            NoteGpuWrite(device_addr, size);
+            entry.tick = tick;
+        }
+        return {entry.arena, entry.arena->Offset(device_addr)};
+    }
+    const u64 uploads_before = sync_uploads;
+    const u64 binds_before = resident_binds;
+    const ObtainMemoEntry previous = entry;
+    const auto [arena, offset] = ObtainBufferFull(device_addr, size, is_written, false, nullptr);
+    if (hit) {
+        ++stats.verified;
+        const bool uploaded = sync_uploads != uploads_before;
+        const bool bound = resident_binds != binds_before;
+        if (arena != previous.arena || offset != previous.arena->Offset(device_addr) || uploaded ||
+            bound) {
+            ++stats.mismatches;
+            if (stats.mismatches <= 16) {
+                LOG_WARNING(Render,
+                            "CP60-09a verify mismatch #{}: {:#x}+{:#x} {} arena {} offset {:#x} "
+                            "(memo {:#x}), uploaded {}, bound {}",
+                            stats.mismatches, device_addr, size, is_written ? "w" : "r",
+                            arena == previous.arena ? "same" : "changed", offset,
+                            previous.arena->Offset(device_addr), uploaded, bound);
+            }
+        }
+    }
+    const u64 region_generation = memory_tracker->Generation(device_addr, size);
+    if (region_generation != MemoryTracker::NO_GENERATION &&
+        !memory_tracker->IsRegionCpuModified(device_addr, size)) {
+        entry = {.addr = device_addr,
+                 .tick = tick,
+                 .region_generation = region_generation,
+                 .cache_generation = obtain_memo_generation.load(std::memory_order_acquire),
+                 .backing_generation = memory->BackingWriteGeneration(),
+                 .arena = static_cast<const Buffer*>(arena),
+                 .size = size,
+                 .is_written = is_written};
+    } else {
+        entry.arena = nullptr;
+    }
+    return {arena, offset};
 }
 
 // nhlport (TR P1-B): the stream-copy branch of ObtainBuffer with either switch on. Same copy,
@@ -1019,11 +1129,13 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
                                      num_pages << ARENA_PAGE_BITS, MemoryType::Sparse);
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
+            BumpObtainMemoGeneration();
         }
         return address_space[first_page];
     }
 
     LOG_WARNING(Render, "Migrating arena");
+    BumpObtainMemoGeneration();
 
     const u64 first_addr = first_arena ? first_arena->cpu_addr : (first_page << ARENA_PAGE_BITS);
     const u64 first_size = first_arena ? first_arena->size_bytes : ARENA_PAGE_SIZE;
@@ -1067,6 +1179,8 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     if (bind_ranges.Empty()) {
         return;
     }
+    ++resident_binds;
+    BumpObtainMemoGeneration();
 
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
@@ -1137,6 +1251,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     if (!copies.empty()) {
         // nhlport (CP60-04): CPU-modified pages became clean; earlier stream copies are stale.
         stream_sync_generation.fetch_add(1, std::memory_order_release);
+        ++sync_uploads;
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         const bool async = copy_worker_uploads && staging.mapped && staging.buffer->is_coherent;
         for (auto& copy : copies) {

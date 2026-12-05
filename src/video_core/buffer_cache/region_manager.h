@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <utility>
 
 #include "common/adaptive_mutex.h"
@@ -93,6 +95,7 @@ public:
         if constexpr (locked) {
             mutex.lock();
         }
+        BumpGeneration(bounds);
         IterateWords(bounds, [&](u64 index, u64 mask) {
             update_watchers |= UpdateProtection<cpu_op, gpu_op>(write_prot, read_prot,
                                                                 watcher_bounds, index, mask);
@@ -106,6 +109,7 @@ public:
         }
         IterateWords(bounds,
                      [&](u64 index, u64 mask) { UpdateState<cpu_op, gpu_op>(index, mask); });
+        BumpGeneration(bounds);
         if constexpr (locked) {
             mutex.unlock();
         }
@@ -126,6 +130,9 @@ public:
         Bounds watcher_bounds = MIN_BOUNDS;
         if constexpr (locked) {
             mutex.lock();
+        }
+        if constexpr (cpu_op != StateOp::None || gpu_op != StateOp::None) {
+            BumpGeneration(bounds);
         }
         IterateWords(bounds, [&](u64 index, u64 mask) {
             const u64 base_page = index * PAGES_PER_WORD;
@@ -157,6 +164,9 @@ public:
         }
         IterateWords(bounds,
                      [&](u64 index, u64 mask) { UpdateState<cpu_op, gpu_op>(index, mask); });
+        if constexpr (cpu_op != StateOp::None || gpu_op != StateOp::None) {
+            BumpGeneration(bounds);
+        }
         if constexpr (locked) {
             mutex.unlock();
         }
@@ -182,6 +192,22 @@ public:
         }
     }
 
+    // nhlport (CP60-09a): every state change and invalidation of a word bumps its generation
+    // before the page protections change and again after the bits change, so an unchanged sum
+    // means unchanged CPU/GPU state.
+    void BumpGeneration(u64 offset, u64 size) noexcept {
+        BumpGeneration(GetBounds(offset, size));
+    }
+
+    u64 Generation(u64 offset, u64 size) const noexcept {
+        const auto bounds = GetBounds(offset, size);
+        u64 sum{};
+        for (u64 i = bounds.start_word; i <= bounds.end_word; ++i) {
+            sum += generations[i].load(std::memory_order_acquire);
+        }
+        return sum;
+    }
+
     void Lock(const Bounds& bounds) noexcept {
         mutex.lock();
     }
@@ -191,6 +217,12 @@ public:
     }
 
 private:
+    void BumpGeneration(const Bounds& bounds) noexcept {
+        for (u64 i = bounds.start_word; i <= bounds.end_word; ++i) {
+            generations[i].fetch_add(1, std::memory_order_release);
+        }
+    }
+
     template <StateOp op>
     constexpr static u64 Apply(u64 word, u64 mask) {
         if constexpr (op == StateOp::Clear) {
@@ -334,6 +366,7 @@ private:
     u32 readbacks_mode;
     RegionBits cpu;
     RegionBits gpu;
+    std::array<std::atomic<u64>, NUM_REGION_WORDS> generations{};
     LockType mutex;
 };
 

@@ -64,6 +64,7 @@ public:
         IteratePages(cpu_addr, size, [&should_flush](RegionManager* manager, u64 offset, u64 size) {
             const auto bounds = manager->GetBounds(offset, size);
             manager->Lock(bounds);
+            manager->BumpGeneration(offset, size);
             const bool modified = manager->template IsRegionModified<Type::GPU>(offset, size);
             if (!modified) {
                 manager->template ChangeRegionState<StateOp::Set, StateOp::None, false>(offset,
@@ -90,6 +91,28 @@ public:
                             offset, size, func);
                 }
             });
+    }
+
+    // nhlport (CP60-09a): sum of the region generations over the range, NO_GENERATION while a
+    // part of it has no region yet.
+    static constexpr u64 NO_GENERATION = ~u64{0};
+    u64 Generation(VAddr cpu_addr, u64 size) noexcept {
+        u64 sum{};
+        u64 remaining_size = size;
+        u64 page_index = cpu_addr >> HIGHER_PAGE_BITS;
+        u64 page_offset = cpu_addr & HIGHER_PAGE_MASK;
+        while (remaining_size > 0) {
+            const u64 amount = std::min(HIGHER_PAGE_SIZE - page_offset, remaining_size);
+            const auto* region = top_tier[page_index];
+            if (!region) {
+                return NO_GENERATION;
+            }
+            sum += region->Generation(page_offset, amount);
+            ++page_index;
+            page_offset = 0;
+            remaining_size -= amount;
+        }
+        return sum;
     }
 
     /// Call 'func' for each GPU modified range and unmark those pages as GPU modified

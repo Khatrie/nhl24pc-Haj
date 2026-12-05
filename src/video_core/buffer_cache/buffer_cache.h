@@ -330,6 +330,43 @@ private:
     u64 stream_reuse_verified{};
     u64 stream_reuse_mismatches{};
     u64 stream_reuse_next_log{STREAM_REUSE_LOG_INTERVAL};
+
+    // nhlport (CP60-09a): NHLPORT_OPT_OBTAIN_MEMO / NHLPORT_OPT_OBTAIN_MEMO_VERIFY state.
+    struct ObtainMemoEntry {
+        VAddr addr{};
+        u64 tick{};
+        u64 region_generation{};
+        u64 cache_generation{};
+        u64 backing_generation{};
+        const Buffer* arena{};
+        u32 size{};
+        bool is_written{};
+    };
+    struct ObtainMemoStats {
+        u64 lookups{};
+        u64 hits{};
+        u64 miss_region{};
+        u64 miss_cache{};
+        u64 miss_backing{};
+        u64 verified{};
+        u64 mismatches{};
+    };
+    static constexpr u64 OBTAIN_MEMO_ENTRIES = 4096;
+    static constexpr u64 OBTAIN_MEMO_LOG_INTERVAL = 2'000'000;
+    std::pair<const Buffer*, u64> ObtainBufferMemo(VAddr device_addr, u32 size, bool is_written);
+    std::pair<const Buffer*, u64> ObtainBufferFull(VAddr device_addr, u32 size, bool is_written,
+                                                   bool is_texel_buffer, ImageBufferTiming* timing);
+    void BumpObtainMemoGeneration() {
+        obtain_memo_generation.fetch_add(1, std::memory_order_release);
+    }
+    bool obtain_memo{};
+    bool obtain_memo_verify{};
+    std::atomic<u64> obtain_memo_generation{0};
+    u64 sync_uploads{};
+    u64 resident_binds{};
+    std::vector<ObtainMemoEntry> obtain_memo_entries;
+    ObtainMemoStats obtain_memo_stats;
+    u64 obtain_memo_next_log{OBTAIN_MEMO_LOG_INTERVAL};
 };
 
 } // namespace VideoCore
