@@ -33,6 +33,7 @@ void CpuRelax() {
 }
 
 constexpr u32 SpinIterations = 4096;
+constexpr u32 IdleSpinIterations = 256;
 
 } // namespace
 
@@ -139,7 +140,7 @@ void GuestCopyWorker::Run(std::stop_token stop) {
     while (true) {
         const u64 begin = consumed.load(std::memory_order_relaxed);
         u64 end = published.load(std::memory_order_acquire);
-        for (u32 i = 0; end == begin && i < SpinIterations; ++i) {
+        for (u32 i = 0; end == begin && i < IdleSpinIterations; ++i) {
             CpuRelax();
             end = published.load(std::memory_order_acquire);
         }

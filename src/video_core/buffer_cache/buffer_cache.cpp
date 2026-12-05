@@ -116,11 +116,12 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                      stream_reuse_verify ? "on: copies every time and compares hashes" : "off");
         }
     }
-    // nhlport (CP60-07): read-only stream copies on a worker thread, off unless
-    // NHLPORT_GUEST_COPY_WORKER=1; NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy.
+    // nhlport (CP60-07/08): read-only stream copies on a worker thread, on by default;
+    // NHLPORT_GUEST_COPY_WORKER=0 restores the command-thread copies and
+    // NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy.
     {
         const char* env = std::getenv("NHLPORT_GUEST_COPY_WORKER");
-        if (env && env[0] == '1') {
+        if (!(env && env[0] == '0')) {
             const char* verify_env = std::getenv("NHLPORT_GUEST_COPY_WORKER_VERIFY");
             const bool verify = verify_env && verify_env[0] == '1';
             if (stream_buffer.mapped_data.empty() || !stream_buffer.is_coherent) {
