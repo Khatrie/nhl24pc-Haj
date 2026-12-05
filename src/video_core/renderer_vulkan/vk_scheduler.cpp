@@ -108,12 +108,13 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::EnableCommandStream() {
+void Scheduler::EnableCommandStream(std::string_view reason) {
     ASSERT(!stream);
     stream = std::make_unique<CommandStream>();
     stream->SetTarget(sessions.back().primary);
     command_buffer_hook = true;
-    LOG_INFO(Render_Vulkan, "T1 recorder on (NHLPORT_T1_RECORDER=1)");
+    // nhlport (CP60-01): on by default, NHLPORT_T1_RECORDER=0 disables.
+    LOG_INFO(Render_Vulkan, "T1 recorder on ({})", reason);
 }
 
 void Scheduler::EnableGpuTimestamps() {

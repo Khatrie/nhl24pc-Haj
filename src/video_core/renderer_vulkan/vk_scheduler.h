@@ -8,6 +8,7 @@
 #include <thread>
 #include <queue>
 #include <source_location>
+#include <string_view>
 
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -430,8 +431,8 @@ public:
         return sessions.back().primary;
     }
 
-    /// nhlport (T1-03): starts the recorder thread (NHLPORT_T1_RECORDER=1).
-    void EnableCommandStream();
+    /// nhlport (CP60-01): starts the recorder thread (on by default, NHLPORT_T1_RECORDER=0 disables).
+    void EnableCommandStream(std::string_view reason);
 
     /// nhlport (T1-03): the sink for a streamed draw tail, nullptr when the recorder is off.
     CommandStream::Writer* TailWriter() const noexcept {

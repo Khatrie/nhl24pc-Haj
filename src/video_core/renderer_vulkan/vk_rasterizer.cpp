@@ -81,10 +81,19 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         tex_info_memo.resize(TEX_INFO_MEMO_ENTRIES);
         LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=0 disables)");
     }
-    // nhlport (T1-03): stream the draw tail to a recorder thread, off by default.
-    if (const char* v = std::getenv("NHLPORT_T1_RECORDER"); v && v[0] == '1') {
-        scheduler.EnableCommandStream();
+    // nhlport (CP60-01): stream the draw tail to a recorder thread unless NHLPORT_T1_RECORDER=0.
+    const char* recorder_env = std::getenv("NHLPORT_T1_RECORDER");
+    const bool recorder_on = !(recorder_env && recorder_env[0] == '0');
+    const char* recorder_reason =
+        recorder_env && *recorder_env ? (recorder_on ? "NHLPORT_T1_RECORDER=1" : "NHLPORT_T1_RECORDER=0")
+                                      : "default";
+    if (recorder_on) {
+        scheduler.EnableCommandStream(recorder_reason);
+    } else {
+        LOG_INFO(Render_Vulkan, "T1 recorder off ({})", recorder_reason);
     }
+    Diag::SetSessionInfo("t1 recorder", fmt::format("{} ({})", recorder_on ? "on" : "off",
+                                                    recorder_reason));
 }
 
 Rasterizer::~Rasterizer() = default;
