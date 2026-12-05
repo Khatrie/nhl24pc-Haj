@@ -700,11 +700,6 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
             return nullptr;
         }
         used_spec = true;
-        st.flatbuf_ok = true;
-        st.flatbuf = info.flattened_ud_buf; // this content gives the same specialization
-        if (has_fetch) {
-            RecordFetchInputs(info, fetch, st.fetch_code, st.fetch_words, st.fetch_vsharps);
-        }
     }
     if (memo.fetch_shader && !instance.IsVertexInputDynamicState()) {
         // The key specializes on vertex formats read from the V#s (not part of the spec).
