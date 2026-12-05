@@ -62,6 +62,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     memory->SetRasterizer(this);
 
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
+        buffer_cache.DrainGuestCopies();
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });

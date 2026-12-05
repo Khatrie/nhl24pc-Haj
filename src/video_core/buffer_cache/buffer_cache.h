@@ -17,6 +17,7 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
+#include "video_core/buffer_cache/guest_copy_worker.h"
 #include <absl/container/flat_hash_map.h>
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
@@ -134,6 +135,13 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 
+    /// Waits for the guest copy worker (CP60-07). Must be called before every scheduler submit.
+    void DrainGuestCopies() {
+        if (copy_worker) [[unlikely]] {
+            copy_worker->Drain();
+        }
+    }
+
 private:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written, bool is_texel_buffer,
@@ -240,6 +248,7 @@ private:
     std::condition_variable_any readback_cv;
     std::deque<PendingReadback*> readback_queue;
     std::jthread readback_thread;
+    std::unique_ptr<GuestCopyWorker> copy_worker;
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

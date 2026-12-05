@@ -116,6 +116,23 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                      stream_reuse_verify ? "on: copies every time and compares hashes" : "off");
         }
     }
+    // nhlport (CP60-07): read-only stream copies on a worker thread, off unless
+    // NHLPORT_GUEST_COPY_WORKER=1; NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy.
+    {
+        const char* env = std::getenv("NHLPORT_GUEST_COPY_WORKER");
+        if (env && env[0] == '1') {
+            const char* verify_env = std::getenv("NHLPORT_GUEST_COPY_WORKER_VERIFY");
+            const bool verify = verify_env && verify_env[0] == '1';
+            if (stream_buffer.mapped_data.empty() || !stream_buffer.is_coherent) {
+                LOG_WARNING(Render, "CP60-07 copy worker needs a coherent mapped stream buffer, "
+                                    "keeping copies on the command thread");
+            } else {
+                copy_worker = std::make_unique<GuestCopyWorker>(memory, verify);
+                memory->SetGuestWriteHook(&GuestCopyWorker::GuestWriteHook, copy_worker.get());
+                LOG_INFO(Render, "CP60-07 copy worker enabled (verify {})", verify ? "on" : "off");
+            }
+        }
+    }
     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
     {
         const char* env = std::getenv("NHLPORT_READBACK_DRAIN");
@@ -202,6 +219,10 @@ BufferCache::~BufferCache() {
     if (readback_thread.joinable()) {
         readback_thread.request_stop();
         readback_thread.join();
+    }
+    if (copy_worker) {
+        memory->SetGuestWriteHook(nullptr, nullptr);
+        copy_worker.reset();
     }
     for (auto& slot : readback_slots) {
         if (slot.state.load(std::memory_order_acquire) != PendingReadback::State::Free) {
@@ -770,6 +791,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         if (stream_copy_stats) [[unlikely]] {
             return ObtainStreamCopy(device_addr, size);
+        }
+        if (copy_worker) [[unlikely]] {
+            const u64 offset = *stream_buffer.Reserve(size, instance.UniformMinAlignment());
+            copy_worker->Enqueue(device_addr, stream_buffer.mapped_data.data() + offset, size);
+            Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
+            return {&stream_buffer, offset};
         }
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
