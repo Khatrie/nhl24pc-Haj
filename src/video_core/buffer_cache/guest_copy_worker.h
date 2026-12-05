@@ -26,7 +26,7 @@ namespace VideoCore {
 // worker counts copies whose source changed in between.
 class GuestCopyWorker {
 public:
-    explicit GuestCopyWorker(Core::MemoryManager* memory, bool verify);
+    explicit GuestCopyWorker(Core::MemoryManager* memory, bool verify, bool batch);
     ~GuestCopyWorker();
 
     GuestCopyWorker(const GuestCopyWorker&) = delete;
@@ -34,6 +34,12 @@ public:
 
     /// Command thread only.
     void Enqueue(VAddr addr, u8* dest, u64 size);
+
+    /// nhlport (CP60-09b): with batching on, copies enqueued between BeginBatch and EndBatch are
+    /// published together at EndBatch, or earlier when the same thread drains or writes guest
+    /// memory, or the ring fills. Command thread only.
+    void BeginBatch();
+    void EndBatch();
 
     /// Waits until every enqueued copy has landed. Any thread.
     void Drain();
@@ -52,10 +58,14 @@ private:
     void Run(std::stop_token stop);
     void Process(u64 begin, u64 end);
     void WaitConsumed(u64 target);
+    void Publish(u64 end);
     void Report();
 
     Core::MemoryManager* memory;
     const bool verify;
+    const bool batch;
+    u64 pending_end{};
+    u64 cached_consumed{};
 
     std::array<std::atomic<VAddr>, Capacity> job_addr{};
     std::array<std::atomic<u64>, Capacity> job_size{};

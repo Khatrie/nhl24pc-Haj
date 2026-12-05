@@ -118,7 +118,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     // nhlport (CP60-07/08): read-only stream copies on a worker thread, on by default;
     // NHLPORT_GUEST_COPY_WORKER=0 restores the command-thread copies and
-    // NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy.
+    // NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy. NHLPORT_OPT_COPY_BATCH=1 (CP60-09b)
+    // publishes the copies of one draw's resource binding together.
     {
         const char* env = std::getenv("NHLPORT_GUEST_COPY_WORKER");
         if (!(env && env[0] == '0')) {
@@ -128,12 +129,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 LOG_WARNING(Render, "CP60-07 copy worker needs a coherent mapped stream buffer, "
                                     "keeping copies on the command thread");
             } else {
-                copy_worker = std::make_unique<GuestCopyWorker>(memory, verify);
+                const char* batch_env = std::getenv("NHLPORT_OPT_COPY_BATCH");
+                const bool batch = batch_env && batch_env[0] == '1';
+                copy_worker = std::make_unique<GuestCopyWorker>(memory, verify, batch);
                 memory->SetGuestWriteHook(&GuestCopyWorker::GuestWriteHook, copy_worker.get());
                 const char* uploads_env = std::getenv("NHLPORT_GUEST_COPY_UPLOADS");
                 copy_worker_uploads = uploads_env && uploads_env[0] == '1';
-                LOG_INFO(Render, "CP60-07 copy worker enabled (verify {}, uploads {})",
-                         verify ? "on" : "off", copy_worker_uploads ? "on" : "off");
+                LOG_INFO(Render, "CP60-07 copy worker enabled (verify {}, uploads {}, batch {})",
+                         verify ? "on" : "off", copy_worker_uploads ? "on" : "off",
+                         batch ? "on" : "off");
             }
         }
     }

@@ -640,6 +640,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(liverpool->regs);
+    buffer_cache.BeginStreamBatch();
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -650,6 +651,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         BindTextures(*stage, binding);
         uses_dma |= stage->uses_dma;
     }
+    buffer_cache.EndStreamBatch();
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();

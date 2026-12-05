@@ -142,6 +142,19 @@ public:
         }
     }
 
+    /// nhlport (CP60-09b): stream copies of one draw's resource binding are published together.
+    void BeginStreamBatch() {
+        if (copy_worker) [[unlikely]] {
+            copy_worker->BeginBatch();
+        }
+    }
+
+    void EndStreamBatch() {
+        if (copy_worker) [[unlikely]] {
+            copy_worker->EndBatch();
+        }
+    }
+
 private:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written, bool is_texel_buffer,

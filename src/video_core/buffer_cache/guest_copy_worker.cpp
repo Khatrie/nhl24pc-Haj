@@ -35,10 +35,12 @@ void CpuRelax() {
 constexpr u32 SpinIterations = 4096;
 constexpr u32 IdleSpinIterations = 256;
 
+thread_local GuestCopyWorker* batching_worker{};
+
 } // namespace
 
-GuestCopyWorker::GuestCopyWorker(Core::MemoryManager* memory_, bool verify_)
-    : memory{memory_}, verify{verify_}, report_start_ns{NowNs()} {
+GuestCopyWorker::GuestCopyWorker(Core::MemoryManager* memory_, bool verify_, bool batch_)
+    : memory{memory_}, verify{verify_}, batch{batch_}, report_start_ns{NowNs()} {
     if (verify) {
         snapshots.resize(Capacity);
     }
@@ -56,8 +58,18 @@ GuestCopyWorker::~GuestCopyWorker() {
 }
 
 void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u64 size) {
-    const u64 index = published.load(std::memory_order_relaxed);
-    if (index - consumed.load(std::memory_order_acquire) >= Capacity) {
+    const u64 index = batch ? pending_end : published.load(std::memory_order_relaxed);
+    if (batch) {
+        if (index - cached_consumed >= Capacity) {
+            cached_consumed = consumed.load(std::memory_order_acquire);
+            if (index - cached_consumed >= Capacity) {
+                backpressure_waits.fetch_add(1, std::memory_order_relaxed);
+                Publish(index);
+                WaitConsumed(index - Capacity + 1);
+                cached_consumed = consumed.load(std::memory_order_acquire);
+            }
+        }
+    } else if (index - consumed.load(std::memory_order_acquire) >= Capacity) {
         backpressure_waits.fetch_add(1, std::memory_order_relaxed);
         WaitConsumed(index - Capacity + 1);
     }
@@ -75,14 +87,44 @@ void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u64 size) {
         snapshot.resize(size);
         memory->CopySparseMemory(addr, snapshot.data(), size);
     }
-    published.store(index + 1, std::memory_order_seq_cst);
+    if (batch) {
+        pending_end = index + 1;
+        if (batching_worker != this) {
+            Publish(pending_end);
+        }
+        return;
+    }
+    Publish(index + 1);
+}
+
+void GuestCopyWorker::Publish(u64 end) {
+    if (batch && published.load(std::memory_order_relaxed) == end) {
+        return;
+    }
+    published.store(end, std::memory_order_seq_cst);
     if (worker_sleeping.load(std::memory_order_seq_cst)) {
         std::scoped_lock lk{mutex};
         work_cv.notify_one();
     }
 }
 
+void GuestCopyWorker::BeginBatch() {
+    if (batch) {
+        batching_worker = this;
+    }
+}
+
+void GuestCopyWorker::EndBatch() {
+    if (batch) {
+        batching_worker = nullptr;
+        Publish(pending_end);
+    }
+}
+
 void GuestCopyWorker::Drain() {
+    if (batching_worker == this) {
+        Publish(pending_end);
+    }
     const u64 target = published.load(std::memory_order_acquire);
     if (consumed.load(std::memory_order_acquire) >= target) {
         return;
@@ -94,6 +136,9 @@ void GuestCopyWorker::Drain() {
 }
 
 void GuestCopyWorker::BeforeGuestWrite(VAddr addr, u64 size) {
+    if (batching_worker == this) {
+        Publish(pending_end);
+    }
     const u64 end = published.load(std::memory_order_acquire);
     u64 index = consumed.load(std::memory_order_acquire);
     if (index >= end) {
