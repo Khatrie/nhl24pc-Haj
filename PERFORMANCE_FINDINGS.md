@@ -563,3 +563,26 @@ One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorde
 - **CP60-04 stream reuse.** Verify run: 9.64M same-tick repeats hash-identical, 0 mismatches, 2.86M lost to generation bumps.
 - **Timing (short matches, single runs, µs/draw, 500-1000 / 1000-1500 / 2000-2500 draws):** base 13.07 / 12.10 / 9.46; PIPE_REUSE 12.96 / 12.59 / 9.37; STREAM_REUSE 14.52 / 13.49 / 11.03; FETCH_MEMO 13.16 / 12.34 / 9.55. None is a gain beyond run spread (~0.1-0.6); STREAM_REUSE costs ~1.4 µs/draw (lookup on every stream obtain). All three stay off; not staged.
 - **Test-machine limit:** after 08:19 most automated runs died at match load with `ErrorOutOfDeviceMemory` (baseline too) while DWM held ~2.3 GB of the 8 GB VRAM. Free VRAM before further automated runs.
+
+## CP60-07 copy worker (Dec 5, exes `083C3840` = `84d8565f`, `B1E7493A` = `967eeff2`)
+
+- **Stage 1 (stream copies on `shadPS4:GpuCopy`)**
+  - **Verify run:** 39M copies (96 GB), 0 mismatches. Reached on-ice play and shut down cleanly; no new errors.
+  - **Timing:** short matches with the same exe, run order off/on/on/off. µs/draw, off average → on average:
+
+    | draws | off avg | on avg | change |
+    |---|---|---|---|
+    | 500-1000 | 14.55 | 12.11 | −2.4 |
+    | 1000-1500 | 13.70 | 11.29 | −2.4 |
+    | 2000-2500 | 10.46 | 8.55 | −1.9 |
+    | 2500-3000 | 9.95 | 8.38 | −1.6 |
+
+  - The saving is about 3× the profile estimate of 0.7-0.9. A likely cause, not proven: write-combined stores into the ReBAR stream buffer stall the command thread more than samples show.
+  - **Worker:** about 88M copies per match, 18-40% busy, drains 5-9 ms in total, 0 backpressure.
+  - **Frame delivery:** frames over 20 ms 11.8/7.2% (off) vs 5.9/7.5% (on); within noise over 4 runs.
+- **07f (wait on guest write faults):** costs about 1M range checks per match from faults, 126-184 waits, 3-20 ms in total. Kept.
+- **Stage 2 (`SynchronizeMemory` uploads, `NHLPORT_GUEST_COPY_UPLOADS`): rejected.**
+  - Gain is −0.23 µs/draw (1000-1500 draws) and −0.36 (2000-2500).
+  - 690 verify mismatches remain from a writer that does not fault (see RENDERER_ARCHITECTURE §T1-04). Off.
+- **Staged:** `B1E7493A` in `release\` with the worker off by default. The old exe is in `release\backup\nhl24_eaea73a4.exe`.
+- **Pending:** owner runs with `tools\run_cp60_worker_verify.cmd`, then `tools\run_cp60_worker.cmd`, through intro, anthem, ice entry, faceoffs, goal + replay and menus, before default-on.

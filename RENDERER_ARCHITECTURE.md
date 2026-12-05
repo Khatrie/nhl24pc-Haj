@@ -187,6 +187,46 @@ The recorder lags the producer by at most one drain interval. Any Vulkan object 
 - Known limitation: the devtools shader editor (`PipelineCache::ReplaceShader`, ImGui thread) destroys pipelines immediately. That is already a race in HEAD, and it is not made safe by T1 (W5 A5). Do not use the shader editor with the recorder on.
 - With `NHLPORT_T1_DRAIN_STATS=1`, the per-site counts are not comparable with T1-02 runs: the tail takes one `CommandBuffer()`, and the non-template `BindPipeline` is now a prepare-side site.
 
+## T1-04: guest copy worker (CP60-07, `NHLPORT_GUEST_COPY_WORKER=1`, default off)
+
+Read-only stream copies of guest memory (`ObtainBuffer`, `!is_written && size <= 16 KiB && !GpuModified`) run on a worker thread (`shadPS4:GpuCopy`) instead of the command thread. Files: `buffer_cache/guest_copy_worker.h/.cpp`; hooks in `core/memory.h/.cpp`, `amdgpu/liverpool.cpp`, `renderer_vulkan/vk_rasterizer.cpp`, `page_manager.cpp`.
+
+### Ownership
+
+- The command thread is the only producer. It decides what to copy and where, reserves the destination with `StreamBuffer::Reserve` (no flush; the worker is enabled only when the stream buffer is mapped and host-coherent), enqueues `(addr, dest, size)` and records the GPU use as before.
+- The worker only reads guest backing (`CopySparseMemory`) and writes the reserved destination. It touches no cache, tracker or Vulkan state.
+- Ring: 4096 slots, `published` / `consumed` counters. A full ring blocks the producer (backpressure, counted). The idle worker spins about 4096 pauses, then sleeps on a condition variable.
+
+### Drains and waits
+
+- **Submit:** the rasterizer submit callback calls `BufferCache::DrainGuestCopies()` first, so the GPU never reads an unwritten range. Stream and staging ranges are reused only after their tick is free on the GPU, which implies that tick was submitted and drained.
+- **Emulator writes:** `MemoryManager::BeforeGuestWrite(addr, size)` scans the pending jobs and waits until the last overlapping one has landed. It is a single atomic hook, null when the worker is off. Called from:
+  - `TryWriteBacking`, which covers EOP/EOS fences, `BufferCache::InlineData`, `DownloadMemory`, the readback thread and texture-cache backing writes;
+  - Liverpool DumpConstRam;
+  - ZpassDone occlusion results;
+  - EOS GdsStore;
+  - the WriteData and ReleaseMem fallback memcpys;
+  - MemSemaphore Signal and Decrement;
+  - `Rasterizer::FillBuffer` CPU fill, `InlineData` fallback and `CopyBuffer` CPU memcpy;
+  - guest write faults (signal and userfaultfd handlers, whole faulting page; 07f).
+- **Not covered:**
+  - guest writes that do not fault (unprotected or CPU-dirty pages, other VA aliases of the same memory);
+  - HLE writes through the backing view on guest threads;
+  - the memset of released flexible memory.
+- **Shutdown:** `~BufferCache` clears the hook, then destroys the worker, which drains, stops and joins.
+
+### Verify mode (`NHLPORT_GUEST_COPY_WORKER_VERIFY=1`)
+
+- The producer snapshots the source at enqueue. The worker compares its own copy with the snapshot, counts mismatches, logs the first 32 (`CP60-07 verify:`) and writes the snapshot, so behaviour stays identical to the synchronous path.
+- It also asserts a single producer thread.
+- Counters go into a `CP60-07 copy worker:` line every 1M copies: copies, MiB, busy %, drains and wait, range checks, waits and wait, backpressure, mismatches.
+
+### Stage 2: uploads (`NHLPORT_GUEST_COPY_UPLOADS=1`, rejected, keep off)
+
+- The guest→staging copies of `SynchronizeMemory` go through the same worker.
+- Verify found 1102 mismatches in 79M copies in one VA region. These are guest-thread writes to pages that had just been uploaded and re-protected.
+- 07f (wait on write faults) reduced that to 690. The remainder comes from a writer that does not fault: likely an aliased mapping of the same direct memory, or an HLE backing write. It is not identified.
+- The gain was 0.2–0.5 µs/draw, below the 0.5 bar. Do not enable it until that writer is found.
 ## S: shader/pipeline cache fixes (design input from S01/S02 audit)
 
 - **S01.** Port the two hunks of HajDEO `6b08321a` in `shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp`:

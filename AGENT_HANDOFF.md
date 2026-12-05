@@ -2,6 +2,31 @@
 
 Updated November 27, 2026, evening ET. **The owner has authorized the threading implementation (T0, T1, T2 and follow-up evidence-driven work); do not wait for approval to start any stage.** Read this first, then `PERFORMANCE_TASKS.md` (task registry), `RENDERER_ARCHITECTURE.md` (threading contracts), `PERFORMANCE_FINDINGS.md` (evidence) and `PERFORMANCE_ROADMAP.md` (plan, including the proposed threading work). Do not restart the investigation: the baseline, the noise level, the profiler and the bottleneck attribution are done.
 
+## 0. Current state (December 5, 2026, CP60)
+
+- **Branch:** `performance/transition-60`. The CP60 head is the commit that adds this section, on top of `e7bbedf8` (copy-worker launch scripts) and `967eeff2` (07f). Code at `967eeff2`.
+- **Staged:** `release\nhl24.exe` SHA-256 `B1E7493A467BE58AF2CE6CB499B340CB340C41CBF1B6D9432F370082C059FB9D`, built from `967eeff2`. The previous exe is in `release\backup\nhl24_eaea73a4.exe` (`EAEA73A4…`, CP60-02b).
+- **Defaults:**
+  - Recorder on (`NHLPORT_T1_RECORDER=0` turns it off).
+  - Flip on arrival on (`NHLPORT_FLIP_ON_ARRIVAL=0` turns it off).
+  - Copy worker off.
+  - CP60-03/04/05 reuse switches (`NHLPORT_OPT_PIPE_REUSE`, `NHLPORT_OPT_STREAM_REUSE`, `NHLPORT_OPT_FETCH_MEMO`) off and rejected; no gain.
+  - `NHLPORT_OPT_STREAM_COPY` off and rejected.
+- **Copy worker (CP60-07, RENDERER_ARCHITECTURE §T1-04):**
+  - `NHLPORT_GUEST_COPY_WORKER=1` moves read-only stream copies to `shadPS4:GpuCopy`: −2.4 µs/draw on the command thread (1000-1500 draws); verify gave 0 mismatches in 39M copies.
+  - `NHLPORT_GUEST_COPY_WORKER_VERIFY=1` checks every copy against an enqueue snapshot.
+  - `NHLPORT_GUEST_COPY_UPLOADS=1` (stage 2) is rejected: 690 mismatches from a non-faulting writer, and only −0.23 µs/draw.
+- **Launchers:**
+  - `tools\run_cp60.cmd` (control);
+  - `tools\run_cp60_worker_verify.cmd` (worker + verify);
+  - `tools\run_cp60_worker.cmd` (worker).
+  - All set `NHLPORT_DIAG=1` and `NHLPORT_DIAG_FRAMES=1`.
+- **Next:**
+  1. The owner plays the verify launcher, then the worker launcher, covering intro, anthem, ice entry, faceoffs, a goal with celebration and replay, and pause and menus.
+  2. Analyse the verify mismatches per scene, and the transition-window frame delivery and µs/draw against run `20261205-060417`.
+  3. Decide on worker default-on.
+  4. Optionally, identify the stage-2 non-faulting writer: aliased direct-memory mappings or HLE backing writes in the 0x10de0xxxxx region.
+- **Automated runs:** `tools\start_cpu_match.ps1 -FrameDiagnostics` with roots from `tools\make_test_root.ps1`. Check free VRAM (`nvidia-smi`) first. A log monitor must not hold the runner's log file open: Add-Content fails and stops the runner.
 ## 0t. Camera-transition 60 FPS mandate (TR, Nov 29) — read first
 
 - **Mandate:** `CAMERA_TRANSITION_60FPS_PLAN.md`. Task states in `PERFORMANCE_TASKS.md` (TR block).
