@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "common/types.h"
+
+namespace Core {
+class MemoryManager;
+}
+
+namespace VideoCore {
+
+// nhlport (CP60-07): copies guest memory into host-visible GPU memory on its own thread. The
+// command thread decides what to copy and where, enqueues the job and records its use; the
+// worker only reads guest backing and writes the reserved destination. Every submit drains the
+// worker, and every emulator write into guest memory waits for pending copies it overlaps
+// (BeforeGuestWrite). With verify on, the command thread snapshots the source at enqueue and the
+// worker counts copies whose source changed in between.
+class GuestCopyWorker {
+public:
+    explicit GuestCopyWorker(Core::MemoryManager* memory, bool verify);
+    ~GuestCopyWorker();
+
+    GuestCopyWorker(const GuestCopyWorker&) = delete;
+    GuestCopyWorker& operator=(const GuestCopyWorker&) = delete;
+
+    /// Command thread only.
+    void Enqueue(VAddr addr, u8* dest, u32 size);
+
+    /// Waits until every enqueued copy has landed. Any thread.
+    void Drain();
+
+    /// Waits for pending copies overlapping [addr, addr + size). Any thread.
+    void BeforeGuestWrite(VAddr addr, u64 size);
+
+    static void GuestWriteHook(void* ctx, VAddr addr, u64 size) {
+        static_cast<GuestCopyWorker*>(ctx)->BeforeGuestWrite(addr, size);
+    }
+
+private:
+    static constexpr u64 Capacity = 4096;
+    static constexpr u64 ReportInterval = 1'000'000;
+
+    void Run(std::stop_token stop);
+    void Process(u64 begin, u64 end);
+    void WaitConsumed(u64 target);
+    void Report();
+
+    Core::MemoryManager* memory;
+    const bool verify;
+
+    std::array<std::atomic<VAddr>, Capacity> job_addr{};
+    std::array<std::atomic<u64>, Capacity> job_size{};
+    std::array<u8*, Capacity> job_dest{};
+    std::vector<std::vector<u8>> snapshots;
+    std::vector<u8> scratch;
+
+    std::atomic<u64> published{};
+    std::atomic<u64> consumed{};
+    std::atomic<bool> worker_sleeping{};
+    std::atomic<u32> waiters{};
+    std::mutex mutex;
+    std::condition_variable work_cv;
+    std::condition_variable done_cv;
+
+    std::atomic<u64> bytes{};
+    std::atomic<u64> busy_ns{};
+    std::atomic<u64> mismatches{};
+    std::atomic<u64> drains{};
+    std::atomic<u64> drain_wait_ns{};
+    std::atomic<u64> range_checks{};
+    std::atomic<u64> range_waits{};
+    std::atomic<u64> range_wait_ns{};
+    std::atomic<u64> backpressure_waits{};
+    u64 next_report = ReportInterval;
+    u64 report_start_ns{};
+
+    std::jthread thread;
+};
+
+} // namespace VideoCore

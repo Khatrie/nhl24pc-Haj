@@ -263,6 +263,18 @@ public:
     u64 BackingWriteGeneration() const noexcept {
         return backing_write_generation.load(std::memory_order_acquire);
     }
+    /// nhlport (CP60-07): called before any emulator write into guest memory, so copies of guest
+    /// memory still pending on another thread see the old bytes.
+    using GuestWriteHook = void (*)(void* context, VAddr address, u64 size);
+    void SetGuestWriteHook(GuestWriteHook hook, void* context) noexcept {
+        guest_write_context = context;
+        guest_write_hook.store(hook, std::memory_order_release);
+    }
+    void BeforeGuestWrite(VAddr address, u64 size) const {
+        if (const auto hook = guest_write_hook.load(std::memory_order_acquire)) [[unlikely]] {
+            hook(guest_write_context, address, size);
+        }
+    }
 
     void SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1, bool use_extended_mem2);
 
@@ -368,6 +380,8 @@ private:
     s32 sdk_version{};
     Vulkan::Rasterizer* rasterizer{};
     std::atomic<u64> backing_write_generation{};
+    std::atomic<GuestWriteHook> guest_write_hook{};
+    void* guest_write_context{};
 
     struct PrtArea {
         VAddr start;

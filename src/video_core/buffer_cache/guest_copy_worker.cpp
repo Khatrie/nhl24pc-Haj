@@ -1,0 +1,218 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <chrono>
+#include <cstring>
+
+#include "common/logging/log.h"
+#include "common/thread.h"
+#include "core/memory.h"
+#include "video_core/buffer_cache/guest_copy_worker.h"
+
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+namespace VideoCore {
+
+namespace {
+
+u64 NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void CpuRelax() {
+#if defined(_M_X64) || defined(__x86_64__)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+constexpr u32 SpinIterations = 4096;
+
+} // namespace
+
+GuestCopyWorker::GuestCopyWorker(Core::MemoryManager* memory_, bool verify_)
+    : memory{memory_}, verify{verify_}, report_start_ns{NowNs()} {
+    if (verify) {
+        snapshots.resize(Capacity);
+    }
+    thread = std::jthread([this](std::stop_token stop) { Run(stop); });
+}
+
+GuestCopyWorker::~GuestCopyWorker() {
+    Drain();
+    thread.request_stop();
+    {
+        std::scoped_lock lk{mutex};
+        work_cv.notify_all();
+    }
+    thread.join();
+}
+
+void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u32 size) {
+    const u64 index = published.load(std::memory_order_relaxed);
+    if (index - consumed.load(std::memory_order_acquire) >= Capacity) {
+        backpressure_waits.fetch_add(1, std::memory_order_relaxed);
+        WaitConsumed(index - Capacity + 1);
+    }
+    const u64 slot = index % Capacity;
+    job_addr[slot].store(addr, std::memory_order_relaxed);
+    job_size[slot].store(size, std::memory_order_relaxed);
+    job_dest[slot] = dest;
+    if (verify) {
+        auto& snapshot = snapshots[slot];
+        snapshot.resize(size);
+        memory->CopySparseMemory(addr, snapshot.data(), size);
+    }
+    published.store(index + 1, std::memory_order_seq_cst);
+    if (worker_sleeping.load(std::memory_order_seq_cst)) {
+        std::scoped_lock lk{mutex};
+        work_cv.notify_one();
+    }
+}
+
+void GuestCopyWorker::Drain() {
+    const u64 target = published.load(std::memory_order_acquire);
+    if (consumed.load(std::memory_order_acquire) >= target) {
+        return;
+    }
+    drains.fetch_add(1, std::memory_order_relaxed);
+    const u64 start = NowNs();
+    WaitConsumed(target);
+    drain_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+}
+
+void GuestCopyWorker::BeforeGuestWrite(VAddr addr, u64 size) {
+    const u64 end = published.load(std::memory_order_acquire);
+    u64 index = consumed.load(std::memory_order_acquire);
+    if (index >= end) {
+        return;
+    }
+    range_checks.fetch_add(1, std::memory_order_relaxed);
+    u64 last_overlap = 0;
+    bool overlaps = false;
+    for (; index < end; ++index) {
+        const u64 slot = index % Capacity;
+        const VAddr job_start = job_addr[slot].load(std::memory_order_relaxed);
+        const u64 job_end = job_start + job_size[slot].load(std::memory_order_relaxed);
+        if (job_start < addr + size && addr < job_end) {
+            overlaps = true;
+            last_overlap = index;
+        }
+    }
+    if (!overlaps) {
+        return;
+    }
+    range_waits.fetch_add(1, std::memory_order_relaxed);
+    const u64 start = NowNs();
+    WaitConsumed(last_overlap + 1);
+    range_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+}
+
+void GuestCopyWorker::WaitConsumed(u64 target) {
+    for (u32 i = 0; i < SpinIterations; ++i) {
+        if (consumed.load(std::memory_order_acquire) >= target) {
+            return;
+        }
+        CpuRelax();
+    }
+    waiters.fetch_add(1, std::memory_order_seq_cst);
+    {
+        std::unique_lock lk{mutex};
+        done_cv.wait(lk, [&] { return consumed.load(std::memory_order_seq_cst) >= target; });
+    }
+    waiters.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void GuestCopyWorker::Run(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadPS4:GpuCopy");
+    while (true) {
+        const u64 begin = consumed.load(std::memory_order_relaxed);
+        u64 end = published.load(std::memory_order_acquire);
+        for (u32 i = 0; end == begin && i < SpinIterations; ++i) {
+            CpuRelax();
+            end = published.load(std::memory_order_acquire);
+        }
+        if (end == begin) {
+            std::unique_lock lk{mutex};
+            worker_sleeping.store(true, std::memory_order_seq_cst);
+            work_cv.wait(lk, [&] {
+                return published.load(std::memory_order_seq_cst) != begin || stop.stop_requested();
+            });
+            worker_sleeping.store(false, std::memory_order_relaxed);
+            end = published.load(std::memory_order_acquire);
+            if (end == begin) {
+                return;
+            }
+        }
+        const u64 start = NowNs();
+        Process(begin, end);
+        busy_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
+        consumed.store(end, std::memory_order_seq_cst);
+        if (waiters.load(std::memory_order_seq_cst) != 0) {
+            std::scoped_lock lk{mutex};
+            done_cv.notify_all();
+        }
+        if (end >= next_report) {
+            Report();
+            next_report = end + ReportInterval;
+        }
+    }
+}
+
+void GuestCopyWorker::Process(u64 begin, u64 end) {
+    u64 copied = 0;
+    for (u64 index = begin; index < end; ++index) {
+        const u64 slot = index % Capacity;
+        const VAddr addr = job_addr[slot].load(std::memory_order_relaxed);
+        const u32 size = static_cast<u32>(job_size[slot].load(std::memory_order_relaxed));
+        u8* dest = job_dest[slot];
+        copied += size;
+        if (!verify) {
+            memory->CopySparseMemory(addr, dest, size);
+            continue;
+        }
+        scratch.resize(size);
+        memory->CopySparseMemory(addr, scratch.data(), size);
+        const auto& snapshot = snapshots[slot];
+        if (std::memcmp(scratch.data(), snapshot.data(), size) != 0) {
+            const u64 count = mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 32) {
+                u32 offset = 0;
+                while (offset < size && scratch[offset] == snapshot[offset]) {
+                    ++offset;
+                }
+                LOG_WARNING(Render, "CP60-07 verify: copy {:#x}+{:#x} changed after enqueue at +{:#x}",
+                            addr, size, offset);
+            }
+        }
+        std::memcpy(dest, snapshot.data(), size);
+    }
+    bytes.fetch_add(copied, std::memory_order_relaxed);
+}
+
+void GuestCopyWorker::Report() {
+    const u64 now = NowNs();
+    const double seconds = static_cast<double>(now - report_start_ns) / 1e9;
+    const u64 jobs = consumed.load(std::memory_order_relaxed);
+    LOG_INFO(Render,
+             "CP60-07 copy worker: {} copies, {:.1f} MiB; interval {:.1f} s, busy {:.1f}%; drains {} "
+             "wait {:.1f} ms; range checks {} waits {} wait {:.1f} ms; backpressure {}; verify "
+             "mismatches {}",
+             jobs, static_cast<double>(bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+             seconds,
+             seconds > 0 ? 100.0 * static_cast<double>(busy_ns.exchange(0)) / (seconds * 1e9) : 0.0,
+             drains.load(std::memory_order_relaxed),
+             static_cast<double>(drain_wait_ns.load(std::memory_order_relaxed)) / 1e6,
+             range_checks.load(std::memory_order_relaxed), range_waits.load(std::memory_order_relaxed),
+             static_cast<double>(range_wait_ns.load(std::memory_order_relaxed)) / 1e6,
+             backpressure_waits.load(std::memory_order_relaxed),
+             mismatches.load(std::memory_order_relaxed));
+    report_start_ns = now;
+}
+
+} // namespace VideoCore
