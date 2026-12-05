@@ -350,6 +350,7 @@ private:
         u64 miss_backing{};
         u64 verified{};
         u64 mismatches{};
+        u64 raced{};
     };
     static constexpr u64 OBTAIN_MEMO_ENTRIES = 4096;
     static constexpr u64 OBTAIN_MEMO_LOG_INTERVAL = 2'000'000;

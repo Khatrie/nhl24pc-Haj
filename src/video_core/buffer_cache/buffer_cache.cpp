@@ -865,12 +865,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
         obtain_memo_next_log = stats.lookups + OBTAIN_MEMO_LOG_INTERVAL;
         LOG_INFO(Render,
                  "CP60-09a obtain memo: {} lookups, {} hits ({:.1f}%); repeats lost to region "
-                 "{} / cache {} / backing {}; verified {} mismatches {}",
+                 "{} / cache {} / backing {}; verified {} mismatches {} raced {}",
                  stats.lookups, stats.hits,
                  100.0 * static_cast<double>(stats.hits + stats.verified) /
                      static_cast<double>(stats.lookups),
                  stats.miss_region, stats.miss_cache, stats.miss_backing, stats.verified,
-                 stats.mismatches);
+                 stats.mismatches, stats.raced);
     }
     const u64 tick = scheduler.CurrentTick();
     auto& entry = obtain_memo_entries[((device_addr >> 6) ^ (device_addr >> 18) ^ size ^
@@ -901,21 +901,28 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
     const u64 uploads_before = sync_uploads;
     const u64 binds_before = resident_binds;
     const ObtainMemoEntry previous = entry;
+    const bool dirty_before = hit && memory_tracker->IsRegionCpuModified(device_addr, size);
+    const bool unchanged_before =
+        hit && memory_tracker->Generation(device_addr, size) == previous.region_generation;
     const auto [arena, offset] = ObtainBufferFull(device_addr, size, is_written, false, nullptr);
     if (hit) {
         ++stats.verified;
         const bool uploaded = sync_uploads != uploads_before;
         const bool bound = resident_binds != binds_before;
-        if (arena != previous.arena || offset != previous.arena->Offset(device_addr) || uploaded ||
-            bound) {
+        const bool differs = arena != previous.arena ||
+                             offset != previous.arena->Offset(device_addr) || uploaded || bound;
+        if (differs && !bound && arena == previous.arena && !(dirty_before && unchanged_before)) {
+            ++stats.raced;
+        } else if (differs) {
             ++stats.mismatches;
             if (stats.mismatches <= 16) {
                 LOG_WARNING(Render,
                             "CP60-09a verify mismatch #{}: {:#x}+{:#x} {} arena {} offset {:#x} "
-                            "(memo {:#x}), uploaded {}, bound {}",
+                            "(memo {:#x}), uploaded {}, bound {}, dirty {}, generation {}",
                             stats.mismatches, device_addr, size, is_written ? "w" : "r",
                             arena == previous.arena ? "same" : "changed", offset,
-                            previous.arena->Offset(device_addr), uploaded, bound);
+                            previous.arena->Offset(device_addr), uploaded, bound, dirty_before,
+                            unchanged_before ? "unchanged" : "moved");
             }
         }
     }
