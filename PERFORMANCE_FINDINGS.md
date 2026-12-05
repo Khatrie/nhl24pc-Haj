@@ -553,3 +553,13 @@ One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorde
     - It is what keeps drains (about 7% of draws) cheap: drain wait is about 1% of the command thread.
     - Sleeping sooner would add a condition-variable wake (≥1 µs) on most of about 100k publishes/s, and turn each drain into wake-plus-backlog.
     - Cutting the recorder's CPU needs fewer drains first (T1-03.8), then lazy wakes. T1-03.8 is therefore worth more than its drain-wait share alone suggests.
+
+## CP60 checkpoint (Dec 5, builds `EAEA73A4` = `f4638173`, `DAC3E9B2` = CP60-03b)
+
+- **CP60-02b flip on arrival.** The first CP60-02 build presented on a ~17 ms cadence (median 17.1 ms, 0 flips on vblank): spacing was measured from after `Flip()` returned. Fixed in `32f8a77b`: stamp before `Flip()`, 2 ms spacing tolerance, wake exactly for the deadline/earliest flip. Short CPU match, same exe: `FLIP_ON_ARRIVAL=1` median 16.670 ms, `=0` 16.680 ms. Staged in `release\` (old exe in `release\backup\nhl24_e746db36.exe`).
+- **`NHLPORT_OPT_STREAM_COPY` rejected for this hardware** (owner run `20261205-060915`): no FPS gain, readback wait 694 ms vs 229 ms without it, GPU busy up. Keep it off.
+- **No per-draw regression since TR-05.** `6f8eb0ed` rebuilt in a worktree vs HEAD, alternating short matches, recorder on: 1000-1500 draws 12.32/12.30 (old) vs 12.38/12.47 µs/draw (new); 1500-2000 9.92/9.81 vs 9.58/10.13. TR-05's 11.51 came from its run conditions (full match), not the code.
+- **CP60-03 flatbuf fast path does not apply.** The specialization ignores sharp base addresses and sizes, but the flattened user data holds them and they change per draw, so the equality path hits ~0.05% of reuses. CP60-03b stops re-recording the flatbuf on every spec-compare reuse. Verify run: 5.48M reuses, 0 mismatches.
+- **CP60-04 stream reuse.** Verify run: 9.64M same-tick repeats hash-identical, 0 mismatches, 2.86M lost to generation bumps.
+- **Timing (short matches, single runs, µs/draw, 500-1000 / 1000-1500 / 2000-2500 draws):** base 13.07 / 12.10 / 9.46; PIPE_REUSE 12.96 / 12.59 / 9.37; STREAM_REUSE 14.52 / 13.49 / 11.03; FETCH_MEMO 13.16 / 12.34 / 9.55. None is a gain beyond run spread (~0.1-0.6); STREAM_REUSE costs ~1.4 µs/draw (lookup on every stream obtain). All three stay off; not staged.
+- **Test-machine limit:** after 08:19 most automated runs died at match load with `ErrorOutOfDeviceMemory` (baseline too) while DWM held ~2.3 GB of the 8 GB VRAM. Free VRAM before further automated runs.
