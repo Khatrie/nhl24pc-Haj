@@ -705,7 +705,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const bool flip_on_arrival = !(arrival_env && arrival_env[0] == '0');
     LOG_INFO(Lib_VideoOut, "Flip on arrival {}", flip_on_arrival ? "on" : "off");
     constexpr auto arrival_poll = std::chrono::microseconds(500);
-    constexpr auto flip_spacing_tolerance = std::chrono::microseconds(500);
+    constexpr auto spin_window = std::chrono::microseconds(200);
+    constexpr auto flip_spacing_tolerance = std::chrono::milliseconds(2);
     Clock::time_point tick_deadline = Clock::now();
     Clock::time_point last_flip{};
     Clock::time_point last_report = Clock::now();
@@ -715,10 +716,27 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const auto current_vblanks_per_flip = [this] -> u64 {
         return EmulatorSettings.IsFlipRateIgnored() ? 1 : main_port.flip_rate + 1;
     };
+    const auto earliest_flip = [&](u64 vblanks_per_flip) -> Clock::time_point {
+        if (last_flip == Clock::time_point{}) {
+            return {};
+        }
+        return last_flip +
+               std::chrono::duration_cast<Clock::duration>(
+                   vblank_period * static_cast<s64>(vblanks_per_flip) - flip_spacing_tolerance);
+    };
     const auto flip_spacing_ok = [&](u64 vblanks_per_flip) {
-        return last_flip == Clock::time_point{} ||
-               Clock::now() - last_flip >=
-                   vblank_period * vblanks_per_flip - flip_spacing_tolerance;
+        return Clock::now() >= earliest_flip(vblanks_per_flip);
+    };
+    const auto sleep_until = [&](Clock::time_point target) {
+        const auto left = target - Clock::now();
+        if (left > spin_window) {
+            Common::AccurateSleep(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(left - spin_window), nullptr,
+                false);
+        }
+        while (Clock::now() < target) {
+            std::this_thread::yield();
+        }
     };
     const auto try_flip = [&](u64 vblanks_per_flip, bool on_tick) {
         if (!flip_slot_open || !flip_spacing_ok(vblanks_per_flip)) {
@@ -728,9 +746,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         if (!request) {
             return false;
         }
+        last_flip = Clock::now();
         Flip(request);
         FRAME_END;
-        last_flip = Clock::now();
         flip_slot_open = false;
         ++(on_tick ? flips_on_tick : flips_early);
         return true;
@@ -740,14 +758,25 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             if (flip_slot_open && !DebugState.IsGuestThreadsPaused()) {
                 try_flip(current_vblanks_per_flip(), false);
             }
-            const auto left = tick_deadline - Clock::now();
-            if (left <= Clock::duration::zero()) {
+            const auto now = Clock::now();
+            if (now >= tick_deadline) {
                 return;
             }
-            Common::AccurateSleep(
-                std::min(std::chrono::duration_cast<std::chrono::nanoseconds>(left),
-                         std::chrono::nanoseconds(arrival_poll)),
-                nullptr, false);
+            auto wake = tick_deadline;
+            if (flip_slot_open) {
+                const auto earliest = earliest_flip(current_vblanks_per_flip());
+                if (earliest > now && earliest < wake) {
+                    std::scoped_lock lk{mutex};
+                    if (!requests.empty()) {
+                        wake = earliest;
+                    }
+                }
+            }
+            if (wake - now > arrival_poll + spin_window * 2) {
+                Common::AccurateSleep(std::chrono::nanoseconds(arrival_poll), nullptr, false);
+            } else {
+                sleep_until(wake);
+            }
         }
     };
 
@@ -764,6 +793,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const auto end_tick = [&] {
             if (flip_on_arrival) {
                 tick_deadline += vblank_period;
+                if (Clock::now() - tick_deadline > vblank_period) {
+                    tick_deadline = Clock::now();
+                }
             } else {
                 timer.End();
             }
