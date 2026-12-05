@@ -113,7 +113,9 @@ struct StageSpecialization {
         images.clear();
         fmasks.clear();
         samplers.clear();
-        if (info_.sw_stage == SwStage::Vertex && Gcn::ParseFetchShader(info_, fetch_shader_data)) {
+        // nhlport (CP60-05): memoized parse, same result (NHLPORT_OPT_FETCH_MEMO=1).
+        if (info_.sw_stage == SwStage::Vertex &&
+            Gcn::ParseFetchShaderMemo(info_, fetch_shader_data)) {
             // Specialize shader on VS input number types to follow spec.
             ForEachSharp(vs_attribs, fetch_shader_data.attributes,
                          [this](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {

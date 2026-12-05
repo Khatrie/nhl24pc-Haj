@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
+#include <vector>
 #include "common/assert.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -132,6 +136,40 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
     }
 
     out_fetch_data.size = (ptr - code) * sizeof(u32);
+    return true;
+}
+
+// nhlport (CP60-05): the parse depends only on the code words up to and including s_setpc_b64.
+// A cached parse is reused when the same address still holds those words, which makes the new
+// parse stop at the same instruction with the same result.
+bool ParseFetchShaderMemo(const Shader::Info& info, FetchShaderData& out_fetch_data) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_OPT_FETCH_MEMO");
+        return v && v[0] == '1';
+    }();
+    if (!enabled || !info.has_fetch_shader) {
+        return ParseFetchShader(info, out_fetch_data);
+    }
+    struct Entry {
+        const u32* code{};
+        std::vector<u32> words;
+        FetchShaderData data;
+    };
+    constexpr size_t NumEntries = 64;
+    thread_local std::array<Entry, NumEntries> memo{};
+    const u32* code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    auto& entry = memo[(reinterpret_cast<uintptr_t>(code) >> 2) % NumEntries];
+    if (entry.code == code && !entry.words.empty() &&
+        std::memcmp(code, entry.words.data(), entry.words.size() * sizeof(u32)) == 0) {
+        out_fetch_data = entry.data;
+        return true;
+    }
+    FetchShaderData parsed{};
+    ParseFetchShader(info, parsed);
+    entry.code = code;
+    entry.words.assign(code, code + parsed.size / sizeof(u32));
+    entry.data = parsed;
+    out_fetch_data = std::move(parsed);
     return true;
 }
 

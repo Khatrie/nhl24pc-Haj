@@ -70,4 +70,8 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
 bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data);
 
+/// nhlport (CP60-05): ParseFetchShader for an output in its default state, answered from a
+/// per-thread memo of earlier parses whose code words still match (NHLPORT_OPT_FETCH_MEMO=1).
+bool ParseFetchShaderMemo(const Shader::Info& info, FetchShaderData& out_fetch_data);
+
 } // namespace Shader::Gcn
