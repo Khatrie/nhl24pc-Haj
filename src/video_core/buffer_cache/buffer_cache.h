@@ -249,6 +249,7 @@ private:
     std::deque<PendingReadback*> readback_queue;
     std::jthread readback_thread;
     std::unique_ptr<GuestCopyWorker> copy_worker;
+    bool copy_worker_uploads{};
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

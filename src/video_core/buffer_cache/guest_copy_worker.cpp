@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/memory.h"
@@ -53,7 +54,7 @@ GuestCopyWorker::~GuestCopyWorker() {
     thread.join();
 }
 
-void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u32 size) {
+void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u64 size) {
     const u64 index = published.load(std::memory_order_relaxed);
     if (index - consumed.load(std::memory_order_acquire) >= Capacity) {
         backpressure_waits.fetch_add(1, std::memory_order_relaxed);
@@ -64,6 +65,11 @@ void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u32 size) {
     job_size[slot].store(size, std::memory_order_relaxed);
     job_dest[slot] = dest;
     if (verify) {
+        const auto self = std::this_thread::get_id();
+        if (producer == std::thread::id{}) {
+            producer = self;
+        }
+        ASSERT_MSG(producer == self, "CP60-07 copy worker: enqueue from a second thread");
         auto& snapshot = snapshots[slot];
         snapshot.resize(size);
         memory->CopySparseMemory(addr, snapshot.data(), size);
@@ -169,7 +175,7 @@ void GuestCopyWorker::Process(u64 begin, u64 end) {
     for (u64 index = begin; index < end; ++index) {
         const u64 slot = index % Capacity;
         const VAddr addr = job_addr[slot].load(std::memory_order_relaxed);
-        const u32 size = static_cast<u32>(job_size[slot].load(std::memory_order_relaxed));
+        const u64 size = job_size[slot].load(std::memory_order_relaxed);
         u8* dest = job_dest[slot];
         copied += size;
         if (!verify) {
@@ -182,7 +188,7 @@ void GuestCopyWorker::Process(u64 begin, u64 end) {
         if (std::memcmp(scratch.data(), snapshot.data(), size) != 0) {
             const u64 count = mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count <= 32) {
-                u32 offset = 0;
+                u64 offset = 0;
                 while (offset < size && scratch[offset] == snapshot[offset]) {
                     ++offset;
                 }

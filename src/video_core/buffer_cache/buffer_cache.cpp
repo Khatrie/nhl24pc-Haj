@@ -129,7 +129,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             } else {
                 copy_worker = std::make_unique<GuestCopyWorker>(memory, verify);
                 memory->SetGuestWriteHook(&GuestCopyWorker::GuestWriteHook, copy_worker.get());
-                LOG_INFO(Render, "CP60-07 copy worker enabled (verify {})", verify ? "on" : "off");
+                const char* uploads_env = std::getenv("NHLPORT_GUEST_COPY_UPLOADS");
+                copy_worker_uploads = uploads_env && uploads_env[0] == '1';
+                LOG_INFO(Render, "CP60-07 copy worker enabled (verify {}, uploads {})",
+                         verify ? "on" : "off", copy_worker_uploads ? "on" : "off");
             }
         }
     }
@@ -1134,8 +1137,14 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         // nhlport (CP60-04): CPU-modified pages became clean; earlier stream copies are stale.
         stream_sync_generation.fetch_add(1, std::memory_order_release);
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
+        const bool async = copy_worker_uploads && staging.mapped && staging.buffer->is_coherent;
         for (auto& copy : copies) {
-            memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
+            if (async) [[unlikely]] {
+                copy_worker->Enqueue(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
+            } else {
+                memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset,
+                                         copy.size);
+            }
             copy.srcOffset += staging.offset;
             copy.dstOffset -= arena->cpu_addr;
         }

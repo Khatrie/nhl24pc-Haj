@@ -33,7 +33,7 @@ public:
     GuestCopyWorker& operator=(const GuestCopyWorker&) = delete;
 
     /// Command thread only.
-    void Enqueue(VAddr addr, u8* dest, u32 size);
+    void Enqueue(VAddr addr, u8* dest, u64 size);
 
     /// Waits until every enqueued copy has landed. Any thread.
     void Drain();
@@ -62,6 +62,7 @@ private:
     std::array<u8*, Capacity> job_dest{};
     std::vector<std::vector<u8>> snapshots;
     std::vector<u8> scratch;
+    std::thread::id producer{};
 
     std::atomic<u64> published{};
     std::atomic<u64> consumed{};
