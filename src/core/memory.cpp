@@ -228,6 +228,7 @@ u64 MemoryManager::HashSparseMemory(VAddr virtual_addr, u64 size) {
 
 bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     const VAddr virtual_addr = std::bit_cast<VAddr>(address);
+    BeforeGuestWrite(virtual_addr, size);
     std::shared_lock lk{mutex};
     ASSERT_MSG(IsValidMapping(virtual_addr, size), "Attempted to access invalid address {:#x}",
                virtual_addr);

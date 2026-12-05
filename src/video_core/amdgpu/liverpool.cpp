@@ -276,6 +276,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::DumpConstRam: {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            Core::Memory::Instance()->BeforeGuestWrite(dump_const->Address<VAddr>(),
+                                                       dump_const->Size());
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
             break;
@@ -758,6 +760,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
+                        Core::Memory::Instance()->BeforeGuestWrite(
+                            std::bit_cast<VAddr>(results), num_counter_pairs * 2 * sizeof(u64));
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
                             *results = pixel_counter | OcclusionCounterValidMask;
                         }
@@ -784,6 +788,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (rasterizer) {
                         rasterizer->Finish();
                         const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
+                        Core::Memory::Instance()->BeforeGuestWrite(
+                            std::bit_cast<VAddr>(event_eos->Address()), sizeof(u32));
                         *event_eos->Address() = value;
                     }
                 }
@@ -853,6 +859,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->OnFence();
                         rasterizer->InlineData(VAddr(address), write_data->data, data_size);
                     } else {
+                        Core::Memory::Instance()->BeforeGuestWrite(std::bit_cast<VAddr>(address),
+                                                                   data_size);
                         std::memcpy(address, write_data->data, data_size);
                     }
                 } else {
@@ -873,6 +881,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::MemSemaphore: {
                 const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
                 if (mem_semaphore->IsSignaling()) {
+                    Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
+                                                               sizeof(u64));
                     mem_semaphore->Signal();
                 } else {
                     SpinDiag diag{};
@@ -887,6 +897,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         LOG_WARNING(Render, "GFX MemSemaphore resolved after {:.1f}s",
                                     diag.Seconds());
                     }
+                    Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
+                                                               sizeof(u64));
                     mem_semaphore->Decrement();
                 }
                 break;
@@ -1224,6 +1236,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     rasterizer->OnFence();
                     rasterizer->InlineData(write_data->Address<VAddr>(), write_data->data, data_size);
                 } else {
+                    Core::Memory::Instance()->BeforeGuestWrite(write_data->Address<VAddr>(),
+                                                               data_size);
                     std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
                 }
             } else {
@@ -1234,6 +1248,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::MemSemaphore: {
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
             if (mem_semaphore->IsSignaling()) {
+                Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
+                                                           sizeof(u64));
                 mem_semaphore->Signal();
             } else {
                 SpinDiag diag{};
@@ -1248,6 +1264,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     LOG_WARNING(Render, "ASC{} MemSemaphore resolved after {:.1f}s", vqid,
                                 diag.Seconds());
                 }
+                Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
+                                                           sizeof(u64));
                 mem_semaphore->Decrement();
             }
             break;
@@ -1281,6 +1299,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     if (rasterizer) {
                         rasterizer->InlineData(address, value, num_bytes);
                     } else {
+                        Core::Memory::Instance()->BeforeGuestWrite(address, num_bytes);
                         std::memcpy(std::bit_cast<void*>(address), value, num_bytes);
                     }
                 },
