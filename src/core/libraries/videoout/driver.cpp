@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -696,39 +697,129 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return {};
     };
 
+    // nhlport (CP60-02): a frame that misses the vblank allowed to flip it is presented as soon
+    // as it arrives instead of on the next vblank, never faster than the flip rate allows.
+    // Guest vblank events keep the fixed tick cadence. NHLPORT_FLIP_ON_ARRIVAL=0 disables.
+    using Clock = std::chrono::steady_clock;
+    const char* arrival_env = std::getenv("NHLPORT_FLIP_ON_ARRIVAL");
+    const bool flip_on_arrival = !(arrival_env && arrival_env[0] == '0');
+    LOG_INFO(Lib_VideoOut, "Flip on arrival {}", flip_on_arrival ? "on" : "off");
+    constexpr auto arrival_poll = std::chrono::microseconds(500);
+    constexpr auto flip_spacing_tolerance = std::chrono::microseconds(500);
+    Clock::time_point tick_deadline = Clock::now();
+    Clock::time_point last_flip{};
+    Clock::time_point last_report = Clock::now();
+    bool flip_slot_open = false;
+    u64 flips_on_tick = 0, flips_early = 0, flips_deferred = 0;
+
+    const auto current_vblanks_per_flip = [this] -> u64 {
+        return EmulatorSettings.IsFlipRateIgnored() ? 1 : main_port.flip_rate + 1;
+    };
+    const auto flip_spacing_ok = [&](u64 vblanks_per_flip) {
+        return last_flip == Clock::time_point{} ||
+               Clock::now() - last_flip >=
+                   vblank_period * vblanks_per_flip - flip_spacing_tolerance;
+    };
+    const auto try_flip = [&](u64 vblanks_per_flip, bool on_tick) {
+        if (!flip_slot_open || !flip_spacing_ok(vblanks_per_flip)) {
+            return false;
+        }
+        const auto request = receive_request();
+        if (!request) {
+            return false;
+        }
+        Flip(request);
+        FRAME_END;
+        last_flip = Clock::now();
+        flip_slot_open = false;
+        ++(on_tick ? flips_on_tick : flips_early);
+        return true;
+    };
+    const auto wait_for_tick = [&] {
+        while (!token.stop_requested()) {
+            if (flip_slot_open && !DebugState.IsGuestThreadsPaused()) {
+                try_flip(current_vblanks_per_flip(), false);
+            }
+            const auto left = tick_deadline - Clock::now();
+            if (left <= Clock::duration::zero()) {
+                return;
+            }
+            Common::AccurateSleep(
+                std::min(std::chrono::duration_cast<std::chrono::nanoseconds>(left),
+                         std::chrono::nanoseconds(arrival_poll)),
+                nullptr, false);
+        }
+    };
+
     u32 trigger_poll = 0;
     while (!token.stop_requested()) {
-        timer.Start();
+        bool behind_schedule;
+        if (flip_on_arrival) {
+            wait_for_tick();
+            behind_schedule = Clock::now() > tick_deadline;
+        } else {
+            timer.Start();
+            behind_schedule = timer.GetTotalWait().count() < 0;
+        }
+        const auto end_tick = [&] {
+            if (flip_on_arrival) {
+                tick_deadline += vblank_period;
+            } else {
+                timer.End();
+            }
+        };
 
         // nhlport: file-based RenderDoc capture trigger, checked twice a second.
         if (++trigger_poll % 30 == 0 && Diag::Enabled()) {
             VideoCore::PollCaptureTrigger();
+            if (flip_on_arrival && Clock::now() - last_report >= std::chrono::seconds(10)) {
+                last_report = Clock::now();
+                Diag::SetSessionInfo("flip on arrival",
+                                     fmt::format("{} on vblank, {} early, {} deferred",
+                                                 flips_on_tick, flips_early, flips_deferred));
+            }
         }
 
         if (DebugState.IsGuestThreadsPaused()) {
             DrawLastFrame();
-            timer.End();
+            end_tick();
             continue;
         }
 
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
-        const u64 vblanks_per_flip =
-            EmulatorSettings.IsFlipRateIgnored() ? 1 : main_port.flip_rate + 1;
+        const u64 vblanks_per_flip = current_vblanks_per_flip();
         if (vblank_status.count % vblanks_per_flip == 0) {
-            const auto request = receive_request();
-            if (!request) {
-                if (timer.GetTotalWait().count() < 0) { // Dont draw too fast
-                    if (!main_port.is_open) {
-                        // nhlport: nothing to show before the game opens its port; the blank
-                        // frame path raced with start-up and crashed inside the driver.
-                    } else if (ImGui::Core::MustKeepDrawing()) {
+            if (flip_on_arrival) {
+                flip_slot_open = true;
+                if (!try_flip(vblanks_per_flip, true)) {
+                    bool pending;
+                    {
+                        std::scoped_lock lk{mutex};
+                        pending = !requests.empty();
+                    }
+                    if (pending) {
+                        ++flips_deferred;
+                    } else if (behind_schedule && main_port.is_open &&
+                               ImGui::Core::MustKeepDrawing()) {
                         DrawLastFrame();
                     }
                 }
             } else {
-                Flip(request);
-                FRAME_END;
+                const auto request = receive_request();
+                if (!request) {
+                    if (behind_schedule) { // Dont draw too fast
+                        if (!main_port.is_open) {
+                            // nhlport: nothing to show before the game opens its port; the blank
+                            // frame path raced with start-up and crashed inside the driver.
+                        } else if (ImGui::Core::MustKeepDrawing()) {
+                            DrawLastFrame();
+                        }
+                    }
+                } else {
+                    Flip(request);
+                    FRAME_END;
+                }
             }
         }
 
@@ -756,7 +847,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             main_port.vblank_cv.notify_all();
         }
 
-        timer.End();
+        end_tick();
     }
 }
 
