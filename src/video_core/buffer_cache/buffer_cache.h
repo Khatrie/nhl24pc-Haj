@@ -293,6 +293,33 @@ private:
     u64 stream_copy_next_log{STREAM_COPY_LOG_INTERVAL};
     StreamCopyStats stream_copy;
     std::vector<StreamCopyProbe> stream_copy_probes;
+
+    // nhlport (CP60-04): NHLPORT_OPT_STREAM_REUSE / NHLPORT_OPT_STREAM_REUSE_VERIFY state.
+    struct StreamReuseEntry {
+        VAddr addr{};
+        u64 tick{};
+        u64 generation{};
+        u64 hash{};
+        const Buffer* buffer{};
+        u64 offset{};
+        u32 size{};
+    };
+    static constexpr u64 STREAM_REUSE_ENTRIES = 4096;
+    static constexpr u64 STREAM_REUSE_LOG_INTERVAL = 1'000'000;
+    std::pair<const Buffer*, u64> ObtainStreamReuse(VAddr device_addr, u32 size);
+    u64 StreamReuseGeneration() const;
+    bool stream_reuse{};
+    bool stream_reuse_verify{};
+    std::atomic<u64> stream_sync_generation{0};
+    std::vector<StreamReuseEntry> stream_reuse_entries;
+    u64 stream_reuse_lookups{};
+    u64 stream_reuse_hits{};
+    u64 stream_reuse_hit_bytes{};
+    u64 stream_reuse_miss_generation{};
+    u64 stream_reuse_miss_dirty{};
+    u64 stream_reuse_verified{};
+    u64 stream_reuse_mismatches{};
+    u64 stream_reuse_next_log{STREAM_REUSE_LOG_INTERVAL};
 };
 
 } // namespace VideoCore

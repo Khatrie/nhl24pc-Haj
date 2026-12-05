@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <functional>
 #include <mutex>
@@ -258,6 +259,11 @@ public:
 
     bool TryWriteBacking(void* address, const void* data, u64 size);
 
+    /// nhlport (CP60-04): changes whenever TryWriteBacking writes guest memory.
+    u64 BackingWriteGeneration() const noexcept {
+        return backing_write_generation.load(std::memory_order_acquire);
+    }
+
     void SetupMemoryRegions(u64 flexible_size, bool use_extended_mem1, bool use_extended_mem2);
 
     PAddr PoolExpand(PAddr search_start, PAddr search_end, u64 size, u64 alignment);
@@ -361,6 +367,7 @@ private:
     u64 pool_budget{};
     s32 sdk_version{};
     Vulkan::Rasterizer* rasterizer{};
+    std::atomic<u64> backing_write_generation{};
 
     struct PrtArea {
         VAddr start;

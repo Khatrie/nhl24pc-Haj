@@ -103,6 +103,19 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                      stream_copy_probe ? "on" : "off");
         }
     }
+    // nhlport (CP60-04): same-tick reuse of read-only stream copies, off unless
+    // NHLPORT_OPT_STREAM_REUSE=1; NHLPORT_OPT_STREAM_REUSE_VERIFY=1 hashes instead of reusing.
+    {
+        const char* env = std::getenv("NHLPORT_OPT_STREAM_REUSE");
+        stream_reuse = env && env[0] == '1';
+        const char* verify_env = std::getenv("NHLPORT_OPT_STREAM_REUSE_VERIFY");
+        stream_reuse_verify = stream_reuse && verify_env && verify_env[0] == '1';
+        if (stream_reuse) {
+            stream_reuse_entries.resize(STREAM_REUSE_ENTRIES);
+            LOG_INFO(Render, "CP60-04 stream copy reuse enabled (verify {})",
+                     stream_reuse_verify ? "on: copies every time and compares hashes" : "off");
+        }
+    }
     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
     {
         const char* env = std::getenv("NHLPORT_READBACK_DRAIN");
@@ -752,6 +765,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         ImageBufferTiming* timing) {
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+        if (stream_reuse) [[unlikely]] {
+            return ObtainStreamReuse(device_addr, size);
+        }
         if (stream_copy_stats) [[unlikely]] {
             return ObtainStreamCopy(device_addr, size);
         }
@@ -789,6 +805,79 @@ std::pair<const Buffer*, u64> BufferCache::ObtainStreamCopy(VAddr device_addr, u
     Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
     CountStreamCopy(device_addr, size);
     return {&target, offset};
+}
+
+// nhlport (CP60-04): changes whenever guest memory may have changed without the CPU-modified state
+// showing it: an upload clearing CPU-modified pages, or a write through the backing view.
+u64 BufferCache::StreamReuseGeneration() const {
+    return stream_sync_generation.load(std::memory_order_acquire) +
+           memory->BackingWriteGeneration();
+}
+
+// nhlport (CP60-04): the stream-copy branch of ObtainBuffer, returning an earlier copy of the same
+// range made in the current tick when the range was CPU-clean then and now and no clean transition
+// or backing write happened in between. Clean pages are write-protected, so a guest write would
+// have marked them CPU-modified. Within a tick the earlier stream range is not recycled.
+std::pair<const Buffer*, u64> BufferCache::ObtainStreamReuse(VAddr device_addr, u32 size) {
+    const u64 tick = scheduler.CurrentTick();
+    const u64 generation = StreamReuseGeneration();
+    const bool clean = !IsRegionCpuModified(device_addr, size);
+    ++stream_reuse_lookups;
+    auto& entry = stream_reuse_entries[((device_addr >> 6) ^ (device_addr >> 18) ^ size) &
+                                       (STREAM_REUSE_ENTRIES - 1)];
+    const bool same_range = entry.tick == tick && entry.addr == device_addr && entry.size == size;
+    const bool reusable = clean && same_range && entry.generation == generation;
+    if (same_range && !reusable) {
+        ++(clean ? stream_reuse_miss_generation : stream_reuse_miss_dirty);
+    }
+    u64 hash{};
+    if (reusable || (clean && stream_reuse_verify)) {
+        hash = stream_reuse_verify ? memory->HashSparseMemory(device_addr, size) : 0;
+    }
+    if (reusable) {
+        if (!stream_reuse_verify) {
+            ++stream_reuse_hits;
+            stream_reuse_hit_bytes += size;
+            return {entry.buffer, entry.offset};
+        }
+        ++stream_reuse_verified;
+        if (hash != entry.hash) {
+            ++stream_reuse_mismatches;
+            if (stream_reuse_mismatches <= 16) {
+                LOG_WARNING(Render, "CP60-04 verify mismatch #{}: {:#x}+{:#x} changed in tick {}",
+                            stream_reuse_mismatches, device_addr, size, tick);
+            }
+        }
+    }
+    const auto [buffer, offset] = [&] -> std::pair<const Buffer*, u64> {
+        if (stream_copy_stats) {
+            return ObtainStreamCopy(device_addr, size);
+        }
+        const auto [data, copy_offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
+        memory->CopySparseMemory(device_addr, data, size);
+        stream_buffer.Commit();
+        Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
+        return {&stream_buffer, copy_offset};
+    }();
+    if (clean) {
+        entry = {.addr = device_addr,
+                 .tick = tick,
+                 .generation = generation,
+                 .hash = hash,
+                 .buffer = buffer,
+                 .offset = offset,
+                 .size = size};
+    }
+    if (stream_reuse_lookups >= stream_reuse_next_log) {
+        stream_reuse_next_log = stream_reuse_lookups + STREAM_REUSE_LOG_INTERVAL;
+        LOG_INFO(Render,
+                 "CP60-04 stream reuse: {} lookups, {} reused ({:.1f} MiB); same-tick repeats "
+                 "lost to generation {} / CPU-modified {}; verified {} mismatches {}",
+                 stream_reuse_lookups, stream_reuse_hits,
+                 stream_reuse_hit_bytes / (1024.0 * 1024.0), stream_reuse_miss_generation,
+                 stream_reuse_miss_dirty, stream_reuse_verified, stream_reuse_mismatches);
+    }
+    return {buffer, offset};
 }
 
 // nhlport (TR P1-B): command-thread only, like the stream buffers themselves. A repeat is a bind
@@ -1015,6 +1104,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         }
     });
     if (!copies.empty()) {
+        // nhlport (CP60-04): CPU-modified pages became clean; earlier stream copies are stale.
+        stream_sync_generation.fetch_add(1, std::memory_order_release);
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);

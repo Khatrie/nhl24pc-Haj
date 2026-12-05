@@ -246,6 +246,9 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
         return false;
     }
 
+    // nhlport (CP60-04): these writes bypass the page protection, so a cached copy of guest
+    // memory cannot see them; bumped before and after so an overlapping copy is never reused.
+    backing_write_generation.fetch_add(1, std::memory_order_acq_rel);
     for (auto& vma : vmas_to_write) {
         auto start_in_vma = std::max<VAddr>(virtual_addr, vma.base) - vma.base;
         auto phys_handle = std::prev(vma.phys_areas.upper_bound(start_in_vma));
@@ -261,6 +264,7 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
             size -= copy_size;
         }
     }
+    backing_write_generation.fetch_add(1, std::memory_order_release);
 
     return true;
 }
