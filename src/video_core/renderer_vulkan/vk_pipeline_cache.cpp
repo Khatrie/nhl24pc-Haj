@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -421,7 +422,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         InitGraphicsReuse();
         LOG_INFO(Render_Vulkan,
                  "P2-G graphics pipeline reuse enabled ({} register bytes compared per draw{})",
-                 p2g_memo.regs.size(), p2g_verify ? ", verify: full lookup on every reuse" : "");
+                 p2g_regs_size, p2g_verify ? ", verify: full lookup on every reuse" : "");
     }
 }
 
@@ -555,12 +556,15 @@ void PipelineCache::InitGraphicsReuse() {
     for (const auto& span : p2g_spans) {
         total += span.size;
     }
-    p2g_memo.regs.resize(total);
+    p2g_regs_size = total;
+    for (auto& memo : p2g_memos) {
+        memo.regs.resize(total);
+    }
 }
 
-bool PipelineCache::SameReuseRegs() const {
+bool PipelineCache::SameReuseRegs(const ReuseMemo& memo) const {
     const auto* base = reinterpret_cast<const u8*>(&liverpool->regs);
-    const u8* saved = p2g_memo.regs.data();
+    const u8* saved = memo.regs.data();
     for (const auto& span : p2g_spans) {
         if (std::memcmp(base + span.offset, saved, span.size) != 0) {
             return false;
@@ -570,28 +574,80 @@ bool PipelineCache::SameReuseRegs() const {
     return true;
 }
 
+// nhlport (CP60-03): the entry whose registers and draw parameters match the current draw. Reads
+// only, so the verify path can snapshot the entry's infos before the reuse attempt mutates them.
+PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectParams params) {
+    const auto& regs = liverpool->regs;
+    bool any_valid = false;
+    if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs) {
+        for (auto& memo : p2g_memos) {
+            if (!memo.valid) {
+                continue;
+            }
+            any_valid = true;
+            if (params.vertex_sgpr_offset == memo.params.vertex_sgpr_offset &&
+                params.instance_sgpr_offset == memo.params.instance_sgpr_offset &&
+                SameReuseRegs(memo)) {
+                return &memo;
+            }
+        }
+    } else {
+        any_valid = std::ranges::any_of(p2g_memos, &ReuseMemo::valid);
+    }
+    ++(any_valid ? p2g_stats.miss_state : p2g_stats.miss_invalid);
+    return nullptr;
+}
+
+void PipelineCache::InvalidateGraphicsReuse() {
+    for (auto& memo : p2g_memos) {
+        memo.valid = false;
+    }
+}
+
+// nhlport (CP60-03): the guest words a stage's specialization reads outside the flattened user
+// data: the fetch shader code (up to its s_setpc) and the vertex V#s it loads.
+static bool SameFetchInputs(const Shader::Info& info, const u32* code,
+                            std::span<const u32> words,
+                            std::span<const std::array<u32, 4>> vsharps,
+                            const Shader::Gcn::FetchShaderData& fetch) {
+    if (Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base) != code ||
+        std::memcmp(code, words.data(), words.size_bytes()) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < fetch.attributes.size(); ++i) {
+        const auto& attrib = fetch.attributes[i];
+        const auto sharp = info.ReadUdReg<std::array<u32, 4>>(attrib.sgpr_base, attrib.dword_offset);
+        if (sharp != vsharps[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void RecordFetchInputs(const Shader::Info& info, const Shader::Gcn::FetchShaderData& fetch,
+                              const u32*& code, std::vector<u32>& words,
+                              std::vector<std::array<u32, 4>>& vsharps) {
+    code = Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+    words.assign(code, code + fetch.size / sizeof(u32));
+    vsharps.clear();
+    for (const auto& attrib : fetch.attributes) {
+        vsharps.push_back(info.ReadUdReg<std::array<u32, 4>>(attrib.sgpr_base, attrib.dword_offset));
+    }
+}
+
 // nhlport (TR P2-G): returns the memo's pipeline when the full lookup would return it too, else
 // nullptr. Replays the per-draw side effects the full lookup performs on cached programs (program
 // base, user data span, flattened user data of the base and permutation infos).
-const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(const DrawIndirectParams params) {
-    auto& memo = p2g_memo;
-    if (!memo.valid) {
-        ++p2g_stats.miss_invalid;
-        return nullptr;
-    }
+const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
+                                                                const DrawIndirectParams params) {
     const auto& regs = liverpool->regs;
-    if (params.vertex_sgpr_offset != memo.params.vertex_sgpr_offset ||
-        params.instance_sgpr_offset != memo.params.instance_sgpr_offset ||
-        regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs || !SameReuseRegs()) {
-        ++p2g_stats.miss_state;
-        return nullptr;
-    }
     auto& scratch = SpecScratch();
     if (memo.scratch_owner != static_cast<const void*>(&scratch)) {
         ++p2g_stats.miss_program;
         return nullptr;
     }
     bool used_spec = false;
+    bool used_fetch = false;
     Shader::Backend::Bindings binding{}; // replays the full lookup's running binding counter
     for (u32 k = 0; k < memo.stages.size(); ++k) {
         auto& st = memo.stages[k];
@@ -626,32 +682,41 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(const DrawIndire
         st.perm_info->AddBindings(binding);
         // Every buffer/image/sampler/fmask sharp is read from the flattened user data (plus the
         // program base, unchanged). Identical words give an identical specialization.
-        if (st.flatbuf_ok && st.flatbuf == info.flattened_ud_buf) {
+        // nhlport (CP60-03): with a fetch shader, also its code and vertex V#s.
+        const auto& fetch = st.spec.fetch_shader_data;
+        const bool has_fetch = !fetch.Empty();
+        if (st.flatbuf_ok && st.flatbuf == info.flattened_ud_buf &&
+            (!has_fetch ||
+             SameFetchInputs(info, st.fetch_code, st.fetch_words, st.fetch_vsharps, fetch))) {
+            used_fetch |= has_fetch;
             continue;
         }
         // Otherwise compute the specialization exactly as GetProgram does (fetch shader parse and
-        // V# reads included) and compare it with the one the last full lookup produced.
-        const auto& last = scratch[static_cast<u32>(sw_stage)];
+        // V# reads included) and compare it with the one the capturing full lookup produced.
         auto& probe = p2g_probe[k];
-        probe.Assign(info, last.runtime_info, profile, st.start);
-        if (!SpecIdentical(probe, last)) {
+        probe.Assign(info, st.spec.runtime_info, profile, st.start);
+        if (!SpecIdentical(probe, st.spec)) {
             ++p2g_stats.miss_spec;
             return nullptr;
         }
         used_spec = true;
-        if (st.flatbuf_ok) {
-            st.flatbuf = info.flattened_ud_buf; // this content gives the same specialization
+        st.flatbuf_ok = true;
+        st.flatbuf = info.flattened_ud_buf; // this content gives the same specialization
+        if (has_fetch) {
+            RecordFetchInputs(info, fetch, st.fetch_code, st.fetch_words, st.fetch_vsharps);
         }
     }
     if (memo.fetch_shader && !instance.IsVertexInputDynamicState()) {
         // The key specializes on vertex formats read from the V#s (not part of the spec).
+        // nhlport (CP60-03): the entry's own key; graphics_key belongs to the last full lookup.
+        const auto& entry_key = memo.pipeline->GetGraphicsKey();
         const auto* vs_info = memo.infos[static_cast<u32>(SwStage::Vertex)];
         if (vs_info) {
             u32 vertex_binding = 0;
             for (const auto& attrib : memo.fetch_shader->attributes) {
                 const auto& buffer = attrib.GetSharp(*vs_info);
                 if (vertex_binding >= MaxVertexBufferCount ||
-                    graphics_key.vertex_buffer_formats[vertex_binding++] !=
+                    entry_key.vertex_buffer_formats[vertex_binding++] !=
                         LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt())) {
                     ++p2g_stats.miss_vfmt;
                     return nullptr;
@@ -660,6 +725,8 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(const DrawIndire
         }
     }
     ++(used_spec ? p2g_stats.reuse_spec : p2g_stats.reuse_flatbuf);
+    p2g_stats.reuse_fetch += !used_spec && used_fetch;
+    memo.last_use = ++p2g_use_clock;
     draw_indirect_params = params;
     infos = memo.infos;
     modules = memo.modules;
@@ -667,13 +734,25 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(const DrawIndire
     return memo.pipeline;
 }
 
-void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline) {
-    auto& memo = p2g_memo;
+// nhlport (CP60-03): stores into the entry that matched the draw's registers, else into the least
+// recently used one.
+void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched) {
     const auto& regs = liverpool->regs;
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs || !SpecReuseEnabled()) {
         ++p2g_stats.no_capture;
         return;
     }
+    for (u32 k = 0; k < 2; ++k) {
+        const auto idx = static_cast<u32>(k == 0 ? SwStage::Fragment : SwStage::Vertex);
+        if (infos[idx] && (!p2g_stage_program[idx] || p2g_stage_perm_info[idx] != infos[idx])) {
+            ++p2g_stats.no_capture;
+            return;
+        }
+    }
+    auto& memo = matched ? *matched
+                         : *std::ranges::min_element(p2g_memos, [](const auto& a, const auto& b) {
+                               return (a.valid ? a.last_use : 0) < (b.valid ? b.last_use : 0);
+                           });
     for (u32 k = 0; k < memo.stages.size(); ++k) {
         const auto idx = static_cast<u32>(k == 0 ? SwStage::Fragment : SwStage::Vertex);
         auto& st = memo.stages[k];
@@ -681,17 +760,16 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline) {
         if (!st.active) {
             continue;
         }
-        if (!p2g_stage_program[idx] || p2g_stage_perm_info[idx] != infos[idx]) {
-            ++p2g_stats.no_capture;
-            return;
-        }
         st.program = p2g_stage_program[idx];
         st.perm_info = p2g_stage_perm_info[idx];
         st.hash = p2g_stage_hash[idx];
-        st.start = SpecScratch()[idx].start;
-        st.flatbuf_ok = !st.program->info.has_fetch_shader;
-        if (st.flatbuf_ok) {
-            st.flatbuf = st.program->info.flattened_ud_buf;
+        st.spec = SpecScratch()[idx];
+        st.start = st.spec.start;
+        st.flatbuf_ok = true;
+        st.flatbuf = st.program->info.flattened_ud_buf;
+        if (!st.spec.fetch_shader_data.Empty()) {
+            RecordFetchInputs(st.program->info, st.spec.fetch_shader_data, st.fetch_code,
+                              st.fetch_words, st.fetch_vsharps);
         }
     }
     const auto* base = reinterpret_cast<const u8*>(&regs);
@@ -707,21 +785,23 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline) {
     memo.stage_hashes = graphics_key.stage_hashes;
     memo.pipeline = pipeline;
     memo.scratch_owner = &SpecScratch();
+    memo.last_use = ++p2g_use_clock;
     memo.valid = true;
 }
 
 void PipelineCache::ReportGraphicsReuse() {
-    constexpr u64 ReportInterval = 1ull << 20;
     auto& s = p2g_stats;
-    if (s.lookups - s.reported < ReportInterval) {
+    const u64 interval = p2g_verify && s.reported == 0 ? 1ull << 14 : 1ull << 20;
+    if (s.lookups - s.reported < interval) {
         return;
     }
     s.reported = s.lookups;
     LOG_INFO(Render_Vulkan,
-             "P2-G pipeline reuse: lookups {} reused {} (flatbuf {} spec {}); misses invalid {} "
-             "state {} program {} bind {} spec {} vfmt {}; no-capture {}; verified {} mismatches {} "
-             "replay mismatches {}",
-             s.lookups, s.reuses, s.reuse_flatbuf, s.reuse_spec, s.miss_invalid, s.miss_state,
+             "P2-G pipeline reuse: lookups {} reused {} (flatbuf {} of which fetch {}, spec {}); "
+             "misses invalid {} state {} program {} bind {} spec {} vfmt {}; no-capture {}; "
+             "verified {} mismatches {} replay mismatches {}",
+             s.lookups, s.reuses, s.reuse_flatbuf, s.reuse_fetch, s.reuse_spec, s.miss_invalid,
+             s.miss_state,
              s.miss_program, s.miss_bind, s.miss_spec, s.miss_vfmt, s.no_capture, s.verified,
              s.mismatches, s.replay_mismatches);
 }
@@ -737,51 +817,78 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     ++p2g_stats.lookups;
     if (p2g_flush.load(std::memory_order_relaxed) &&
         p2g_flush.exchange(false, std::memory_order_acq_rel)) {
-        p2g_memo.valid = false;
+        InvalidateGraphicsReuse();
     }
-    const GraphicsPipeline* reused = TryReuseGraphicsPipeline(params);
+    struct ReplayedInfo {
+        Shader::Info* info{};
+        VAddr pgm_base{};
+        std::span<const u32> user_data{};
+        std::vector<u32> flatbuf{};
+    };
+    struct BeforeReuse {
+        decltype(infos) stage_infos;
+        decltype(modules) shader_modules;
+        decltype(fetch_shader) fetch;
+        DrawIndirectParams params;
+        std::array<ReplayedInfo, 4> shaders{};
+        u32 shader_count{};
+    };
+    const auto snapshot = [](Shader::Info& info) -> ReplayedInfo {
+        return {&info, info.pgm_base, info.user_data, info.flattened_ud_buf};
+    };
+    ReuseMemo* matched = FindGraphicsReuse(params);
+    std::optional<BeforeReuse> before;
+    if (p2g_verify && matched) {
+        before.emplace(BeforeReuse{infos, modules, fetch_shader, draw_indirect_params});
+        for (const auto& stage : matched->stages) {
+            if (stage.active) {
+                before->shaders[before->shader_count++] = snapshot(stage.program->info);
+                if (stage.perm_info != &stage.program->info) {
+                    before->shaders[before->shader_count++] = snapshot(*stage.perm_info);
+                }
+            }
+        }
+    }
+    const GraphicsPipeline* reused = matched ? TryReuseGraphicsPipeline(*matched, params) : nullptr;
     if (reused && !p2g_verify) {
         ++p2g_stats.reuses;
         ReportGraphicsReuse();
         return reused;
     }
-    // VERIFY: snapshot the state the reuse path produced, so replay errors are visible after the
-    // full lookup redoes every side effect.
-    struct ReplayedInfo {
-        const Shader::Info* info{};
-        VAddr pgm_base{};
-        const u32* user_data{};
-        size_t user_data_size{};
-        std::vector<u32> flatbuf{};
-    };
     std::array<const Shader::Info*, MaxShaderStages> reused_infos{};
     std::array<vk::ShaderModule, MaxShaderStages> reused_modules{};
     std::array<size_t, MaxShaderStages> reused_hashes{};
     Shader::Gcn::FetchShaderData* reused_fetch{};
     DrawIndirectParams reused_params{};
     std::array<ReplayedInfo, 4> replayed{};
-    u32 num_replayed = 0;
     if (reused) {
         ++p2g_stats.reuses;
         reused_infos = infos;
         reused_modules = modules;
-        reused_hashes = p2g_memo.stage_hashes;
+        reused_hashes = matched->stage_hashes;
         reused_fetch = fetch_shader;
         reused_params = draw_indirect_params;
-        const auto snap = [&](const Shader::Info* info) {
-            replayed[num_replayed++] = {info, info->pgm_base, info->user_data.data(),
-                                        info->user_data.size(), info->flattened_ud_buf};
-        };
-        for (const auto& st : p2g_memo.stages) {
-            if (st.active) {
-                snap(&st.program->info);
-                if (st.perm_info != &st.program->info) {
-                    snap(st.perm_info);
-                }
-            }
+        for (u32 i = 0; i < before->shader_count; ++i) {
+            replayed[i] = snapshot(*before->shaders[i].info);
         }
     }
-    p2g_memo.valid = false;
+    // A failed reuse can still have refreshed one or more shaders before falling back.
+    if (before) {
+        infos = before->stage_infos;
+        modules = before->shader_modules;
+        fetch_shader = before->fetch;
+        draw_indirect_params = before->params;
+        for (u32 i = 0; i < before->shader_count; ++i) {
+            const auto& saved = before->shaders[i];
+            saved.info->pgm_base = saved.pgm_base;
+            saved.info->user_data = saved.user_data;
+            saved.info->flattened_ud_buf.resize(saved.flatbuf.size());
+            std::ranges::copy(saved.flatbuf, saved.info->flattened_ud_buf.begin());
+        }
+    }
+    if (matched) {
+        matched->valid = false;
+    }
     p2g_capture_ok = true;
     p2g_stage_program.fill(nullptr);
     p2g_stage_perm_info.fill(nullptr);
@@ -794,10 +901,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                              reused_params.vertex_sgpr_offset &&
                          draw_indirect_params.instance_sgpr_offset ==
                              reused_params.instance_sgpr_offset;
-        for (u32 i = 0; i < num_replayed && replay_ok; ++i) {
+        for (u32 i = 0; i < before->shader_count && replay_ok; ++i) {
             const auto& r = replayed[i];
-            replay_ok = r.info->pgm_base == r.pgm_base && r.info->user_data.data() == r.user_data &&
-                        r.info->user_data.size() == r.user_data_size &&
+            replay_ok = r.info->pgm_base == r.pgm_base &&
+                        r.info->user_data.data() == r.user_data.data() &&
+                        r.info->user_data.size() == r.user_data.size() &&
                         r.info->flattened_ud_buf == r.flatbuf;
         }
         if (!replay_ok) {
@@ -823,7 +931,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
     }
     if (pipeline && p2g_capture_ok) {
-        CaptureGraphicsReuse(pipeline);
+        CaptureGraphicsReuse(pipeline, matched);
     } else {
         ++p2g_stats.no_capture;
     }
@@ -1184,7 +1292,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     if (new_program) {
         // nhlport (TR P2-G): a compile changes the program/permutation lists; drop the memo.
         p2g_capture_ok = false;
-        p2g_memo.valid = false;
+        InvalidateGraphicsReuse();
         it_pgm.value() = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto& program = it_pgm.value();
         auto start = binding;
@@ -1222,7 +1330,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
     if (it == program->modules.end()) {
         // nhlport (TR P2-G): new permutation; drop the memo.
         p2g_capture_ok = false;
-        p2g_memo.valid = false;
+        InvalidateGraphicsReuse();
         auto new_info = std::make_shared<Shader::Info>(hw_stage, sw_stage, params);
         module = CompileModule(*new_info, runtime_info, params.code, perm_idx, binding);
         new_info->RefreshFlatBuf();

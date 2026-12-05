@@ -131,11 +131,15 @@ private:
     bool RefreshComputeKey();
 
     // nhlport (TR P2-G): the unmodified lookup, and the consecutive-draw reuse around it.
+    struct ReuseMemo;
     const GraphicsPipeline* GetGraphicsPipelineFull(const DrawIndirectParams params);
-    const GraphicsPipeline* TryReuseGraphicsPipeline(const DrawIndirectParams params);
+    const GraphicsPipeline* TryReuseGraphicsPipeline(ReuseMemo& memo,
+                                                     const DrawIndirectParams params);
     void InitGraphicsReuse();
-    bool SameReuseRegs() const;
-    void CaptureGraphicsReuse(const GraphicsPipeline* pipeline);
+    bool SameReuseRegs(const ReuseMemo& memo) const;
+    ReuseMemo* FindGraphicsReuse(const DrawIndirectParams params);
+    void InvalidateGraphicsReuse();
+    void CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched);
     void ReportGraphicsReuse();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
@@ -195,15 +199,22 @@ private:
     };
     struct ReuseStage {
         bool active{};
-        bool flatbuf_ok{};   // no fetch shader: the flattened user data alone feeds the spec
+        bool flatbuf_ok{};   // flatbuf (plus the fetch inputs below) gives an identical spec
         u64 hash{};
         Program* program{};
         Shader::Info* perm_info{}; // permutation info the pipeline was built with
         std::vector<u32> flatbuf{};
         Shader::Backend::Bindings start{}; // binding the stage's specialization started at
+        // nhlport (CP60-03): the guest inputs of the spec outside the flattened user data: the
+        // fetch shader code and the vertex V#s it loads through a user data pointer.
+        const u32* fetch_code{};
+        std::vector<u32> fetch_words{};
+        std::vector<std::array<u32, 4>> fetch_vsharps{};
+        Shader::StageSpecialization spec{}; // specialization of the capturing full lookup
     };
     struct ReuseMemo {
         bool valid{};
+        u64 last_use{}; // nhlport (CP60-03): replacement order among the entries
         const GraphicsPipeline* pipeline{};
         DrawIndirectParams params{};
         std::vector<u8> regs{};
@@ -219,6 +230,7 @@ private:
         u64 reuses{};
         u64 reuse_flatbuf{};
         u64 reuse_spec{};
+        u64 reuse_fetch{}; // nhlport (CP60-03): flatbuf reuses of a stage with a fetch shader
         u64 miss_invalid{};
         u64 miss_state{};
         u64 miss_program{};
@@ -236,7 +248,11 @@ private:
     bool p2g_capture_ok{};
     std::atomic<bool> p2g_flush{false};
     std::vector<ReuseRegSpan> p2g_spans;
-    ReuseMemo p2g_memo{};
+    // nhlport (CP60-03): several memos, so draws alternating between states keep their entries.
+    static constexpr size_t ReuseMemoEntries = 8;
+    std::array<ReuseMemo, ReuseMemoEntries> p2g_memos{};
+    u64 p2g_use_clock{};
+    size_t p2g_regs_size{};
     ReuseStats p2g_stats{};
     std::array<Program*, MaxShaderStages> p2g_stage_program{};
     std::array<Shader::Info*, MaxShaderStages> p2g_stage_perm_info{};
