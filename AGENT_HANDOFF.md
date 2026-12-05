@@ -5,15 +5,15 @@ Updated November 27, 2026, evening ET. **The owner has authorized the threading 
 ## 0. Current state (December 5, 2026, CP60)
 
 - **Branch:** `performance/transition-60`. The CP60 head is the commit that adds this section, on top of `e7bbedf8` (copy-worker launch scripts) and `967eeff2` (07f). Code at `967eeff2`.
-- **Staged:** `release\nhl24.exe` SHA-256 `B1E7493A467BE58AF2CE6CB499B340CB340C41CBF1B6D9432F370082C059FB9D`, built from `967eeff2`. The previous exe is in `release\backup\nhl24_eaea73a4.exe` (`EAEA73A4…`, CP60-02b).
+- **Staged:** `release\nhl24.exe` SHA-256 `F03803D1E7258A3A68A925DAF11D4D714564AF1B2FFB383CD26F18F11041C06A`, built from `3d164b29` (CP60-08). Backups are in `release\backup\nhl24_b1e7493a.exe` (CP60-07, worker off by default) and `nhl24_eaea73a4.exe` (CP60-02b).
 - **Defaults:**
   - Recorder on (`NHLPORT_T1_RECORDER=0` turns it off).
   - Flip on arrival on (`NHLPORT_FLIP_ON_ARRIVAL=0` turns it off).
-  - Copy worker off.
+  - Copy worker on (CP60-08; `NHLPORT_GUEST_COPY_WORKER=0` turns it off). Its idle spin is 256 pauses.
   - CP60-03/04/05 reuse switches (`NHLPORT_OPT_PIPE_REUSE`, `NHLPORT_OPT_STREAM_REUSE`, `NHLPORT_OPT_FETCH_MEMO`) off and rejected; no gain.
   - `NHLPORT_OPT_STREAM_COPY` off and rejected.
 - **Copy worker (CP60-07, RENDERER_ARCHITECTURE §T1-04):**
-  - `NHLPORT_GUEST_COPY_WORKER=1` moves read-only stream copies to `shadPS4:GpuCopy`: −2.4 µs/draw on the command thread (1000-1500 draws); verify gave 0 mismatches in 39M copies.
+  - The worker moves read-only stream copies to `shadPS4:GpuCopy`: −2.4 µs/draw on the command thread (1000-1500 draws). Verify gave 0 mismatches in 39M automated copies and 80M in the owner's run across all scenes.
   - `NHLPORT_GUEST_COPY_WORKER_VERIFY=1` checks every copy against an enqueue snapshot.
   - `NHLPORT_GUEST_COPY_UPLOADS=1` (stage 2) is rejected: 690 mismatches from a non-faulting writer, and only −0.23 µs/draw.
 - **Launchers:**
