@@ -529,7 +529,8 @@ constexpr const char* FramesHeader =
     "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,arm,cp_cyc_ms,rec_cyc_ms,"
     "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms,bind_ops,bind_drains,bind_drains_blocked,"
     "bind_outside,bind_guest_writes,bt_items,bt_busy_ms,bt_drains,bt_drain_ms,bt_full_ms,"
-    "bt_hazards";
+    "bt_hazards,bt_drain_wait,bt_drain_submit,bt_drain_read,bt_fwd,bt_fwd_pending,bt_fwd_bad,"
+    "bt_ib_bad";
 
 #ifdef _WIN32
 u64 FileTimeTo100ns(const FILETIME& ft) {
@@ -2369,6 +2370,14 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
                        double(C::bt_drain_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
                        double(C::bt_full_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
                        C::bt_hazards.exchange(0, std::memory_order_relaxed));
+        fmt::format_to(std::back_inserter(row), ",{},{},{},{},{},{},{}",
+                       C::bt_drain_wait.exchange(0, std::memory_order_relaxed),
+                       C::bt_drain_submit.exchange(0, std::memory_order_relaxed),
+                       C::bt_drain_read.exchange(0, std::memory_order_relaxed),
+                       C::bt_fwd.exchange(0, std::memory_order_relaxed),
+                       C::bt_fwd_pending.exchange(0, std::memory_order_relaxed),
+                       C::bt_fwd_bad.exchange(0, std::memory_order_relaxed),
+                       C::bt_ib_bad.exchange(0, std::memory_order_relaxed));
         if (s.gpu_exec_column) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}",
                            double(d(&Counters::gpu_exec_ns)) / 1e6);

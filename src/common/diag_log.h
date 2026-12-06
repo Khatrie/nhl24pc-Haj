@@ -84,6 +84,13 @@ inline std::atomic<u64> bt_drains{0};   ///< drains of a non-empty bind queue
 inline std::atomic<u64> bt_drain_ns{0}; ///< command-thread time waiting in those drains
 inline std::atomic<u64> bt_full_ns{0};  ///< command-thread time waiting for a free slot
 inline std::atomic<u64> bt_hazards{0};  ///< verify: guest data read early that changed by bind
+inline std::atomic<u64> bt_drain_wait{0};   ///< of bt_drains: wait points
+inline std::atomic<u64> bt_drain_submit{0}; ///< of bt_drains: submits going idle, finish
+inline std::atomic<u64> bt_drain_read{0};   ///< of bt_drains: prepare reads over pending writes
+inline std::atomic<u64> bt_fwd{0};          ///< waits decided on P without a drain
+inline std::atomic<u64> bt_fwd_pending{0};  ///< of those, decided by a forwarded pending value
+inline std::atomic<u64> bt_fwd_bad{0};      ///< verify: forwarded wait the drained memory disagrees with
+inline std::atomic<u64> bt_ib_bad{0};       ///< verify: IB changed between the P read and bind
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls

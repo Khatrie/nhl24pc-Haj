@@ -118,20 +118,48 @@ public:
 
     /// nhlport (CP60-10 step 4, NHLPORT_BIND_THREAD): on the command thread with the bind thread
     /// on, queues f to run on the bind thread in stream order; otherwise runs it now. A guest
-    /// memory range f writes is a pending write until it ran.
+    /// memory range f writes is a pending write until it ran. When the written bytes are known
+    /// now, value repeats with a period of value_size over the range.
     template <typename F>
-    void RunOrdered(F&& f, VAddr write_addr = 0, u64 write_size = 0) {
+    void RunOrdered(F&& f, VAddr write_addr = 0, u64 write_size = 0, const void* value = nullptr,
+                    u32 value_size = 0) {
         if (OnBindPrepare()) {
             DeferOp(Common::UniqueFunction<void>{std::decay_t<F>(std::forward<F>(f))}, write_addr,
-                    write_size);
+                    write_size, value, value_size);
         } else {
             f();
         }
     }
     /// A command-thread read of [addr, addr + size) that must see every queued write.
     void BeforePrepareRead(VAddr addr, u64 size);
-    /// A wait on guest memory or GPU state (WaitRegMem, semaphores, CondExec, Rewind).
+    /// A wait that cannot be decided ahead (semaphores, Rewind): drains when blocked or when a
+    /// queued write overlaps it.
     void BindWaitPoint(VAddr addr, u64 size, bool blocked);
+    /// A wait on a guest dword (WaitRegMem, CondExec). With the bind thread on, test sees the
+    /// dword as it is once every queued write ran, when all of those writing it are known here.
+    /// Returns true when that value passed without a drain; otherwise drains and returns false,
+    /// and the caller reads memory.
+    template <typename Test>
+    bool BindWaitForward(VAddr addr, Test&& test) {
+        if (!OnBindPrepare()) {
+            return false;
+        }
+        u32 value{};
+        bool from_pending = false;
+        if (!bind_wait_all && ForwardDword(addr, value, from_pending) && test(value)) {
+            NoteForwarded(from_pending);
+            if (bind_thread_check) {
+                DrainBind(BindDrain::Verify);
+                const u32 real = *std::bit_cast<const u32*>(addr);
+                if (!test(real)) {
+                    NoteForwardMismatch(addr, value, real);
+                }
+            }
+            return true;
+        }
+        DrainBind(BindDrain::Wait);
+        return false;
+    }
     /// Lets the bind thread finish everything queued (submit end, idle, shutdown).
     void DrainBindForSubmit();
     /// The thread that owns the caches: the bind thread when it is on, else the command thread.
@@ -319,12 +347,26 @@ private:
         std::array<std::array<u32, Shader::NUM_USER_DATA_REGS>, Shader::MaxStageTypes> user_data{};
         std::array<std::vector<u32>, Shader::MaxStageTypes> walker_out;
     };
-    enum class BindDrain : u8 { Wait, Write, Read, FastPath, Submit, Handover, Fault, Count };
+    enum class BindDrain : u8 {
+        Wait,
+        Write,
+        Read,
+        FastPath,
+        Submit,
+        Handover,
+        Fault,
+        Verify,
+        Count
+    };
 
     bool OnBindPrepare() const {
         return bind_live && std::this_thread::get_id() == prepare_thread;
     }
-    void DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size);
+    void DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size,
+                 const void* value = nullptr, u32 value_size = 0);
+    bool ForwardDword(VAddr addr, u32& value, bool& from_pending);
+    void NoteForwarded(bool from_pending);
+    void NoteForwardMismatch(VAddr addr, u32 forwarded, u32 real);
     void UpdateBindMode();
     BindItem& AcquireBindItem(BindItem::Kind kind);
     void PublishBindItem();
@@ -542,6 +584,8 @@ private:
         VAddr begin;
         VAddr end;
         u64 seq;
+        u32 period;
+        std::array<u8, 32> pattern;
     };
     std::vector<PendingWrite> pending_writes;
     u64 write_seq_issued{};
@@ -550,6 +594,11 @@ private:
     u64 bind_items{};
     std::atomic<u64> bind_hazards{0};
     std::atomic<u64> bind_checked{0};
+    u64 bind_forwarded{};
+    u64 bind_forwarded_pending{};
+    u64 bind_forward_bad{};
+    std::atomic<u64> bind_ib_checked{0};
+    std::atomic<u64> bind_ib_bad{0};
     std::unique_ptr<BindQueue<BindItem, 64>> bind_queue;
     std::jthread bind_thread;
 };

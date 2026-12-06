@@ -55,6 +55,27 @@ struct SpinDiag {
     }
 };
 
+// The guest write of an EOP or RELEASE_MEM fence, with its value when the packet carries it.
+struct FenceWrite {
+    u64 size = 0;
+    u64 value = 0;
+    u32 value_size = 0;
+};
+
+template <typename Cmd>
+FenceWrite FenceWriteOf(const Cmd& cmd) {
+    switch (cmd.data_sel.Value()) {
+    case AmdGpu::DataSelect::None:
+        return {};
+    case AmdGpu::DataSelect::Data32Low:
+        return {sizeof(u32), cmd.DataDWord(), sizeof(u32)};
+    case AmdGpu::DataSelect::Data64:
+        return {sizeof(u64), cmd.DataQWord(), sizeof(u64)};
+    default:
+        return {sizeof(u64)};
+    }
+}
+
 void LogWaitRegMemSpin(const char* queue, const AmdGpu::PM4CmdWaitRegMem& w, bool is_vo_label,
                        u32 num_submits, size_t gfx_submits, u32 num_mapped_queues) {
     const bool mem = w.mem_space.Value() == AmdGpu::PM4CmdWaitRegMem::MemSpace::Memory;
@@ -217,7 +238,7 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
-                if (rasterizer) {
+                if (rasterizer && num_submits == 1) {
                     rasterizer->DrainBindForSubmit();
                 }
 
@@ -840,8 +861,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                 };
                 if (rasterizer) {
+                    const bool gds = event_eos->command == PM4CmdEventWriteEos::Command::GdsStore;
+                    const u32 value = event_eos->DataDWord();
                     rasterizer->RunOrdered(signal, std::bit_cast<VAddr>(event_eos->Address()),
-                                           sizeof(u64));
+                                           sizeof(u32), gds ? nullptr : &value, sizeof(value));
                 } else {
                     signal();
                 }
@@ -865,8 +888,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
                 };
                 if (rasterizer) {
-                    rasterizer->RunOrdered(
-                        signal, std::bit_cast<VAddr>(event_eop->Address<u8>()), sizeof(u64));
+                    const auto write = FenceWriteOf(*event_eop);
+                    rasterizer->RunOrdered(signal, std::bit_cast<VAddr>(event_eop->Address<u8>()),
+                                           write.size, &write.value, write.value_size);
                 } else {
                     signal();
                 }
@@ -1003,9 +1027,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
-                if (rasterizer) {
-                    rasterizer->BindWaitPoint(wait_reg_mem->Address<VAddr>(), sizeof(u64),
-                                              !wait_reg_mem->Test(regs.reg_array));
+                if (rasterizer &&
+                    wait_reg_mem->mem_space == PM4CmdWaitRegMem::MemSpace::Memory &&
+                    rasterizer->BindWaitForward(wait_reg_mem->Address<VAddr>(), [&](u32 value) {
+                        return wait_reg_mem->Compare(value);
+                    })) {
+                    break;
                 }
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -1079,14 +1106,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::CondExec: {
                 const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
                 Diag::NoteBindDrain();
-                if (rasterizer) {
-                    rasterizer->BindWaitPoint(std::bit_cast<VAddr>(cond_exec->Address()),
-                                              sizeof(u32), false);
+                u32 condition{};
+                if (!rasterizer ||
+                    !rasterizer->BindWaitForward(std::bit_cast<VAddr>(cond_exec->Address()),
+                                                 [&](u32 value) {
+                                                     condition = value & 0xFF;
+                                                     return condition != 0;
+                                                 })) {
+                    condition = *cond_exec->Address();
                 }
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
-                const auto skip = *cond_exec->Address() == false;
+                const auto skip = condition == 0;
                 if (skip) {
                     dcb = NextPacket(dcb,
                                      header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
@@ -1378,9 +1410,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-            if (rasterizer) {
-                rasterizer->BindWaitPoint(wait_reg_mem->Address<VAddr>(), sizeof(u64),
-                                          !wait_reg_mem->Test(regs.reg_array));
+            if (rasterizer && wait_reg_mem->mem_space == PM4CmdWaitRegMem::MemSpace::Memory &&
+                rasterizer->BindWaitForward(wait_reg_mem->Address<VAddr>(), [&](u32 value) {
+                    return wait_reg_mem->Compare(value);
+                })) {
+                break;
             }
             SpinDiag diag{};
             while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -1423,7 +1457,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     });
             };
             if (rasterizer) {
-                rasterizer->RunOrdered(signal, release_mem->Address<VAddr>(), sizeof(u64));
+                auto write = FenceWriteOf(*release_mem);
+                if (release_mem->data_sel == DataSelect::GdsMemStore) {
+                    write.size = release_mem->num_dw * sizeof(u32);
+                }
+                rasterizer->RunOrdered(signal, release_mem->Address<VAddr>(), write.size,
+                                       &write.value, write.value_size);
             } else {
                 signal();
             }

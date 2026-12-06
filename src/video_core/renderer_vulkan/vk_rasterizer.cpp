@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include <cstdlib>
+#include <xxhash.h>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -108,7 +109,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                 return v && value == v;
             };
             bind_thread_check = env_is("NHLPORT_BIND_THREAD_VERIFY", "1");
-            bind_wait_all = !env_is("NHLPORT_BIND_THREAD_WAITS", "overlap");
+            bind_wait_all = env_is("NHLPORT_BIND_THREAD_WAITS", "all");
             bind_read_strict = !env_is("NHLPORT_BIND_THREAD_READS", "relaxed");
             draw_packet_enabled = true;
             draw_packet_ab = false;
@@ -118,7 +119,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             LOG_INFO(Render_Vulkan,
                      "CP60-10 bind thread on (A/B arm {}, verify {}, waits {}, reads {})",
                      bind_thread_ab ? "on" : "off", bind_thread_check ? "on" : "off",
-                     bind_wait_all ? "all" : "overlap", bind_read_strict ? "strict" : "relaxed");
+                     bind_wait_all ? "all" : "forward", bind_read_strict ? "strict" : "relaxed");
         }
     }
     // nhlport (CP60-01): stream the draw tail to a recorder thread unless NHLPORT_T1_RECORDER=0.
@@ -183,15 +184,65 @@ void Rasterizer::PublishBindItem() {
     }
 }
 
-void Rasterizer::DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size) {
+void Rasterizer::DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size,
+                         const void* value, u32 value_size) {
     auto& item = AcquireBindItem(BindItem::Kind::Op);
     item.op = std::move(op);
     if (write_size != 0) {
         item.write_seq = ++write_seq_issued;
         const VAddr end = write_size > ~0ULL - write_addr ? ~0ULL : write_addr + write_size;
-        pending_writes.push_back({write_addr, end, item.write_seq});
+        auto& write =
+            pending_writes.emplace_back(PendingWrite{write_addr, end, item.write_seq, 0, {}});
+        if (value && value_size != 0 && value_size <= write.pattern.size() &&
+            write_size % value_size == 0) {
+            write.period = value_size;
+            std::memcpy(write.pattern.data(), value, value_size);
+        }
     }
     PublishBindItem();
+}
+
+bool Rasterizer::ForwardDword(VAddr addr, u32& value, bool& from_pending) {
+    std::array<u8, sizeof(u32)> bytes;
+    std::memcpy(bytes.data(), std::bit_cast<const void*>(addr), bytes.size());
+    if (PendingWriteOverlaps(addr, bytes.size())) {
+        const VAddr end = addr + bytes.size();
+        for (const auto& write : pending_writes) {
+            if (write.end <= addr || end <= write.begin) {
+                continue;
+            }
+            if (write.period == 0) {
+                return false;
+            }
+            for (VAddr a = std::max(addr, write.begin); a < std::min(end, write.end); ++a) {
+                bytes[a - addr] = write.pattern[(a - write.begin) % write.period];
+            }
+            from_pending = true;
+        }
+    }
+    std::memcpy(&value, bytes.data(), bytes.size());
+    return true;
+}
+
+void Rasterizer::NoteForwarded(bool from_pending) {
+    ++bind_forwarded;
+    bind_forwarded_pending += from_pending;
+    if (Diag::Enabled()) {
+        Diag::C::bt_fwd.fetch_add(1, std::memory_order_relaxed);
+        if (from_pending) {
+            Diag::C::bt_fwd_pending.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void Rasterizer::NoteForwardMismatch(VAddr addr, u32 forwarded, u32 real) {
+    Diag::C::bt_fwd_bad.fetch_add(1, std::memory_order_relaxed);
+    if (bind_forward_bad++ < 8) {
+        LOG_WARNING(Render_Vulkan,
+                    "CP60-10 bind thread: forwarded wait at {:#x} passed with {:#x}, memory after "
+                    "the drain holds {:#x}",
+                    addr, forwarded, real);
+    }
 }
 
 void Rasterizer::DrainBind(BindDrain reason) {
@@ -204,6 +255,19 @@ void Rasterizer::DrainBind(BindDrain reason) {
     pending_writes.clear();
     if (Diag::Enabled()) {
         Diag::C::bt_drains.fetch_add(1, std::memory_order_relaxed);
+        switch (reason) {
+        case BindDrain::Wait:
+            Diag::C::bt_drain_wait.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BindDrain::Submit:
+            Diag::C::bt_drain_submit.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case BindDrain::Read:
+            Diag::C::bt_drain_read.fetch_add(1, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+        }
         Diag::C::bt_drain_ns.fetch_add(bind_queue->TakeDrainWaitNs(), std::memory_order_relaxed);
     }
 }
@@ -222,8 +286,29 @@ bool Rasterizer::PendingWriteOverlaps(VAddr addr, u64 size) {
 }
 
 void Rasterizer::BeforePrepareRead(VAddr addr, u64 size) {
-    if (OnBindPrepare() && PendingWriteOverlaps(addr, size)) {
+    if (!OnBindPrepare()) {
+        return;
+    }
+    if (PendingWriteOverlaps(addr, size)) {
         DrainBind(BindDrain::Read);
+    }
+    if (bind_thread_check) {
+        const u64 hash = XXH3_64bits(std::bit_cast<const void*>(addr), size);
+        DeferOp(
+            [this, addr, size, hash] {
+                bind_ib_checked.fetch_add(1, std::memory_order_relaxed);
+                if (XXH3_64bits(std::bit_cast<const void*>(addr), size) == hash) {
+                    return;
+                }
+                Diag::C::bt_ib_bad.fetch_add(1, std::memory_order_relaxed);
+                if (bind_ib_bad.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    LOG_WARNING(Render_Vulkan,
+                                "CP60-10 bind thread: command buffer {:#x} ({} bytes) changed "
+                                "after the command thread read it",
+                                addr, size);
+                }
+            },
+            0, 0);
     }
 }
 
@@ -379,11 +464,14 @@ void Rasterizer::CheckGuestReads(const BindItem& item) {
 void Rasterizer::ReportBindThread() {
     LOG_INFO(Render_Vulkan,
              "CP60-10 bind thread: {} items; drains wait {} write {} read {} fast path {} submit {} "
-             "handover {} fault {}; guest re-reads {} changed {}",
+             "handover {} fault {} verify {}; waits forwarded {} (from pending writes {}, "
+             "mismatches {}); guest re-reads {} changed {}; command buffer re-reads {} changed {}",
              bind_items, bind_drains[0], bind_drains[1], bind_drains[2], bind_drains[3],
-             bind_drains[4], bind_drains[5], bind_drains[6],
-             bind_checked.load(std::memory_order_relaxed),
-             bind_hazards.load(std::memory_order_relaxed));
+             bind_drains[4], bind_drains[5], bind_drains[6], bind_drains[7], bind_forwarded,
+             bind_forwarded_pending, bind_forward_bad, bind_checked.load(std::memory_order_relaxed),
+             bind_hazards.load(std::memory_order_relaxed),
+             bind_ib_checked.load(std::memory_order_relaxed),
+             bind_ib_bad.load(std::memory_order_relaxed));
 }
 
 bool Rasterizer::FilterDraw() {
@@ -2706,7 +2794,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
     if (OnBindPrepare()) {
         DeferOp([=, this] { FillBuffer(address, num_bytes, value, is_gds); }, is_gds ? 0 : address,
-                is_gds ? 0 : num_bytes);
+                is_gds ? 0 : num_bytes, &value, sizeof(value));
         return;
     }
     const Diag::BindScope scope;
@@ -2747,7 +2835,7 @@ void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
             [this, address, copy = std::vector<u8>(bytes, bytes + num_bytes)] {
                 InlineData(address, copy.data(), static_cast<u32>(copy.size()));
             },
-            address, num_bytes);
+            address, num_bytes, data, num_bytes);
         return;
     }
     const Diag::BindScope scope;
