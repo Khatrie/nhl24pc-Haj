@@ -526,7 +526,7 @@ constexpr const char* FramesHeader =
     "bind_samplers_cpu_ms,bound_buffers,bound_textures,stream_copy_kb,buf_special_cpu_ms,"
     "buf_sharp_cpu_ms,buf_obtain_stream_cpu_ms,buf_obtain_cached_cpu_ms,buf_gpu_inval_cpu_ms,"
     "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,arm,cp_cyc_ms,rec_cyc_ms,"
-    "copy_cyc_ms,bind_cyc_ms";
+    "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms";
 
 #ifdef _WIN32
 u64 FileTimeTo100ns(const FILETIME& ft) {
@@ -1654,7 +1654,8 @@ void Init() {
         "NHLPORT_OPT_PIPE_REUSE_VERIFY", "NHLPORT_FLIP_ON_ARRIVAL", "NHLPORT_GUEST_COPY_WORKER",
         "NHLPORT_GUEST_COPY_WORKER_VERIFY", "NHLPORT_GUEST_COPY_UPLOADS",
         "NHLPORT_OPT_OBTAIN_MEMO", "NHLPORT_OPT_OBTAIN_MEMO_VERIFY", "NHLPORT_OPT_COPY_BATCH",
-        "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS",
+        "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS", "NHLPORT_DRAW_PACKET",
+        "NHLPORT_DRAW_PACKET_VERIFY",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -2330,6 +2331,11 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
         for (const KeySlot slot : CycleSlots) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}", key_cycle_ms[slot]);
         }
+        const double tsc_ms = s.cycles_per_ms > 0 ? s.cycles_per_ms : 1.0;
+        fmt::format_to(
+            std::back_inserter(row), ",{:.3f},{:.3f}",
+            double(C::packet_resolve_tsc.exchange(0, std::memory_order_relaxed)) / tsc_ms,
+            double(C::packet_draw_tsc.exchange(0, std::memory_order_relaxed)) / tsc_ms);
         if (s.gpu_exec_column) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}",
                            double(d(&Counters::gpu_exec_ns)) / 1e6);

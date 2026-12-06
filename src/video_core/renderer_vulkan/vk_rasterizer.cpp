@@ -4,6 +4,7 @@
 #include "common/diag_log.h"
 #include "common/debug.h"
 #include "common/path_util.h"
+#include "common/rdtsc.h"
 #include "common/io_file.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -82,6 +83,19 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         tex_info_memo.resize(TEX_INFO_MEMO_ENTRIES);
         LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=0 disables)");
     }
+    // nhlport (CP60-10 step 1): resolve each graphics draw into a DrawPacket before binding,
+    // off unless NHLPORT_DRAW_PACKET=1 (or "ab" to follow the in-run A/B arm).
+    {
+        const auto mode = Diag::ReadSwitch("NHLPORT_DRAW_PACKET");
+        draw_packet_enabled = mode != Diag::SwitchMode::Off;
+        draw_packet_ab = mode == Diag::SwitchMode::Ab;
+        const char* verify_env = std::getenv("NHLPORT_DRAW_PACKET_VERIFY");
+        draw_packet_verify = draw_packet_enabled && verify_env && verify_env[0] == '1';
+        if (draw_packet_enabled) {
+            LOG_INFO(Render_Vulkan, "CP60-10 draw packet on (verify {}, A/B arm {})",
+                     draw_packet_verify ? "on" : "off", draw_packet_ab ? "on" : "off");
+        }
+    }
     // nhlport (CP60-01): stream the draw tail to a recorder thread unless NHLPORT_T1_RECORDER=0.
     const char* recorder_env = std::getenv("NHLPORT_T1_RECORDER");
     const bool recorder_on = !(recorder_env && recorder_env[0] == '0');
@@ -147,46 +161,6 @@ bool Rasterizer::FilterDraw() {
     return true;
 }
 
-void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
-    // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
-    const auto& key = pipeline->GetGraphicsKey();
-    const auto& regs = liverpool->regs;
-    if (regs.color_control.degamma_enable) {
-        LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
-    }
-
-    const bool skip_cb_binding =
-        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
-    for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
-        auto& [image_id, desc] = cb_descs[cb];
-        const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
-        if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
-            image_id = {};
-            continue;
-        }
-        const auto& hint = liverpool->last_cb_extent[cb];
-        std::construct_at(&desc, col_buf, hint);
-        image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
-    }
-
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
-        const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& hint = liverpool->last_db_extent;
-        auto& [image_id, desc] = db_desc;
-        std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
-                          htile_address, hint);
-        image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
-        auto& image = texture_cache.GetImage(image_id);
-        image.binding.is_target = 1u;
-    } else {
-        db_desc.image_id = {};
-    }
-}
-
 static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader::Info& info,
                                           const Shader::Gcn::FetchShaderData& fetch_shader) {
     u32 vertex_offset = regs.index_offset;
@@ -200,6 +174,195 @@ static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader
         }
     }
     return {vertex_offset, instance_offset};
+}
+
+bool Rasterizer::DrawPacketActive() const {
+    return draw_packet_enabled && (!draw_packet_ab || Diag::AbArmOn());
+}
+
+void Rasterizer::ResolveDrawArgs(const AmdGpu::Regs& regs, DrawPacket& packet) const {
+    const auto& vs_info = packet.pipeline->GetStage(Shader::SwStage::Vertex);
+    const auto& fetch_shader = packet.pipeline->GetFetchShader();
+    std::tie(packet.vertex_offset, packet.instance_offset) =
+        GetDrawOffsets(regs, vs_info, fetch_shader);
+    packet.num_indices = regs.num_indices;
+    packet.num_instances = regs.num_instances.NumInstances();
+}
+
+void Rasterizer::ResolveRenderTargets(const AmdGpu::Regs& regs, DrawPacket& packet) const {
+    const auto& key = packet.pipeline->GetGraphicsKey();
+    if (regs.color_control.degamma_enable) {
+        LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
+    }
+
+    const bool skip_cb_binding =
+        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+    packet.num_color_targets = std::bit_width(key.mrt_mask);
+    for (u32 cb = 0; cb < packet.num_color_targets; ++cb) {
+        auto& target = packet.color[cb];
+        const auto& col_buf = regs.color_buffers[cb];
+        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        target.bind =
+            !skip_cb_binding && col_buf && target_mask && (key.mrt_mask & (1 << cb)) != 0;
+        if (!target.bind) {
+            continue;
+        }
+        target.col_buf = col_buf;
+        std::construct_at(&target.desc, col_buf, liverpool->last_cb_extent[cb]);
+    }
+
+    auto& depth = packet.depth;
+    depth.bind = (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                 (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+    if (!depth.bind) {
+        return;
+    }
+    depth.htile_address = regs.depth_htile_data_base.GetAddress();
+    std::construct_at(&depth.desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
+                      depth.htile_address, liverpool->last_db_extent);
+    depth.depth_clear = regs.depth_render_control.depth_clear_enable &&
+                        regs.depth_control.depth_enable && regs.depth_control.depth_write_enable;
+    depth.stencil_clear = regs.depth_render_control.stencil_clear_enable;
+    depth.stencil_enable = regs.depth_control.stencil_enable;
+    depth.depth_valid = regs.depth_buffer.DepthValid();
+    depth.stencil_valid = regs.depth_buffer.StencilValid();
+    depth.depth_clear_value = std::bit_cast<u32>(regs.depth_clear);
+    depth.stencil_clear_value = regs.stencil_clear;
+}
+
+void Rasterizer::ResolveVertexInputs(const AmdGpu::Regs& regs, DrawPacket& packet) const {
+    packet.attributes.clear();
+    packet.bindings.clear();
+    packet.divisors.clear();
+    packet.guest_buffers.clear();
+    packet.pipeline->GetVertexInputs(packet.attributes, packet.bindings, packet.divisors,
+                                     packet.guest_buffers, regs.vgt_instance_step_rate_0,
+                                     regs.vgt_instance_step_rate_1);
+}
+
+void Rasterizer::ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset,
+                                    DrawPacket& packet) const {
+    const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+    const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
+    packet.index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
+    packet.index_address = regs.index_base_address.Address<VAddr>() + index_offset * index_size;
+    packet.index_buffer_size = regs.num_indices * index_size;
+}
+
+void Rasterizer::ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset,
+                                   DrawPacket& packet) const {
+    ResolveRenderTargets(regs, packet);
+    ResolveVertexInputs(regs, packet);
+    if (packet.is_indexed) {
+        ResolveIndexBuffer(regs, index_offset, packet);
+    }
+    packet.dynamic = {};
+    ResolveDynamicState(regs, packet.pipeline, packet.is_indexed, packet.dynamic);
+    ResolveDrawArgs(regs, packet);
+}
+
+static bool SameImageDesc(const VideoCore::TextureCache::ImageDesc& a,
+                          const VideoCore::TextureCache::ImageDesc& b) {
+    const auto& x = a.info;
+    const auto& y = b.info;
+    return a.type == b.type && a.view_info == b.view_info && x.guest_address == y.guest_address &&
+           x.guest_size == y.guest_size && x.pixel_format == y.pixel_format && x.type == y.type &&
+           x.resources == y.resources && x.size == y.size && x.num_samples == y.num_samples &&
+           x.pitch == y.pitch && x.tile_mode == y.tile_mode &&
+           x.meta_info.cmask_addr == y.meta_info.cmask_addr &&
+           x.meta_info.fmask_addr == y.meta_info.fmask_addr &&
+           x.meta_info.htile_addr == y.meta_info.htile_addr && x.stencil_addr == y.stencil_addr;
+}
+
+u32 Rasterizer::DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const {
+    u32 diff = 0;
+    const auto mark = [&](DrawPacketField field, bool same) {
+        diff |= same ? 0u : 1u << field;
+    };
+    mark(PacketDraw, a.num_indices == b.num_indices && a.num_instances == b.num_instances &&
+                         a.vertex_offset == b.vertex_offset &&
+                         a.instance_offset == b.instance_offset);
+    mark(PacketIndex, !a.is_indexed ||
+                          (a.index_type == b.index_type && a.index_address == b.index_address &&
+                           a.index_buffer_size == b.index_buffer_size));
+    mark(PacketVertex, a.attributes == b.attributes && a.bindings == b.bindings &&
+                           a.divisors == b.divisors && a.guest_buffers == b.guest_buffers);
+    bool same_color = a.num_color_targets == b.num_color_targets;
+    for (u32 cb = 0; same_color && cb < a.num_color_targets; ++cb) {
+        const auto& x = a.color[cb];
+        const auto& y = b.color[cb];
+        same_color = x.bind == y.bind &&
+                     (!x.bind || (std::memcmp(&x.col_buf, &y.col_buf, sizeof(x.col_buf)) == 0 &&
+                                  SameImageDesc(x.desc, y.desc)));
+    }
+    mark(PacketColor, same_color);
+    const auto& x = a.depth;
+    const auto& y = b.depth;
+    mark(PacketDepth,
+         x.bind == y.bind &&
+             (!x.bind ||
+              (SameImageDesc(x.desc, y.desc) && x.htile_address == y.htile_address &&
+               x.depth_clear == y.depth_clear && x.stencil_clear == y.stencil_clear &&
+               x.stencil_enable == y.stencil_enable && x.depth_valid == y.depth_valid &&
+               x.stencil_valid == y.stencil_valid && x.depth_clear_value == y.depth_clear_value &&
+               x.stencil_clear_value == y.stencil_clear_value)));
+    mark(PacketDynamic, a.dynamic == b.dynamic);
+    return diff;
+}
+
+// nhlport (CP60-10 step 1): NHLPORT_DRAW_PACKET_VERIFY=1 resolves the packet again from the
+// registers after the bind steps and compares it with the one the bind steps used.
+void Rasterizer::VerifyDrawPacket(u32 index_offset) {
+    static constexpr std::array<const char*, PacketFieldCount> FieldNames = {
+        "draw", "index", "vertex", "color", "depth", "dynamic",
+    };
+    DrawPacket check;
+    check.pipeline = draw_packet.pipeline;
+    check.is_indexed = draw_packet.is_indexed;
+    ResolveDrawPacket(liverpool->regs, index_offset, check);
+    const u32 diff = DiffDrawPacket(draw_packet, check);
+    for (u32 field = 0; field < PacketFieldCount; ++field) {
+        if (diff & (1u << field)) {
+            if (draw_packet_mismatches[field]++ == 0) {
+                LOG_WARNING(Render_Vulkan, "CP60-10 draw packet verify: first {} mismatch",
+                            FieldNames[field]);
+            }
+        }
+    }
+    if (++draw_packet_verified % 1'000'000 == 0) {
+        std::string fields;
+        for (u32 field = 0; field < PacketFieldCount; ++field) {
+            fields += fmt::format(" {} {}", FieldNames[field], draw_packet_mismatches[field]);
+        }
+        LOG_INFO(Render_Vulkan, "CP60-10 draw packet verify: {} draws, mismatches:{}",
+                 draw_packet_verified, fields);
+    }
+}
+
+void Rasterizer::PrepareRenderState(const DrawPacket& packet) {
+    // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
+    for (u32 cb = 0; cb < packet.num_color_targets; ++cb) {
+        auto& [image_id, desc] = cb_descs[cb];
+        const auto& target = packet.color[cb];
+        if (!target.bind) {
+            image_id = {};
+            continue;
+        }
+        desc = target.desc;
+        image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
+        auto& image = texture_cache.GetImage(image_id);
+        image.binding.is_target = 1u;
+    }
+
+    if (packet.depth.bind) {
+        auto& [image_id, desc] = db_desc;
+        desc = packet.depth.desc;
+        image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
+        auto& image = texture_cache.GetImage(image_id);
+        image.binding.is_target = 1u;
+    } else {
+        db_desc.image_id = {};
+    }
 }
 
 void Rasterizer::EliminateFastClear() {
@@ -256,13 +419,15 @@ vk::ClearValue Rasterizer::ColorClearValue(const AmdGpu::ColorBuffer& col_buf) c
 template <typename Cmd, typename DrawFn>
 void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
                                 const GraphicsPipeline* pipeline, const RenderState& state,
-                                bool is_indexed, DrawFn&& draw) {
+                                const DynamicStateWrites& dynamic, DrawFn&& draw) {
     RecordPendingBinds(cmd);
 
     pipeline->BindResources(cmd, set_writes, push_data);
     phases.Mark(Diag::DrawPhase::Descriptors);
-    PrepareDynamicState(pipeline, is_indexed);
-    scheduler.GetDynamicState().Commit(instance, cmd);
+    auto& dynamic_state = scheduler.GetDynamicState();
+    dynamic.Apply(dynamic_state);
+    dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
+    dynamic_state.Commit(instance, cmd);
     phases.Mark(Diag::DrawPhase::DynamicState);
     scheduler.BeginRendering(cmd, state);
     scheduler.BindPipeline(cmd, vk::PipelineBindPoint::eGraphics, pipeline->Handle());
@@ -272,6 +437,9 @@ void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
     Diag::DrawPhaseTimer phases;
+    const bool resolve_ahead = DrawPacketActive();
+    const bool split_timing = resolve_ahead && Diag::Enabled();
+    const u64 tsc_begin = split_timing ? Common::FencedRDTSC() : 0;
 
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
@@ -279,6 +447,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (Diag::Enabled()) {
         VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
     }
+    const u64 tsc_resolve = split_timing ? Common::FencedRDTSC() : 0;
     if (!FilterDraw()) {
         phases.Mark(Diag::DrawPhase::Filter);
         return;
@@ -295,7 +464,19 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
-    PrepareRenderState(pipeline);
+    auto& packet = draw_packet;
+    packet.pipeline = pipeline;
+    packet.is_indexed = is_indexed;
+    if (resolve_ahead) {
+        ResolveDrawPacket(regs, index_offset, packet);
+        if (split_timing) {
+            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
+                                                  std::memory_order_relaxed);
+        }
+    } else {
+        ResolveRenderTargets(regs, packet);
+    }
+    PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
@@ -305,12 +486,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         }
         return;
     }
-    const auto state = BeginRendering(pipeline);
+    const auto state = BeginRendering(packet);
     phases.Mark(Diag::DrawPhase::RenderState);
 
-    BindVertexBuffers(pipeline);
+    if (!resolve_ahead) {
+        ResolveVertexInputs(regs, packet);
+    }
+    BindVertexBuffers(packet);
     if (is_indexed) {
-        BindIndexBuffer(index_offset);
+        if (!resolve_ahead) {
+            ResolveIndexBuffer(regs, index_offset, packet);
+        }
+        BindIndexBuffer(packet);
     }
     phases.Mark(Diag::DrawPhase::VertexIndex);
 
@@ -318,27 +505,31 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         runtime.FlushBarriers();
     }
     phases.Mark(Diag::DrawPhase::Barriers);
+    if (!resolve_ahead) {
+        packet.dynamic = {};
+        ResolveDynamicState(regs, pipeline, is_indexed, packet.dynamic);
+        ResolveDrawArgs(regs, packet);
+    } else if (draw_packet_verify) {
+        VerifyDrawPacket(index_offset);
+    }
     scheduler.SetRecordTail(true);
 
-    const auto record_draw = [&](auto& cmd) {
-        const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
-        const auto& fetch_shader = pipeline->GetFetchShader();
-        const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
-        if (is_indexed) {
-            cmd.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
-                            s32(vertex_offset), instance_offset);
+    const auto record_draw = [&packet](auto& cmd) {
+        if (packet.is_indexed) {
+            cmd.drawIndexed(packet.num_indices, packet.num_instances, 0,
+                            s32(packet.vertex_offset), packet.instance_offset);
         } else {
-            cmd.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
-                     instance_offset);
+            cmd.draw(packet.num_indices, packet.num_instances, packet.vertex_offset,
+                     packet.instance_offset);
         }
     };
     // nhlport (T1-03): with NHLPORT_T1_RECORDER=1 the tail is streamed to the recorder thread.
     if (auto* writer = scheduler.TailWriter()) [[unlikely]] {
-        RecordDrawTail(*writer, phases, pipeline, state, is_indexed, record_draw);
+        RecordDrawTail(*writer, phases, pipeline, state, packet.dynamic, record_draw);
         scheduler.EndTail();
     } else {
         auto cmdbuf = scheduler.CommandBuffer();
-        RecordDrawTail(cmdbuf, phases, pipeline, state, is_indexed, record_draw);
+        RecordDrawTail(cmdbuf, phases, pipeline, state, packet.dynamic, record_draw);
     }
     DebugState.IncDrawCall();
 
@@ -350,6 +541,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
+    if (split_timing) {
+        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                           std::memory_order_relaxed);
+    }
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -357,6 +552,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
     Diag::DrawPhaseTimer phases;
+    const bool resolve_ahead = DrawPacketActive();
+    const bool split_timing = resolve_ahead && Diag::Enabled();
+    const u64 tsc_begin = split_timing ? Common::FencedRDTSC() : 0;
 
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
@@ -364,6 +562,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (Diag::Enabled()) {
         VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
     }
+    const u64 tsc_resolve = split_timing ? Common::FencedRDTSC() : 0;
     if (!FilterDraw()) {
         phases.Mark(Diag::DrawPhase::Filter);
         return;
@@ -383,7 +582,20 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
-    PrepareRenderState(pipeline);
+    const auto& regs = liverpool->regs;
+    auto& packet = draw_packet;
+    packet.pipeline = pipeline;
+    packet.is_indexed = is_indexed;
+    if (resolve_ahead) {
+        ResolveDrawPacket(regs, 0, packet);
+        if (split_timing) {
+            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
+                                                  std::memory_order_relaxed);
+        }
+    } else {
+        ResolveRenderTargets(regs, packet);
+    }
+    PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
@@ -393,12 +605,18 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         }
         return;
     }
-    const auto state = BeginRendering(pipeline);
+    const auto state = BeginRendering(packet);
     phases.Mark(Diag::DrawPhase::RenderState);
 
-    BindVertexBuffers(pipeline);
+    if (!resolve_ahead) {
+        ResolveVertexInputs(regs, packet);
+    }
+    BindVertexBuffers(packet);
     if (is_indexed) {
-        BindIndexBuffer();
+        if (!resolve_ahead) {
+            ResolveIndexBuffer(regs, 0, packet);
+        }
+        BindIndexBuffer(packet);
     }
 
     const auto size = stride * max_count;
@@ -420,6 +638,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         runtime.FlushBarriers();
     }
     phases.Mark(Diag::DrawPhase::Barriers);
+    if (!resolve_ahead) {
+        packet.dynamic = {};
+        ResolveDynamicState(regs, pipeline, is_indexed, packet.dynamic);
+    } else if (draw_packet_verify) {
+        VerifyDrawPacket(0);
+    }
     scheduler.SetRecordTail(true);
 
     const auto record_draw = [&, arg_buffer = buffer, arg_base = base](auto& cmd) {
@@ -446,11 +670,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     // nhlport (T1-03): with NHLPORT_T1_RECORDER=1 the tail is streamed to the recorder thread.
     if (auto* writer = scheduler.TailWriter()) [[unlikely]] {
-        RecordDrawTail(*writer, phases, pipeline, state, is_indexed, record_draw);
+        RecordDrawTail(*writer, phases, pipeline, state, packet.dynamic, record_draw);
         scheduler.EndTail();
     } else {
         auto cmdbuf = scheduler.CommandBuffer();
-        RecordDrawTail(cmdbuf, phases, pipeline, state, is_indexed, record_draw);
+        RecordDrawTail(cmdbuf, phases, pipeline, state, packet.dynamic, record_draw);
     }
     DebugState.IncDrawCall();
 
@@ -461,6 +685,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
+    if (split_timing) {
+        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                           std::memory_order_relaxed);
+    }
 }
 
 void Rasterizer::DispatchDirect() {
@@ -660,14 +888,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     return true;
 }
 
-void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline) {
-    const auto& regs = liverpool->regs;
-    VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
-    VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
-    VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-    VertexInputs<AmdGpu::Buffer> guest_buffers;
-    pipeline->GetVertexInputs(attributes, bindings, divisors, guest_buffers,
-                              regs.vgt_instance_step_rate_0, regs.vgt_instance_step_rate_1);
+void Rasterizer::BindVertexBuffers(const DrawPacket& packet) {
+    const auto& attributes = packet.attributes;
+    const auto& bindings = packet.bindings;
+    const auto& guest_buffers = packet.guest_buffers;
 
     if (instance.IsVertexInputDynamicState()) {
         // Update current vertex inputs (recorded in the draw tail).
@@ -797,27 +1021,17 @@ void Rasterizer::RecordPendingBinds(Cmd& cmdbuf) {
     }
 }
 
-void Rasterizer::BindIndexBuffer(u32 index_offset) {
-    const auto& regs = liverpool->regs;
-
-    // Figure out index type and size.
-    const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
-    const vk::IndexType index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
-    const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
-    const VAddr index_address =
-        regs.index_base_address.Address<VAddr>() + index_offset * index_size;
-
-    // Bind index buffer.
-    const u32 index_buffer_size = regs.num_indices * index_size;
+void Rasterizer::BindIndexBuffer(const DrawPacket& packet) {
+    const u32 index_buffer_size = packet.index_buffer_size;
     const auto [buffer, offset] =
-        buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
+        buffer_cache.ObtainBuffer(packet.index_address, index_buffer_size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     bound_buffers.emplace_back(buffer, offset, index_buffer_size, vk::AccessFlagBits2::eIndexRead);
 
     pending_binds.index = true;
     pending_binds.index_buffer = buffer->Handle();
     pending_binds.index_offset = offset;
-    pending_binds.index_type = index_type;
+    pending_binds.index_type = packet.index_type;
     if (!defer_binds) {
         RecordPendingBinds();
     }
@@ -1716,10 +1930,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     }
 }
 
-RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+RenderState Rasterizer::BeginRendering(const DrawPacket& packet) {
     attachment_feedback_loop = false;
-    const auto& regs = liverpool->regs;
-    const auto& key = pipeline->GetGraphicsKey();
+    const auto& key = packet.pipeline->GetGraphicsKey();
     RenderState state;
     trace_clear_mask = 0;
     trace_mrt_mask = key.mrt_mask;
@@ -1744,7 +1957,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         const auto slice = image_view.info.range.base.layer;
         const auto mip = image_view.info.range.base.level;
 
-        const auto& col_buf = regs.color_buffers[cb];
+        const auto& col_buf = packet.color[cb].col_buf;
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
 
@@ -1789,23 +2002,22 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 
     if (auto image_id = db_desc.image_id; image_id) {
         auto& desc = db_desc.desc;
-        const auto htile_address = regs.depth_htile_data_base.GetAddress();
+        const auto& depth = packet.depth;
+        const auto htile_address = depth.htile_address;
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
 
         const auto slice = image_view.info.range.base.layer;
         const bool is_depth_clear =
-            (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
-             regs.depth_control.depth_write_enable) ||
-            texture_cache.IsMetaCleared(htile_address, slice);
-        const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+            depth.depth_clear || texture_cache.IsMetaCleared(htile_address, slice);
+        const bool is_stencil_clear = depth.stencil_clear;
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
 
         const bool has_stencil = image.info.props.has_stencil;
         // Stencil writes can be enabled while depth writes are off.
         const bool stencil_write =
-            has_stencil && regs.depth_control.stencil_enable && !desc.view_info.is_storage;
+            has_stencil && depth.stencil_enable && !desc.view_info.is_storage;
         const auto new_layout = desc.view_info.is_storage
                                     ? has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                   : vk::ImageLayout::eDepthAttachmentOptimal
@@ -1831,13 +2043,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         attachment.is_clear = 0;
 
         trace_clear_mask |= (u32(is_depth_clear) << 8) | (u32(is_stencil_clear) << 9);
-        if (regs.depth_buffer.DepthValid()) {
-            attachment.clear_value[0] = is_depth_clear ? std::bit_cast<u32>(regs.depth_clear) : 0u;
+        if (depth.depth_valid) {
+            attachment.clear_value[0] = is_depth_clear ? depth.depth_clear_value : 0u;
             attachment.has_depth = true;
             attachment.depth_clear = is_depth_clear;
         }
-        if (regs.depth_buffer.StencilValid()) {
-            attachment.clear_value[1] = is_stencil_clear ? regs.stencil_clear : 0u;
+        if (depth.stencil_valid) {
+            attachment.clear_value[1] = is_stencil_clear ? depth.stencil_clear_value : 0u;
             attachment.has_stencil = true;
             attachment.stencil_clear = is_stencil_clear;
         }
@@ -2056,16 +2268,84 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
 }
 
 // nhlport (T1-03): register decoding only; the commit is recorded in RecordDrawTail.
-void Rasterizer::PrepareDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
-    UpdateViewportScissorState();
-    UpdateDepthStencilState();
-    UpdatePrimitiveState(is_indexed);
-    UpdateRasterizationState();
-    UpdateColorBlendingState(pipeline);
+void Rasterizer::ResolveDynamicState(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
+                                     const bool is_indexed,
+                                     DynamicStateWrites& dynamic_state) const {
+    UpdateViewportScissorState(regs, dynamic_state);
+    UpdateDepthStencilState(regs, dynamic_state);
+    UpdatePrimitiveState(regs, is_indexed, dynamic_state);
+    UpdateRasterizationState(regs, dynamic_state);
+    UpdateColorBlendingState(regs, pipeline, dynamic_state);
 }
 
-void Rasterizer::UpdateViewportScissorState() const {
-    const auto& regs = liverpool->regs;
+void Rasterizer::DynamicStateWrites::Apply(DynamicState& state) const {
+    if (viewports) {
+        state.SetViewports(*viewports);
+    }
+    if (scissors) {
+        state.SetScissors(*scissors);
+    }
+    if (depth_test_enabled) {
+        state.SetDepthTestEnabled(*depth_test_enabled);
+    }
+    if (depth_write_enabled) {
+        state.SetDepthWriteEnabled(*depth_write_enabled);
+    }
+    if (depth_compare_op) {
+        state.SetDepthCompareOp(*depth_compare_op);
+    }
+    if (depth_bounds_test_enabled) {
+        state.SetDepthBoundsTestEnabled(*depth_bounds_test_enabled);
+    }
+    if (depth_bounds) {
+        state.SetDepthBounds((*depth_bounds)[0], (*depth_bounds)[1]);
+    }
+    if (depth_bias_enabled) {
+        state.SetDepthBiasEnabled(*depth_bias_enabled);
+    }
+    if (depth_bias) {
+        state.SetDepthBias((*depth_bias)[0], (*depth_bias)[1], (*depth_bias)[2]);
+    }
+    if (stencil_test_enabled) {
+        state.SetStencilTestEnabled(*stencil_test_enabled);
+    }
+    if (stencil_ops) {
+        state.SetStencilOps((*stencil_ops)[0], (*stencil_ops)[1]);
+    }
+    if (stencil_references) {
+        state.SetStencilReferences((*stencil_references)[0], (*stencil_references)[1]);
+    }
+    if (stencil_write_masks) {
+        state.SetStencilWriteMasks((*stencil_write_masks)[0], (*stencil_write_masks)[1]);
+    }
+    if (stencil_compare_masks) {
+        state.SetStencilCompareMasks((*stencil_compare_masks)[0], (*stencil_compare_masks)[1]);
+    }
+    if (primitive_restart_enabled) {
+        state.SetPrimitiveRestartEnabled(*primitive_restart_enabled);
+    }
+    if (rasterizer_discard_enabled) {
+        state.SetRasterizerDiscardEnabled(*rasterizer_discard_enabled);
+    }
+    if (cull_mode) {
+        state.SetCullMode(*cull_mode);
+    }
+    if (front_face) {
+        state.SetFrontFace(*front_face);
+    }
+    if (blend_constants) {
+        state.SetBlendConstants(*blend_constants);
+    }
+    if (color_write_masks) {
+        state.SetColorWriteMasks(*color_write_masks);
+    }
+    if (line_width) {
+        state.SetLineWidth(*line_width);
+    }
+}
+
+void Rasterizer::UpdateViewportScissorState(const AmdGpu::Regs& regs,
+                                            DynamicStateWrites& dynamic_state) const {
 
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
@@ -2190,14 +2470,12 @@ void Rasterizer::UpdateViewportScissorState() const {
         scissors.push_back(empty_scissor);
     }
 
-    auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetViewports(viewports);
     dynamic_state.SetScissors(scissors);
 }
 
-void Rasterizer::UpdateDepthStencilState() const {
-    const auto& regs = liverpool->regs;
-    auto& dynamic_state = scheduler.GetDynamicState();
+void Rasterizer::UpdateDepthStencilState(const AmdGpu::Regs& regs,
+                                         DynamicStateWrites& dynamic_state) const {
 
     const auto depth_test_enabled =
         regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
@@ -2279,9 +2557,8 @@ void Rasterizer::UpdateDepthStencilState() const {
     }
 }
 
-void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
-    const auto& regs = liverpool->regs;
-    auto& dynamic_state = scheduler.GetDynamicState();
+void Rasterizer::UpdatePrimitiveState(const AmdGpu::Regs& regs, const bool is_indexed,
+                                      DynamicStateWrites& dynamic_state) const {
 
     const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
         const auto topology = LiverpoolToVK::PrimitiveType(type);
@@ -2316,18 +2593,16 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
     dynamic_state.SetFrontFace(front_face);
 }
 
-void Rasterizer::UpdateRasterizationState() const {
-    const auto& regs = liverpool->regs;
-    auto& dynamic_state = scheduler.GetDynamicState();
+void Rasterizer::UpdateRasterizationState(const AmdGpu::Regs& regs,
+                                          DynamicStateWrites& dynamic_state) const {
     dynamic_state.SetLineWidth(regs.line_control.Width());
 }
 
-void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
-    const auto& regs = liverpool->regs;
-    auto& dynamic_state = scheduler.GetDynamicState();
+void Rasterizer::UpdateColorBlendingState(const AmdGpu::Regs& regs,
+                                          const GraphicsPipeline* pipeline,
+                                          DynamicStateWrites& dynamic_state) const {
     dynamic_state.SetBlendConstants(regs.blend_constants);
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
-    dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
 }
 
 void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) {

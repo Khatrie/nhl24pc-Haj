@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -13,6 +15,7 @@
 
 namespace AmdGpu {
 struct Liverpool;
+union Regs;
 }
 
 namespace Core {
@@ -111,8 +114,162 @@ public:
 #endif
 
 private:
-    void PrepareRenderState(const GraphicsPipeline* pipeline);
-    RenderState BeginRendering(const GraphicsPipeline* pipeline);
+    /// nhlport (CP60-10 step 1, RENDERER_PARALLEL_PREPARE.md): dynamic-state setter calls decoded
+    /// from the registers, applied to the scheduler's DynamicState at bind time.
+    struct DynamicStateWrites {
+        std::optional<Viewports> viewports;
+        std::optional<Scissors> scissors;
+        std::optional<bool> depth_test_enabled;
+        std::optional<bool> depth_write_enabled;
+        std::optional<vk::CompareOp> depth_compare_op;
+        std::optional<bool> depth_bounds_test_enabled;
+        std::optional<std::array<float, 2>> depth_bounds;
+        std::optional<bool> depth_bias_enabled;
+        std::optional<std::array<float, 3>> depth_bias;
+        std::optional<bool> stencil_test_enabled;
+        std::optional<std::array<StencilOps, 2>> stencil_ops;
+        std::optional<std::array<u32, 2>> stencil_references;
+        std::optional<std::array<u32, 2>> stencil_write_masks;
+        std::optional<std::array<u32, 2>> stencil_compare_masks;
+        std::optional<bool> primitive_restart_enabled;
+        std::optional<bool> rasterizer_discard_enabled;
+        std::optional<vk::CullModeFlags> cull_mode;
+        std::optional<vk::FrontFace> front_face;
+        std::optional<std::array<float, 4>> blend_constants;
+        std::optional<ColorWriteMasks> color_write_masks;
+        std::optional<float> line_width;
+
+        void SetViewports(const Viewports& value) {
+            viewports = value;
+        }
+        void SetScissors(const Scissors& value) {
+            scissors = value;
+        }
+        void SetDepthTestEnabled(bool value) {
+            depth_test_enabled = value;
+        }
+        void SetDepthWriteEnabled(bool value) {
+            depth_write_enabled = value;
+        }
+        void SetDepthCompareOp(vk::CompareOp value) {
+            depth_compare_op = value;
+        }
+        void SetDepthBoundsTestEnabled(bool value) {
+            depth_bounds_test_enabled = value;
+        }
+        void SetDepthBounds(float min, float max) {
+            depth_bounds = {min, max};
+        }
+        void SetDepthBiasEnabled(bool value) {
+            depth_bias_enabled = value;
+        }
+        void SetDepthBias(float constant, float clamp, float slope) {
+            depth_bias = {constant, clamp, slope};
+        }
+        void SetStencilTestEnabled(bool value) {
+            stencil_test_enabled = value;
+        }
+        void SetStencilOps(const StencilOps& front, const StencilOps& back) {
+            stencil_ops = {front, back};
+        }
+        void SetStencilReferences(u32 front, u32 back) {
+            stencil_references = {front, back};
+        }
+        void SetStencilWriteMasks(u32 front, u32 back) {
+            stencil_write_masks = {front, back};
+        }
+        void SetStencilCompareMasks(u32 front, u32 back) {
+            stencil_compare_masks = {front, back};
+        }
+        void SetPrimitiveRestartEnabled(bool value) {
+            primitive_restart_enabled = value;
+        }
+        void SetRasterizerDiscardEnabled(bool value) {
+            rasterizer_discard_enabled = value;
+        }
+        void SetCullMode(vk::CullModeFlags value) {
+            cull_mode = value;
+        }
+        void SetFrontFace(vk::FrontFace value) {
+            front_face = value;
+        }
+        void SetBlendConstants(const std::array<float, 4>& value) {
+            blend_constants = value;
+        }
+        void SetColorWriteMasks(const ColorWriteMasks& value) {
+            color_write_masks = value;
+        }
+        void SetLineWidth(float value) {
+            line_width = value;
+        }
+
+        void Apply(DynamicState& state) const;
+        bool operator==(const DynamicStateWrites&) const = default;
+    };
+
+    /// nhlport (CP60-10 step 1): what the bind side of a graphics draw takes from the registers.
+    /// With NHLPORT_DRAW_PACKET the whole packet is resolved before any bind step runs.
+    struct DrawPacket {
+        const GraphicsPipeline* pipeline{};
+        bool is_indexed{};
+        u32 num_indices{};
+        u32 num_instances{};
+        u32 vertex_offset{};
+        u32 instance_offset{};
+
+        vk::IndexType index_type{};
+        VAddr index_address{};
+        u32 index_buffer_size{};
+
+        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+        VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+        VertexInputs<AmdGpu::Buffer> guest_buffers;
+
+        struct ColorTarget {
+            bool bind{};
+            AmdGpu::ColorBuffer col_buf{};
+            VideoCore::TextureCache::ImageDesc desc{};
+        };
+        u32 num_color_targets{};
+        std::array<ColorTarget, AmdGpu::NUM_COLOR_BUFFERS> color;
+
+        struct DepthTarget {
+            bool bind{};
+            VideoCore::TextureCache::ImageDesc desc{};
+            VAddr htile_address{};
+            bool depth_clear{};
+            bool stencil_clear{};
+            bool stencil_enable{};
+            bool depth_valid{};
+            bool stencil_valid{};
+            u32 depth_clear_value{};
+            u32 stencil_clear_value{};
+        } depth;
+
+        DynamicStateWrites dynamic;
+    };
+    enum DrawPacketField : u32 {
+        PacketDraw,
+        PacketIndex,
+        PacketVertex,
+        PacketColor,
+        PacketDepth,
+        PacketDynamic,
+        PacketFieldCount,
+    };
+
+    bool DrawPacketActive() const;
+    void ResolveDrawArgs(const AmdGpu::Regs& regs, DrawPacket& packet) const;
+    void ResolveRenderTargets(const AmdGpu::Regs& regs, DrawPacket& packet) const;
+    void ResolveVertexInputs(const AmdGpu::Regs& regs, DrawPacket& packet) const;
+    void ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
+    void ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
+    u32 DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const;
+    void VerifyDrawPacket(u32 index_offset);
+
+    void PrepareRenderState(const DrawPacket& packet);
+    RenderState BeginRendering(const DrawPacket& packet);
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
@@ -120,12 +277,18 @@ private:
     /// shader reads (see TextureCache::MarkMetaShaderRead).
     vk::ClearValue ColorClearValue(const AmdGpu::ColorBuffer& col_buf) const;
 
-    void PrepareDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
-    void UpdateViewportScissorState() const;
-    void UpdateDepthStencilState() const;
-    void UpdatePrimitiveState(bool is_indexed) const;
-    void UpdateRasterizationState() const;
-    void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
+    void ResolveDynamicState(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
+                             bool is_indexed, DynamicStateWrites& dynamic_state) const;
+    void UpdateViewportScissorState(const AmdGpu::Regs& regs,
+                                    DynamicStateWrites& dynamic_state) const;
+    void UpdateDepthStencilState(const AmdGpu::Regs& regs,
+                                 DynamicStateWrites& dynamic_state) const;
+    void UpdatePrimitiveState(const AmdGpu::Regs& regs, bool is_indexed,
+                              DynamicStateWrites& dynamic_state) const;
+    void UpdateRasterizationState(const AmdGpu::Regs& regs,
+                                  DynamicStateWrites& dynamic_state) const;
+    void UpdateColorBlendingState(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
+                                  DynamicStateWrites& dynamic_state) const;
 
     bool FilterDraw();
 
@@ -134,8 +297,8 @@ private:
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const GraphicsPipeline* pipeline);
-    void BindIndexBuffer(u32 index_offset = 0);
+    void BindVertexBuffers(const DrawPacket& packet);
+    void BindIndexBuffer(const DrawPacket& packet);
     /// nhlport (T1-03a): records the vertex-input state and vertex/index binds prepared by the
     /// two functions above. Called at the start of the draw tail (after the last FlushBarriers).
     void RecordPendingBinds();
@@ -145,7 +308,8 @@ private:
     /// call, recorded into a vk::CommandBuffer or a CommandStream::Writer.
     template <typename Cmd, typename DrawFn>
     void RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases, const GraphicsPipeline* pipeline,
-                        const RenderState& state, bool is_indexed, DrawFn&& draw);
+                        const RenderState& state, const DynamicStateWrites& dynamic,
+                        DrawFn&& draw);
 
     void LogDrawTrace(const char* kind, const void* pipeline, const Shader::Info* cs_info = nullptr);
     void DumpBoundImages();
@@ -236,6 +400,13 @@ private:
         vk::IndexType index_type{};
     } pending_binds;
     bool defer_binds{true};
+
+    DrawPacket draw_packet;
+    bool draw_packet_enabled{};
+    bool draw_packet_ab{};
+    bool draw_packet_verify{};
+    u64 draw_packet_verified{};
+    std::array<u64, PacketFieldCount> draw_packet_mismatches{};
 };
 
 } // namespace Vulkan

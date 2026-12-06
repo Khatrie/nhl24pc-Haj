@@ -58,11 +58,22 @@ Frames with ≥ 2,500 draws after a 60 s warm-up, CPU-vs-CPU match, threads pinn
   - If the timer cost is spread in proportion to phase time, owned work keeps its 71% share: 0.71 × 7.0 = 5.0 µs.
   - If it falls mostly on the owned phases (they have most of the timers), the share drops to 57%: 4.0 µs.
   - Adding a 0.25 µs handoff gives **B = 4.25 to 5.25 µs per draw**, which is under 5.82 with 0.6 to 1.6 µs of margin. P is 2.0 to 3.0 µs plus about 0.2 µs to write the packet.
-- Step 1 measures the real split. It adds one cycle-counter pair around `Resolve` per draw (about 0.05 µs), which gives P and B in cycles with the other timers off. If B is then above about 5.6 µs per draw, these move to the P side before step 4:
+- Step 1 measures the real split. It adds one cycle-counter pair around `Resolve` per draw (about 0.05 µs), which gives P and B in cycles with the other timers off. If B is then above about 5.6 µs per draw, these move to the P side before step 4.
+
+**Measured in step 1** (`pkt-verify-1`, `pkt-ab-1` and `pkt-ab-2`, packet arm only; columns `pkt_resolve_ms` and `pkt_draw_ms`):
+
+| Draws per frame | Frames | Command thread | Resolve (P, in draw) | Bind (B, in draw) | Outside draws (PM4, dispatches) |
+|---|---|---|---|---|---|
+| ≥ 2,500 | 627 | 6.89–6.97 µs | 1.37–1.44 µs | 5.35–5.51 µs | 0.42–0.64 µs |
+| 1,000–1,500 | 10,276 | 8.94–9.19 µs | 1.84–1.98 µs | 6.70–6.79 µs | 1.35–1.44 µs |
+
+- Bind is 79% of the in-draw time, more than the 71% estimated.
+- At ≥ 2,500 draws, B is 5.35–5.51 µs per draw. Step 4 also moves the dispatches and the owned PM4 operations to B (part of the 0.4–0.6 µs outside draws) and adds a 0.25 µs handoff. That makes B about 5.8–6.1 µs against the 5.82 µs budget. **This is above the 5.6 µs threshold, so before step 4 these move to the P side:**
   - sharp and T#/S# decode, including `ImageInfo`/`ImageViewInfo` construction (about 0.3 µs);
   - descriptor write building for push layouts;
   - barrier-range computation for the bound buffers (the address arithmetic only, not `Runtime` state);
   - the dynamic-state diff against the previous packet.
+- The dynamic-state decode already moved to P in step 1. The rest is about 0.4–0.6 µs uninstrumented, which brings B to about 5.3–5.6 µs including the handoff. Step 2 moves the decode of sharps, T#s and S#s with the user data. Step 3 adds descriptor-write and barrier-range preparation.
 
 ## 2. What the bind path reads and mutates
 
@@ -207,7 +218,7 @@ Every step is behind its own switch, default `=0`, and has a verify mode. Steps 
 | Step | Switch | What | Verify mode | Exit criterion |
 |---|---|---|---|---|
 | 0 | — | Measurement fixes from §5 (in-run A/B, cycle metric, pinning). **Built, CP60-10** | — | Two same-exe arms differ by < 2%. **Met:** −0.1% [−2.3, +2.0] |
-| 1 | `NHLPORT_DRAW_PACKET=1` | Single thread. `Draw`/`DrawIndirect`/`Dispatch*` split into `Resolve(regs) → DrawPacket` and `Bind(packet)`; `Bind` reads only the packet. A cycle-counter pair around `Resolve` gives the real P/B split (§1.1) | `_VERIFY=1`: at bind time, recompute every packet field from `regs` (still current, single thread) and compare; count mismatches by field | 0 mismatches over a full match; cost ≤ +2%; B ≤ 5.6 µs/draw at ≥ 2,500 draws, or move work to P first (§1.1) |
+| 1 | `NHLPORT_DRAW_PACKET=1` | **Built for graphics draws (CP60-10 step 1). Results: 0 mismatches in 9M verified draws; cost +0.1–0.2% at 1,000–1,500 draws; split measured (§1.1). Dispatches are left for step 1b.** Single thread. `Draw`/`DrawIndirect`/`Dispatch*` split into `Resolve(regs) → DrawPacket` and `Bind(packet)`; `Bind` reads only the packet. A cycle-counter pair around `Resolve` gives the real P/B split (§1.1) | `_VERIFY=1`: at bind time, recompute every packet field from `regs` (still current, single thread) and compare; count mismatches by field | 0 mismatches over a full match; cost ≤ +2%; B ≤ 5.6 µs/draw at ≥ 2,500 draws, or move work to P first (§1.1) |
 | 2 | (same switch) | Per-draw user data and flatbuf move out of `Shader::Info` into the packet; `Info` is immutable after compile | Assert that `Info` is unchanged across a draw; compare packet user data with `regs` | 0 mismatches, 0 asserts |
 | 3 | `NHLPORT_BIND_OPS=1` | Every owned-state operation (§2 "other writers") goes through an `Op` executed inline in stream order; the would-drain points (§3 risks 1, 4) are marked and counted | Ownership asserts at the cache entry points (in bind context); pending-write overlap counter | Drain points per frame known; 0 asserts |
 | 4 | `NHLPORT_BIND_THREAD=1` | B runs on `shadPS4:GpuBind`; ring and drains as in the T1 recorder (mutex/cv handover, bounded spin) | (a) ownership asserts now check the thread; (b) P hashes every guest range it read for a packet, B re-hashes before use, and a difference is a reorder hazard; (c) P copies the register subset into the packet and B recomputes the pure fields | 0 hazards and 0 mismatches over verify runs of all scenes; then an in-run A/B; recorder busy < 50% of the frame on heavy frames (§3.1) |
