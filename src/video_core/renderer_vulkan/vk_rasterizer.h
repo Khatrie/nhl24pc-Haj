@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <boost/container/small_vector.hpp>
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
@@ -254,6 +255,9 @@ private:
     struct StageResources {
         boost::container::static_vector<AmdGpu::Buffer, Shader::NUM_BUFFERS> buffers;
         boost::container::static_vector<AmdGpu::Image, Shader::NUM_IMAGES> images;
+        /// Bindings per image: 0 for an invalid T#, else one ImageDesc each in image_descs.
+        boost::container::static_vector<u8, Shader::NUM_IMAGES> image_bindings;
+        boost::container::small_vector<VideoCore::TextureCache::ImageDesc, 8> image_descs;
         boost::container::static_vector<AmdGpu::Sampler, Shader::NUM_SAMPLERS> samplers;
         std::vector<u32> flatbuf;
     };
@@ -275,7 +279,9 @@ private:
         PacketFieldCount,
     };
 
-    void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) const;
+    void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet);
+    void ResolveImageDescs(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
+                           StageResources& out);
     bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
                        const ResourcePacket& b) const;
 
@@ -431,6 +437,7 @@ private:
     u64 draw_packet_verified{};
     std::array<u64, PacketFieldCount> draw_packet_mismatches{};
     ResourcePacket resource_packet;
+    ResourcePacket resource_check;
     AmdGpu::ComputeProgram dispatch_cs{};
     const AmdGpu::ComputeProgram* bind_cs{};
     u64 dispatches_verified{};

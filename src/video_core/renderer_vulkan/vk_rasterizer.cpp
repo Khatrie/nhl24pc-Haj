@@ -320,7 +320,7 @@ void Rasterizer::VerifyDrawPacket(u32 index_offset) {
     check.pipeline = draw_packet.pipeline;
     check.is_indexed = draw_packet.is_indexed;
     ResolveDrawPacket(liverpool->regs, index_offset, check);
-    ResourcePacket resources;
+    auto& resources = resource_check;
     ResolveResources(draw_packet.pipeline, resources);
     const u32 diff = DiffDrawPacket(draw_packet, check) |
                      (SameResources(draw_packet.pipeline, resource_packet, resources)
@@ -344,7 +344,65 @@ void Rasterizer::VerifyDrawPacket(u32 index_offset) {
     }
 }
 
-void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) const {
+void Rasterizer::ResolveImageDescs(const AmdGpu::Image& tsharp,
+                                   const Shader::ImageResource& image_desc, StageResources& out) {
+    const auto data_fmt = tsharp.GetDataFmt();
+    const auto num_fmt = tsharp.GetNumberFmt();
+    if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+        out.image_bindings.push_back(0);
+        return;
+    }
+    if (!memory->IsValidGpuMapping(tsharp.Address(), 0) || !magic_enum::enum_contains(data_fmt) ||
+        !magic_enum::enum_contains(num_fmt)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
+                    "data_format={}, num_format={}",
+                    tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
+                    static_cast<u32>(num_fmt));
+        out.image_bindings.push_back(0);
+        return;
+    }
+
+    const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
+    const u32 num_bindings = image_desc.NumBindings(tsharp);
+    out.image_bindings.push_back(static_cast<u8>(num_bindings));
+    for (u32 i = 0; i < num_bindings; i++) {
+        auto& desc = out.image_descs.emplace_back();
+        if (tex_info_memo_enabled) {
+            std::array<u64, 4> key;
+            static_assert(sizeof(key) == sizeof(tsharp));
+            std::memcpy(key.data(), &tsharp, sizeof(key));
+            const u32 is_depth = image_desc.is_depth ? 1u : 0u;
+            u64 h = key[0] * 0x9E3779B97F4A7C15ULL ^ key[1] ^ (key[2] << 1) ^ (key[3] << 2) ^
+                    is_depth;
+            h ^= h >> 29;
+            auto& memo = tex_info_memo[h & (TEX_INFO_MEMO_ENTRIES - 1)];
+            if (!memo.valid || memo.is_depth != is_depth || memo.tsharp != key) {
+                memo.tsharp = key;
+                memo.is_depth = is_depth;
+                memo.info = VideoCore::ImageInfo{tsharp, image_desc};
+                memo.valid = true;
+            }
+            desc.info = memo.info;
+            desc.view_info = VideoCore::ImageViewInfo{tsharp, image_desc};
+            desc.type = image_desc.is_written ? VideoCore::TextureCache::BindingType::Storage
+                                              : VideoCore::TextureCache::BindingType::Texture;
+        } else {
+            std::construct_at(&desc, tsharp, image_desc);
+        }
+
+        if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
+            ASSERT(num_bindings == 1);
+            desc.view_info.range.base.level += image_desc.constant_mip_index;
+            desc.view_info.range.extent.levels = 1;
+        } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
+            desc.view_info.range.base.level += i;
+            desc.view_info.range.extent.levels = 1;
+        }
+    }
+}
+
+void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) {
     const auto& regs = liverpool->regs;
     packet.push_data = MakeUserData(regs);
     packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
@@ -363,6 +421,8 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
         auto& out = packet.stages[index++];
         out.buffers.clear();
         out.images.clear();
+        out.image_bindings.clear();
+        out.image_descs.clear();
         out.samplers.clear();
         if (!stage) {
             continue;
@@ -376,7 +436,9 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
             }
         }
         for (const auto& desc : stage->images) {
-            out.images.push_back(desc.GetSharp(*stage));
+            const auto tsharp = desc.GetSharp(*stage);
+            out.images.push_back(tsharp);
+            ResolveImageDescs(tsharp, desc, out);
         }
         for (const auto& desc : stage->samplers) {
             out.samplers.push_back(desc.GetSharp(*stage));
@@ -400,6 +462,8 @@ bool Rasterizer::SameResources(const Pipeline* pipeline, const ResourcePacket& a
             continue;
         }
         if (x.buffers != y.buffers || x.samplers != y.samplers ||
+            x.image_bindings != y.image_bindings || x.image_descs.size() != y.image_descs.size() ||
+            !std::ranges::equal(x.image_descs, y.image_descs, SameImageDesc) ||
             x.images.size() != y.images.size() ||
             std::memcmp(x.images.data(), y.images.data(),
                         x.images.size() * sizeof(AmdGpu::Image)) != 0) {
@@ -431,7 +495,7 @@ void Rasterizer::VerifyDispatchPacket(const ComputePipeline* pipeline) {
     if (!draw_packet_verify || bind_cs != &dispatch_cs) {
         return;
     }
-    ResourcePacket check;
+    auto& check = resource_check;
     ResolveResources(pipeline, check);
     if ((std::memcmp(&dispatch_cs, &liverpool->GetCsRegs(), sizeof(dispatch_cs)) != 0 ||
          !SameResources(pipeline, resource_packet, check)) &&
@@ -1824,65 +1888,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
 
     u32 num_images{};
     std::optional<Diag::BindPhaseTimer> lookup_timer{std::in_place, Diag::BindPhase::TextureLookup};
+    u32 desc_index = 0;
     for (const auto& image_desc : stage.images) {
-        const auto tsharp = sharps.images[&image_desc - stage.images.data()];
-        const auto data_fmt = tsharp.GetDataFmt();
-        const auto num_fmt = tsharp.GetNumberFmt();
-        if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
+        const u32 num_bindings = sharps.image_bindings[&image_desc - stage.images.data()];
+        if (num_bindings == 0) {
             image_bindings[num_images++].image_id = {};
             image_descriptor_array_sizes.push_back(1);
             continue;
         }
 
-        if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !magic_enum::enum_contains(data_fmt) || !magic_enum::enum_contains(num_fmt)) {
-            LOG_WARNING(Render_Vulkan,
-                        "Rejecting invalid T# address={:#x}, pitch={}, width={}, "
-                        "data_format={}, num_format={}",
-                        tsharp.Address(), tsharp.pitch, tsharp.width, static_cast<u32>(data_fmt),
-                        static_cast<u32>(num_fmt));
-            image_bindings[num_images++].image_id = {};
-            image_descriptor_array_sizes.push_back(1);
-            continue;
-        }
-
-        const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
-        const u32 num_bindings = image_desc.NumBindings(tsharp);
-
-        for (auto i = 0; i < num_bindings; i++) {
+        for (u32 i = 0; i < num_bindings; i++) {
             auto& [image_id, desc] = image_bindings[num_images++];
-            if (tex_info_memo_enabled) {
-                std::array<u64, 4> key;
-                static_assert(sizeof(key) == sizeof(tsharp));
-                std::memcpy(key.data(), &tsharp, sizeof(key));
-                const u32 is_depth = image_desc.is_depth ? 1u : 0u;
-                u64 h = key[0] * 0x9E3779B97F4A7C15ULL ^ key[1] ^ (key[2] << 1) ^ (key[3] << 2) ^
-                        is_depth;
-                h ^= h >> 29;
-                auto& memo = tex_info_memo[h & (TEX_INFO_MEMO_ENTRIES - 1)];
-                if (!memo.valid || memo.is_depth != is_depth || memo.tsharp != key) {
-                    memo.tsharp = key;
-                    memo.is_depth = is_depth;
-                    memo.info = VideoCore::ImageInfo{tsharp, image_desc};
-                    memo.valid = true;
-                }
-                desc.info = memo.info;
-                desc.view_info = VideoCore::ImageViewInfo{tsharp, image_desc};
-                desc.type = image_desc.is_written ? VideoCore::TextureCache::BindingType::Storage
-                                                  : VideoCore::TextureCache::BindingType::Texture;
-            } else {
-                std::construct_at(&desc, tsharp, image_desc);
-            }
-
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::ConstantIndex) {
-                ASSERT(num_bindings == 1);
-                desc.view_info.range.base.level += image_desc.constant_mip_index;
-                desc.view_info.range.extent.levels = 1;
-            } else if (mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex) {
-                desc.view_info.range.base.level += i;
-                desc.view_info.range.extent.levels = 1;
-            }
-
+            desc = sharps.image_descs[desc_index++];
             image_id = texture_cache.FindImage(desc);
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
