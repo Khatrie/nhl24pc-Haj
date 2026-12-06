@@ -586,3 +586,21 @@ One long Play Now / CPU game with `NHLPORT_T1_RECORDER=1` (`tools\run_t1_recorde
   - 690 verify mismatches remain from a writer that does not fault (see RENDERER_ARCHITECTURE §T1-04). Off.
 - **Staged:** `B1E7493A` in `release\` with the worker off by default. The old exe is in `release\backup\nhl24_eaea73a4.exe`.
 - **Pending:** owner runs with `tools\run_cp60_worker_verify.cmd`, then `tools\run_cp60_worker.cmd`, through intro, anthem, ice entry, faceoffs, goal + replay and menus, before default-on.
+
+## CP60-09 lever 3: command-thread trims (Dec 5-6, exes `cp60-09a` = `f781cb19`, `cp60-09b` = `b3326a61`)
+
+All three switches stay off. None was a win beyond run spread.
+
+- **Owner cache check (read-only):** the 170 ms burst of 3 first-use pipeline compiles at the faceoff cut appears only in the frozen test-root cache. The owner sessions show single compiles at other times: 060417 at 192.6 s (88 ms), 152410 at 125.6 s (11 ms) and 307.2 s (0.9 ms).
+- **A, cached-obtain memo (`NHLPORT_OPT_OBTAIN_MEMO`, `_VERIFY`):**
+  - Per-word generations in `RegionManager` are bumped before and after every CPU/GPU state change and on every `InvalidateRegion`. A buffer-cache generation covers downloads, readback finalization, arena creation/migration and residency binds. The memory backing-write generation covers `TryWriteBacking`.
+  - **Hit rate:** 70-72%. Misses come from the backing generation (~8%), the cache generation (~11%) and region generations (~1%).
+  - **Verify:** 14.4M hits verified, 0 stale. 30 hits raced a fault: the page turned CPU-modified after the hit decision, before the comparison ran.
+  - **Timing:** µs/draw in the 1000-1500 draws bucket. off 11.69 / 11.36 / 12.44, on 11.29 / 13.57 / 12.33. No gain.
+- **B, batched copy publication (`NHLPORT_OPT_COPY_BATCH`):**
+  - One publish per `BindResources` instead of one seq_cst store per copy. The producer also caches the consumed counter.
+  - **Verify:** copy-worker verify with batching on, 76M copies, 0 mismatches.
+  - **Timing:** same bucket. off 11.48 / 11.34, on 11.88 / 14.24. No gain.
+- **Run position:** the third run of a 4-run series was slow (14+ µs/draw) in both series. Order effects are larger than these levers.
+- **C, image-view caching: not built.** `Image::FindView` already searches a `SmallVector<ImageViewInfo, 2>`: 1-2 compares. The rest of the "views" phase is `UpdateImage`, `RefreshPortraitOnBind` and `Transit`. Those have side effects a memo cannot skip.
+- **Staging:** none. `release\` stays at `F03803D1` (CP60-08).
