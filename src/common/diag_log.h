@@ -78,6 +78,12 @@ inline std::atomic<u64> bind_drains{0};      ///< points where a bind thread wou
 inline std::atomic<u64> bind_drains_blocked{0}; ///< of those, waits not already satisfied
 inline std::atomic<u64> bind_outside{0};     ///< owned-state accesses outside any bind scope
 inline std::atomic<u64> bind_guest_writes{0}; ///< guest memory writes by the command processor
+inline std::atomic<u64> bt_items{0};    ///< CP60-10 step 4: items queued to the bind thread
+inline std::atomic<u64> bt_busy_tsc{0}; ///< TSC ticks the bind thread spent executing items
+inline std::atomic<u64> bt_drains{0};   ///< drains of a non-empty bind queue
+inline std::atomic<u64> bt_drain_ns{0}; ///< command-thread time waiting in those drains
+inline std::atomic<u64> bt_full_ns{0};  ///< command-thread time waiting for a free slot
+inline std::atomic<u64> bt_hazards{0};  ///< verify: guest data read early that changed by bind
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls

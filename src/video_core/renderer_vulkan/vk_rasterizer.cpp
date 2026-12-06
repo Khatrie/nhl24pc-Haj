@@ -96,6 +96,31 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                      draw_packet_verify ? "on" : "off", draw_packet_ab ? "on" : "off");
         }
     }
+    // nhlport (CP60-10 step 4): bind work on shadPS4:GpuBind, off unless NHLPORT_BIND_THREAD=1
+    // (or "ab" to follow the in-run A/B arm). It needs the draw packet, which it turns on.
+    {
+        const auto mode = Diag::ReadSwitch("NHLPORT_BIND_THREAD");
+        bind_thread_enabled = mode != Diag::SwitchMode::Off;
+        bind_thread_ab = mode == Diag::SwitchMode::Ab;
+        if (bind_thread_enabled) {
+            const auto env_is = [](const char* name, std::string_view value) {
+                const char* v = std::getenv(name);
+                return v && value == v;
+            };
+            bind_thread_check = env_is("NHLPORT_BIND_THREAD_VERIFY", "1");
+            bind_wait_all = !env_is("NHLPORT_BIND_THREAD_WAITS", "overlap");
+            bind_read_strict = !env_is("NHLPORT_BIND_THREAD_READS", "relaxed");
+            draw_packet_enabled = true;
+            draw_packet_ab = false;
+            draw_packet_verify = false;
+            bind_queue = std::make_unique<BindQueue<BindItem, 64>>();
+            bind_thread = std::jthread([this](std::stop_token stop) { BindThreadMain(stop); });
+            LOG_INFO(Render_Vulkan,
+                     "CP60-10 bind thread on (A/B arm {}, verify {}, waits {}, reads {})",
+                     bind_thread_ab ? "on" : "off", bind_thread_check ? "on" : "off",
+                     bind_wait_all ? "all" : "overlap", bind_read_strict ? "strict" : "relaxed");
+        }
+    }
     // nhlport (CP60-01): stream the draw tail to a recorder thread unless NHLPORT_T1_RECORDER=0.
     const char* recorder_env = std::getenv("NHLPORT_T1_RECORDER");
     const bool recorder_on = !(recorder_env && recorder_env[0] == '0');
@@ -111,25 +136,273 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                     recorder_reason));
 }
 
-Rasterizer::~Rasterizer() = default;
+Rasterizer::~Rasterizer() {
+    if (bind_thread.joinable()) {
+        bind_thread.request_stop();
+        bind_thread.join();
+    }
+}
+
+void Rasterizer::UpdateBindMode() {
+    if (!bind_thread_enabled) {
+        return;
+    }
+    if (prepare_thread == std::thread::id{}) {
+        prepare_thread = std::this_thread::get_id();
+    }
+    const bool live = !bind_thread_ab || Diag::AbArmOn();
+    if (live == bind_live.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!live) {
+        DrainBind(BindDrain::Handover);
+    }
+    scheduler.ResetStreamProducer();
+    bind_live.store(live, std::memory_order_seq_cst);
+}
+
+Rasterizer::BindItem& Rasterizer::AcquireBindItem(BindItem::Kind kind) {
+    auto& item = bind_queue->Acquire();
+    item.kind = kind;
+    item.write_seq = 0;
+    item.check_guest = false;
+    return item;
+}
+
+void Rasterizer::PublishBindItem() {
+    bind_queue->Publish();
+    ++bind_items;
+    if (Diag::Enabled()) {
+        Diag::C::bt_items.fetch_add(1, std::memory_order_relaxed);
+        if (const u64 ns = bind_queue->TakeFullWaitNs()) {
+            Diag::C::bt_full_ns.fetch_add(ns, std::memory_order_relaxed);
+        }
+    }
+    if (bind_items % 1'000'000 == 0) {
+        ReportBindThread();
+    }
+}
+
+void Rasterizer::DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size) {
+    auto& item = AcquireBindItem(BindItem::Kind::Op);
+    item.op = std::move(op);
+    if (write_size != 0) {
+        item.write_seq = ++write_seq_issued;
+        const VAddr end = write_size > ~0ULL - write_addr ? ~0ULL : write_addr + write_size;
+        pending_writes.push_back({write_addr, end, item.write_seq});
+    }
+    PublishBindItem();
+}
+
+void Rasterizer::DrainBind(BindDrain reason) {
+    if (!bind_live.load(std::memory_order_relaxed) || bind_queue->Empty()) {
+        pending_writes.clear();
+        return;
+    }
+    ++bind_drains[static_cast<size_t>(reason)];
+    bind_queue->Drain();
+    pending_writes.clear();
+    if (Diag::Enabled()) {
+        Diag::C::bt_drains.fetch_add(1, std::memory_order_relaxed);
+        Diag::C::bt_drain_ns.fetch_add(bind_queue->TakeDrainWaitNs(), std::memory_order_relaxed);
+    }
+}
+
+bool Rasterizer::PendingWriteOverlaps(VAddr addr, u64 size) {
+    if (pending_writes.empty()) {
+        return false;
+    }
+    const u64 done = write_seq_done.load(std::memory_order_acquire);
+    const auto retired = std::ranges::find_if(pending_writes,
+                                              [done](const auto& w) { return w.seq > done; });
+    pending_writes.erase(pending_writes.begin(), retired);
+    const VAddr end = size > ~0ULL - addr ? ~0ULL : addr + size;
+    return std::ranges::any_of(pending_writes,
+                               [&](const auto& w) { return w.begin < end && addr < w.end; });
+}
+
+void Rasterizer::BeforePrepareRead(VAddr addr, u64 size) {
+    if (OnBindPrepare() && PendingWriteOverlaps(addr, size)) {
+        DrainBind(BindDrain::Read);
+    }
+}
+
+void Rasterizer::BindWaitPoint(VAddr addr, u64 size, bool blocked) {
+    if (!OnBindPrepare()) {
+        return;
+    }
+    if (bind_wait_all || blocked || PendingWriteOverlaps(addr, size)) {
+        DrainBind(BindDrain::Wait);
+    }
+}
+
+void Rasterizer::DrainBindForSubmit() {
+    if (!OnBindPrepare()) {
+        return;
+    }
+    DrainBind(BindDrain::Submit);
+    pipeline_cache.TickDriverCacheSave();
+}
+
+bool Rasterizer::IsOwnerThread() const {
+    const auto self = std::this_thread::get_id();
+    if (bind_live.load(std::memory_order_acquire)) {
+        return self == bind_thread_id.load(std::memory_order_relaxed);
+    }
+    return self == liverpool->GetGpuCommandProcessorThread();
+}
+
+bool Rasterizer::ClaimFaultOwnership() {
+    if (OnBindPrepare()) {
+        DrainBind(BindDrain::Fault);
+        return true;
+    }
+    return IsOwnerThread();
+}
+
+void Rasterizer::BindThreadMain(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadPS4:GpuBind");
+    bind_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    Diag::bind_scope_depth = 1;
+    while (BindItem* item = bind_queue->Front(stop)) {
+        const bool timing = Diag::Enabled();
+        const u64 begin = timing ? Common::FencedRDTSC() : 0;
+        ExecuteBindItem(*item);
+        if (timing) {
+            Diag::C::bt_busy_tsc.fetch_add(Common::FencedRDTSC() - begin,
+                                           std::memory_order_relaxed);
+        }
+        bind_queue->Pop();
+    }
+}
+
+void Rasterizer::ExecuteBindItem(BindItem& item) {
+    using Kind = BindItem::Kind;
+    if (item.kind == Kind::Op) {
+        item.op();
+        item.op = {};
+        if (item.write_seq != 0) {
+            write_seq_done.store(item.write_seq, std::memory_order_release);
+        }
+        return;
+    }
+    if (item.check_guest) {
+        CheckGuestReads(item);
+    }
+    scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
+    bind_res = &item.res;
+    bind_cs = &item.cs;
+    switch (item.kind) {
+    case Kind::Draw: {
+        Diag::DrawPhaseTimer phases;
+        const bool timing = Diag::Enabled();
+        const u64 begin = timing ? Common::FencedRDTSC() : 0;
+        BindDraw(item.draw.pipeline, item.draw, true, item.index_offset, phases);
+        if (timing) {
+            Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - begin,
+                                               std::memory_order_relaxed);
+        }
+        break;
+    }
+    case Kind::DrawIndirect: {
+        Diag::DrawPhaseTimer phases;
+        const bool timing = Diag::Enabled();
+        const u64 begin = timing ? Common::FencedRDTSC() : 0;
+        BindDrawIndirect(item.draw.pipeline, item.draw, true, item.address, item.offset,
+                         item.stride, item.max_count, item.count_address, phases);
+        if (timing) {
+            Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - begin,
+                                               std::memory_order_relaxed);
+        }
+        break;
+    }
+    case Kind::Dispatch:
+        BindDispatchDirect(item.compute, item.cs);
+        break;
+    case Kind::DispatchIndirect:
+        BindDispatchIndirect(item.compute, item.address, item.offset, item.size);
+        break;
+    case Kind::Op:
+        break;
+    }
+    bind_res = &resource_packet;
+}
+
+void Rasterizer::SaveGuestReads(const Pipeline* pipeline, BindItem& item) {
+    if (!bind_thread_check) {
+        return;
+    }
+    u32 index = 0;
+    for (const auto* stage : pipeline->GetStages()) {
+        auto& out = item.walker_out[index];
+        if (stage && stage->srt_info.walker_func) {
+            std::ranges::copy(stage->user_data, item.user_data[index].begin());
+            out.assign(stage->flattened_ud_buf.begin(), stage->flattened_ud_buf.end());
+            item.check_guest = true;
+        } else {
+            out.clear();
+        }
+        ++index;
+    }
+}
+
+void Rasterizer::CheckGuestReads(const BindItem& item) {
+    static thread_local std::vector<u32> flat;
+    const Pipeline* pipeline = item.kind == BindItem::Kind::Dispatch ||
+                                       item.kind == BindItem::Kind::DispatchIndirect
+                                   ? static_cast<const Pipeline*>(item.compute)
+                                   : item.draw.pipeline;
+    u32 index = 0;
+    for (const auto* stage : pipeline->GetStages()) {
+        const auto& expected = item.walker_out[index];
+        const auto& user_data = item.user_data[index++];
+        if (!stage || expected.empty()) {
+            continue;
+        }
+        flat.assign(expected.size(), 0);
+        stage->srt_info.walker_func(user_data.data(), flat.data());
+        bind_checked.fetch_add(1, std::memory_order_relaxed);
+        if (!std::equal(flat.begin() + Shader::NUM_USER_DATA_REGS, flat.end(),
+                        expected.begin() + Shader::NUM_USER_DATA_REGS)) {
+            Diag::C::bt_hazards.fetch_add(1, std::memory_order_relaxed);
+            if (bind_hazards.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "CP60-10 bind thread: guest data read by the prepare side changed "
+                            "before bind (shader {:#x})",
+                            stage->pgm_hash);
+            }
+        }
+    }
+}
+
+void Rasterizer::ReportBindThread() {
+    LOG_INFO(Render_Vulkan,
+             "CP60-10 bind thread: {} items; drains wait {} write {} read {} fast path {} submit {} "
+             "handover {} fault {}; guest re-reads {} changed {}",
+             bind_items, bind_drains[0], bind_drains[1], bind_drains[2], bind_drains[3],
+             bind_drains[4], bind_drains[5], bind_drains[6],
+             bind_checked.load(std::memory_order_relaxed),
+             bind_hazards.load(std::memory_order_relaxed));
+}
 
 bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->regs;
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
         // Clears the render target if FCE is launched before any draws
-        EliminateFastClear();
+        RunDrained([this] { EliminateFastClear(); });
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
         ScopedMarkerInsert("FmaskDecompress");
-        EliminateFastClear();
+        RunDrained([this] { EliminateFastClear(); });
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         LOG_TRACE(Render_Vulkan, "Resolve pass");
-        Resolve();
+        RunDrained([this] { Resolve(); });
         return false;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
@@ -154,7 +427,7 @@ bool Rasterizer::FilterDraw() {
         // do a copy from one depth-stencil surface to another, without a pixel shader.
         // We need to detect this case and perform the copy, otherwise it will have no effect.
         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
-        DepthStencilCopy(depth_copy, stencil_copy);
+        RunDrained([&] { DepthStencilCopy(depth_copy, stencil_copy); });
         return false;
     }
 
@@ -608,6 +881,41 @@ void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    UpdateBindMode();
+    if (bind_live) {
+        const bool timing = Diag::Enabled();
+        const u64 tsc_begin = timing ? Common::FencedRDTSC() : 0;
+        if (timing) {
+            VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!FilterDraw()) {
+            return;
+        }
+        if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
+            DrainBind(BindDrain::Read);
+        }
+        const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
+        if (!pipeline) {
+            if (timing) {
+                VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        auto& item = AcquireBindItem(BindItem::Kind::Draw);
+        item.draw.pipeline = pipeline;
+        item.draw.is_indexed = is_indexed;
+        item.index_offset = index_offset;
+        item.cs = liverpool->GetCsRegs();
+        ResolveDrawPacket(liverpool->regs, index_offset, item.draw);
+        ResolveResources(pipeline, item.res);
+        SaveGuestReads(pipeline, item);
+        PublishBindItem();
+        if (timing) {
+            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                                  std::memory_order_relaxed);
+        }
+        return;
+    }
     const Diag::BindScope bind_scope{Diag::BindKind::Bind};
     Diag::DrawPhaseTimer phases;
     const bool resolve_ahead = DrawPacketActive();
@@ -652,6 +960,219 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     } else {
         ResolveRenderTargets(regs, packet);
     }
+    BindDraw(pipeline, packet, resolve_ahead, index_offset, phases);
+    if (split_timing) {
+        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                           std::memory_order_relaxed);
+    }
+}
+
+void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
+                              u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
+                              u16 instance_sgpr_offset) {
+    RENDERER_TRACE;
+    UpdateBindMode();
+    if (bind_live) {
+        const bool timing = Diag::Enabled();
+        const u64 tsc_begin = timing ? Common::FencedRDTSC() : 0;
+        if (timing) {
+            VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!FilterDraw()) {
+            return;
+        }
+        if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
+            DrainBind(BindDrain::Read);
+        }
+        const DrawIndirectParams params = {
+            .vertex_sgpr_offset = vertex_sgpr_offset,
+            .instance_sgpr_offset = instance_sgpr_offset,
+        };
+        const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+        if (!pipeline) {
+            if (timing) {
+                VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        auto& item = AcquireBindItem(BindItem::Kind::DrawIndirect);
+        item.draw.pipeline = pipeline;
+        item.draw.is_indexed = is_indexed;
+        item.address = arg_address;
+        item.offset = offset;
+        item.stride = stride;
+        item.max_count = max_count;
+        item.count_address = count_address;
+        item.cs = liverpool->GetCsRegs();
+        ResolveDrawPacket(liverpool->regs, 0, item.draw);
+        ResolveResources(pipeline, item.res);
+        SaveGuestReads(pipeline, item);
+        PublishBindItem();
+        if (timing) {
+            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                                  std::memory_order_relaxed);
+        }
+        return;
+    }
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
+    Diag::DrawPhaseTimer phases;
+    const bool resolve_ahead = DrawPacketActive();
+    const bool split_timing = resolve_ahead && Diag::Enabled();
+    const u64 tsc_begin = split_timing ? Common::FencedRDTSC() : 0;
+
+    scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
+
+    if (Diag::Enabled()) {
+        VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    const u64 tsc_resolve = split_timing ? Common::FencedRDTSC() : 0;
+    if (!FilterDraw()) {
+        phases.Mark(Diag::DrawPhase::Filter);
+        return;
+    }
+    phases.Mark(Diag::DrawPhase::Filter);
+
+    const DrawIndirectParams params = {
+        .vertex_sgpr_offset = vertex_sgpr_offset,
+        .instance_sgpr_offset = instance_sgpr_offset,
+    };
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
+    phases.Mark(Diag::DrawPhase::Pipeline);
+    if (!pipeline) {
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    const auto& regs = liverpool->regs;
+    bind_cs = &liverpool->GetCsRegs();
+    auto& packet = draw_packet;
+    packet.pipeline = pipeline;
+    packet.is_indexed = is_indexed;
+    if (resolve_ahead) {
+        const Diag::PrepareScope prepare;
+        ResolveDrawPacket(regs, 0, packet);
+        ResolveResources(pipeline, resource_packet);
+        if (split_timing) {
+            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
+                                                  std::memory_order_relaxed);
+        }
+    } else {
+        ResolveRenderTargets(regs, packet);
+    }
+    BindDrawIndirect(pipeline, packet, resolve_ahead, arg_address, offset, stride, max_count,
+                     count_address, phases);
+    if (split_timing) {
+        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
+                                           std::memory_order_relaxed);
+    }
+}
+
+void Rasterizer::DispatchDirect() {
+    if (Diag::Enabled()) {
+        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    RENDERER_TRACE;
+    UpdateBindMode();
+    if (bind_live) {
+        if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
+            DrainBind(BindDrain::Read);
+        }
+        const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+        if (!pipeline) {
+            if (Diag::Enabled()) {
+                VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        auto& item = AcquireBindItem(BindItem::Kind::Dispatch);
+        item.compute = pipeline;
+        item.cs = liverpool->GetCsRegs();
+        ResolveResources(pipeline, item.res);
+        SaveGuestReads(pipeline, item);
+        PublishBindItem();
+        return;
+    }
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
+    Diag::DrawPhaseTimer phases;
+    struct MarkOnExit {
+        Diag::DrawPhaseTimer& timer;
+        ~MarkOnExit() {
+            timer.Mark(Diag::DrawPhase::Dispatch);
+        }
+    } mark_dispatch{phases};
+
+    scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
+
+    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    if (!pipeline) {
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const auto& cs_program = ResolveDispatch(pipeline);
+    BindDispatchDirect(pipeline, cs_program);
+}
+
+void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    if (Diag::Enabled()) {
+        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
+    }
+    RENDERER_TRACE;
+    UpdateBindMode();
+    if (bind_live) {
+        if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
+            DrainBind(BindDrain::Read);
+        }
+        const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+        if (!pipeline) {
+            if (Diag::Enabled()) {
+                VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        auto& item = AcquireBindItem(BindItem::Kind::DispatchIndirect);
+        item.compute = pipeline;
+        item.address = address;
+        item.offset = offset;
+        item.size = size;
+        item.cs = liverpool->GetCsRegs();
+        ResolveResources(pipeline, item.res);
+        SaveGuestReads(pipeline, item);
+        PublishBindItem();
+        return;
+    }
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
+    Diag::DrawPhaseTimer phases;
+    struct MarkOnExit {
+        Diag::DrawPhaseTimer& timer;
+        ~MarkOnExit() {
+            timer.Mark(Diag::DrawPhase::Dispatch);
+        }
+    } mark_dispatch{phases};
+
+    scheduler.PopPendingOperations();
+    buffer_cache.FinalizeReadbacks();
+
+    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    if (!pipeline) {
+        if (Diag::Enabled()) {
+            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const auto& cs_program = ResolveDispatch(pipeline);
+    BindDispatchIndirect(pipeline, address, offset, size);
+}
+
+void Rasterizer::BindDraw(const GraphicsPipeline* pipeline, DrawPacket& packet, bool resolve_ahead,
+                          u32 index_offset, Diag::DrawPhaseTimer& phases) {
+    const auto& regs = liverpool->regs;
+    const bool is_indexed = packet.is_indexed;
     PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
     if (!resolve_ahead) {
@@ -720,64 +1241,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
-    if (split_timing) {
-        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
-                                           std::memory_order_relaxed);
-    }
 }
 
-void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
-                              u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
-                              u16 instance_sgpr_offset) {
-    RENDERER_TRACE;
-    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
-    Diag::DrawPhaseTimer phases;
-    const bool resolve_ahead = DrawPacketActive();
-    const bool split_timing = resolve_ahead && Diag::Enabled();
-    const u64 tsc_begin = split_timing ? Common::FencedRDTSC() : 0;
-
-    scheduler.PopPendingOperations();
-    buffer_cache.FinalizeReadbacks();
-
-    if (Diag::Enabled()) {
-        VideoCore::Perf::draws.fetch_add(1, std::memory_order_relaxed);
-    }
-    const u64 tsc_resolve = split_timing ? Common::FencedRDTSC() : 0;
-    if (!FilterDraw()) {
-        phases.Mark(Diag::DrawPhase::Filter);
-        return;
-    }
-    phases.Mark(Diag::DrawPhase::Filter);
-
-    const DrawIndirectParams params = {
-        .vertex_sgpr_offset = vertex_sgpr_offset,
-        .instance_sgpr_offset = instance_sgpr_offset,
-    };
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
-    phases.Mark(Diag::DrawPhase::Pipeline);
-    if (!pipeline) {
-        if (Diag::Enabled()) {
-            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-    }
-
+void Rasterizer::BindDrawIndirect(const GraphicsPipeline* pipeline, DrawPacket& packet,
+                                  bool resolve_ahead, VAddr arg_address, u32 offset, u32 stride,
+                                  u32 max_count, VAddr count_address,
+                                  Diag::DrawPhaseTimer& phases) {
     const auto& regs = liverpool->regs;
-    bind_cs = &liverpool->GetCsRegs();
-    auto& packet = draw_packet;
-    packet.pipeline = pipeline;
-    packet.is_indexed = is_indexed;
-    if (resolve_ahead) {
-        const Diag::PrepareScope prepare;
-        ResolveDrawPacket(regs, 0, packet);
-        ResolveResources(pipeline, resource_packet);
-        if (split_timing) {
-            Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
-                                                  std::memory_order_relaxed);
-        }
-    } else {
-        ResolveRenderTargets(regs, packet);
-    }
+    const bool is_indexed = packet.is_indexed;
     PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
     if (!resolve_ahead) {
@@ -871,41 +1342,14 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     scheduler.SetRecordTail(false);
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
-    if (split_timing) {
-        Diag::C::packet_draw_tsc.fetch_add(Common::FencedRDTSC() - tsc_begin,
-                                           std::memory_order_relaxed);
-    }
 }
 
-void Rasterizer::DispatchDirect() {
-    if (Diag::Enabled()) {
-        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
-    }
-    RENDERER_TRACE;
-    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
-    Diag::DrawPhaseTimer phases;
-    struct MarkOnExit {
-        Diag::DrawPhaseTimer& timer;
-        ~MarkOnExit() {
-            timer.Mark(Diag::DrawPhase::Dispatch);
-        }
-    } mark_dispatch{phases};
-
-    scheduler.PopPendingOperations();
-    buffer_cache.FinalizeReadbacks();
-
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
-    if (!pipeline) {
-        if (Diag::Enabled()) {
-            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-    }
-    const auto& cs_program = ResolveDispatch(pipeline);
+void Rasterizer::BindDispatchDirect(const ComputePipeline* pipeline,
+                                    const AmdGpu::ComputeProgram& cs_program) {
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     last_dispatch_hash = cs.pgm_hash;
-    if (ExecuteShaderHLE(cs, resource_packet.stages[0].buffers, liverpool->regs, cs_program,
+    if (ExecuteShaderHLE(cs, bind_res->stages[0].buffers, liverpool->regs, cs_program,
                          *this)) {
         Diag::C::cs_hle.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -937,31 +1381,8 @@ void Rasterizer::DispatchDirect() {
     ResetBindings(true);
 }
 
-void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
-    if (Diag::Enabled()) {
-        VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
-    }
-    RENDERER_TRACE;
-    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
-    Diag::DrawPhaseTimer phases;
-    struct MarkOnExit {
-        Diag::DrawPhaseTimer& timer;
-        ~MarkOnExit() {
-            timer.Mark(Diag::DrawPhase::Dispatch);
-        }
-    } mark_dispatch{phases};
-
-    scheduler.PopPendingOperations();
-    buffer_cache.FinalizeReadbacks();
-
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
-    if (!pipeline) {
-        if (Diag::Enabled()) {
-            VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
-    }
-    const auto& cs_program = ResolveDispatch(pipeline);
+void Rasterizer::BindDispatchIndirect(const ComputePipeline* pipeline, VAddr address, u32 offset,
+                                      u32 size) {
 
     if (!BindResources(pipeline)) {
         return;
@@ -1005,6 +1426,10 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 }
 
 u64 Rasterizer::Flush() {
+    if (OnBindPrepare()) {
+        DeferOp([this] { Flush(); }, 0, 0);
+        return 0;
+    }
     const Diag::BindScope scope;
     const u64 current_tick = scheduler.CurrentTick();
     SubmitInfo info{};
@@ -1013,16 +1438,27 @@ u64 Rasterizer::Flush() {
 }
 
 void Rasterizer::Finish() {
+    if (OnBindPrepare()) {
+        DeferOp([this] { Finish(); }, 0, 0);
+        DrainBind(BindDrain::Submit);
+        return;
+    }
     const Diag::BindScope scope;
     Diag::NoteBindDrain([] { return true; });
     scheduler.Finish();
 }
 
 void Rasterizer::OnSubmit() {
+    if (OnBindPrepare()) {
+        DeferOp([this] { OnSubmit(); }, 0, 0);
+        return;
+    }
     const Diag::BindScope scope;
     // nhlport (T1-03): sampler GC below destroys samplers immediately; queued packets may use them.
     scheduler.DrainCommandStream();
-    pipeline_cache.TickDriverCacheSave();
+    if (std::this_thread::get_id() != bind_thread_id.load(std::memory_order_relaxed)) {
+        pipeline_cache.TickDriverCacheSave();
+    }
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
@@ -1032,11 +1468,19 @@ void Rasterizer::OnSubmit() {
 }
 
 void Rasterizer::ResolvePendingReadbacks(VAddr addr, u64 size) {
+    if (OnBindPrepare()) {
+        DeferOp([this, addr, size] { ResolvePendingReadbacks(addr, size); }, addr, size);
+        return;
+    }
     const Diag::BindScope scope;
     buffer_cache.ResolvePendingReadbacks(addr, size, true);
 }
 
 void Rasterizer::OnFence() {
+    if (OnBindPrepare()) {
+        DeferOp([this] { OnFence(); }, 0, 0);
+        return;
+    }
     const Diag::BindScope scope;
     texture_cache.ProcessDownloadImages();
 }
@@ -1068,11 +1512,11 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
-    push_data = resource_packet.push_data;
+    push_data = bind_res->push_data;
     buffer_cache.BeginStreamBatch();
     u32 stage_index = 0;
     for (const auto* stage : pipeline->GetStages()) {
-        const auto& sharps = resource_packet.stages[stage_index++];
+        const auto& sharps = bind_res->stages[stage_index++];
         if (!stage) {
             continue;
         }
@@ -1617,7 +2061,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
 
     // Assume if a shader reads metadata, it is a copy shader.
     for (const auto& desc : info.buffers) {
-        const VAddr address = resource_packet.stages[0].buffers[&desc - info.buffers.data()].base_address;
+        const VAddr address = bind_res->stages[0].buffers[&desc - info.buffers.data()].base_address;
         if (!desc.IsSpecial() && !desc.is_written && texture_cache.IsMeta(address)) {
             return false;
         }
@@ -1630,7 +2074,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     if (!info.has_bitwise_xor) {
         // Assume if a shader writes metadata without address calculation, it is a clear shader.
         for (const auto& desc : info.buffers) {
-            const VAddr address = resource_packet.stages[0].buffers[&desc - info.buffers.data()].base_address;
+            const VAddr address = bind_res->stages[0].buffers[&desc - info.buffers.data()].base_address;
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                 // Assume all slices were updates
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
@@ -1681,8 +2125,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Buffers must have the same size and each thread of the dispatch must copy 1 dword of data
-    const AmdGpu::Buffer buf0 = resource_packet.stages[0].buffers[0];
-    const AmdGpu::Buffer buf1 = resource_packet.stages[0].buffers[1];
+    const AmdGpu::Buffer buf0 = bind_res->stages[0].buffers[0];
+    const AmdGpu::Buffer buf1 = bind_res->stages[0].buffers[1];
     if (buf0.GetSize() != buf1.GetSize() || cs_pgm.dim_x != (buf0.GetSize() / 256)) {
         return false;
     }
@@ -1748,8 +2192,8 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     // First buffer must have size of vec4 and second the size of a single layer
-    const AmdGpu::Buffer buf0 = resource_packet.stages[0].buffers[0];
-    const AmdGpu::Buffer buf1 = resource_packet.stages[0].buffers[1];
+    const AmdGpu::Buffer buf0 = bind_res->stages[0].buffers[0];
+    const AmdGpu::Buffer buf1 = bind_res->stages[0].buffers[1];
     const u32 buf1_bpp = AmdGpu::NumBitsPerBlock(buf1.GetDataFmt());
     if (buf0.GetSize() != 16 || (cs_pgm.dim_x * 128ULL * (buf1_bpp / 8)) != buf1.GetSize()) {
         return false;
@@ -1822,11 +2266,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
-                if (!resource_packet.clip_planes_enabled) {
+                if (!bind_res->clip_planes_enabled) {
                     buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
                 } else {
                     auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                    const auto& planes = resource_packet.clip_planes;
+                    const auto& planes = bind_res->clip_planes;
                     const u32 ubo_size = static_cast<u32>(sizeof(planes));
                     const u64 offset = vk_buffer.Copy(planes.data(), ubo_size, alignment);
                     buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
@@ -2055,7 +2499,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
     for (const auto& sampler : stage.samplers) {
         auto ssharp = sharps.samplers[&sampler - stage.samplers.data()];
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
-                                resource_packet.ta_bc_base.Address() == 0)) {
+                                bind_res->ta_bc_base.Address() == 0)) {
             LOG_WARNING(Render_Vulkan,
                         "Rejecting invalid S# max_aniso={}, filter_mode={}, mip_filter={}, "
                         "border_color_type={}, border_color_base={:#x}",
@@ -2063,11 +2507,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
                         static_cast<u32>(ssharp.filter_mode.Value()),
                         static_cast<u32>(ssharp.mip_filter.Value()),
                         static_cast<u32>(ssharp.border_color_type.Value()),
-                        resource_packet.ta_bc_base.Address());
+                        bind_res->ta_bc_base.Address());
             ssharp = AmdGpu::Sampler{};
         }
         const auto vk_sampler =
-            texture_cache.GetSampler(ssharp, resource_packet.ta_bc_base, sampler.is_depth);
+            texture_cache.GetSampler(ssharp, bind_res->ta_bc_base, sampler.is_depth);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
@@ -2260,6 +2704,11 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    if (OnBindPrepare()) {
+        DeferOp([=, this] { FillBuffer(address, num_bytes, value, is_gds); }, is_gds ? 0 : address,
+                is_gds ? 0 : num_bytes);
+        return;
+    }
     const Diag::BindScope scope;
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -2292,6 +2741,15 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
+    if (OnBindPrepare()) {
+        const auto* bytes = static_cast<const u8*>(data);
+        DeferOp(
+            [this, address, copy = std::vector<u8>(bytes, bytes + num_bytes)] {
+                InlineData(address, copy.data(), static_cast<u32>(copy.size()));
+            },
+            address, num_bytes);
+        return;
+    }
     const Diag::BindScope scope;
     // nhlport: WRITE_DATA (fences, counters) used to be a plain store through the protected
     // guest view. NHL 24 keeps those labels in pages that also hold GPU-written buffers, so each
@@ -2314,6 +2772,11 @@ void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (OnBindPrepare()) {
+        DeferOp([=, this] { CopyBuffer(dst, src, num_bytes, dst_gds, src_gds); },
+                dst_gds ? 0 : dst, dst_gds ? 0 : num_bytes);
+        return;
+    }
     const Diag::BindScope scope;
     if ((dst_gds || src_gds) && VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         VideoCore::Perf::DrawLog(fmt::format("gds-copy f{} {} {:#x} -> {} {:#x} size {}",
@@ -2354,6 +2817,9 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
+    if (OnBindPrepare()) {
+        DrainBind(BindDrain::Read);
+    }
     const Diag::BindScope scope;
     auto* gds_buf = buffer_cache.GetGdsBuffer();
     u32 value;
@@ -2409,8 +2875,11 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     buffer_cache.InvalidateMemory(addr, size);
-    if (std::this_thread::get_id() == GetGpuCommandProcessorThread()) {
+    if (IsOwnerThread()) {
         texture_cache.UnmapMemory(addr, size);
+    } else if (OnBindPrepare()) {
+        DeferOp([this, addr, size] { texture_cache.UnmapMemory(addr, size); }, 0, 0);
+        DrainBind(BindDrain::Submit);
     } else {
         // Freeing images mutates texture cache state owned by the GPU thread.
         liverpool->SendCommand<true>([this, addr, size] { texture_cache.UnmapMemory(addr, size); });
@@ -2764,6 +3233,11 @@ void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) 
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    if (OnBindPrepare()) {
+        DeferOp([this, label = std::string(str), from_guest] { ScopeMarkerBegin(label, from_guest); },
+                0, 0);
+        return;
+    }
     const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
@@ -2776,6 +3250,11 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    if (OnBindPrepare()) {
+        DeferOp([this, from_guest] { ScopeMarkerEnd(from_guest); },
+                0, 0);
+        return;
+    }
     const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.endDebugUtilsLabelEXT();
@@ -2784,6 +3263,11 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
 void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest) {
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
+        return;
+    }
+    if (OnBindPrepare()) {
+        DeferOp([this, label = std::string(str), from_guest] { ScopedMarkerInsert(label, from_guest); },
+                0, 0);
         return;
     }
     const Diag::BindScope scope;
@@ -2797,6 +3281,11 @@ void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 
                                          bool from_guest) {
     if ((from_guest && !EmulatorSettings.IsVkGuestMarkersEnabled()) ||
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
+        return;
+    }
+    if (OnBindPrepare()) {
+        DeferOp([this, label = std::string(str), color, from_guest] { ScopedMarkerInsertColor(label, color, from_guest); },
+                0, 0);
         return;
     }
     const Diag::BindScope scope;

@@ -434,6 +434,14 @@ public:
     /// nhlport (CP60-01): starts the recorder thread (on by default, NHLPORT_T1_RECORDER=0 disables).
     void EnableCommandStream(std::string_view reason);
 
+    /// nhlport (CP60-10 step 4): the draw tail producer moves between the command thread and
+    /// the bind thread; called with both idle.
+    void ResetStreamProducer() {
+        if (stream) {
+            stream->ResetProducer();
+        }
+    }
+
     /// nhlport (T1-03): the sink for a streamed draw tail, nullptr when the recorder is off.
     CommandStream::Writer* TailWriter() const noexcept {
         return stream ? &stream->GetWriter() : nullptr;

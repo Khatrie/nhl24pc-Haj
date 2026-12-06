@@ -3,13 +3,20 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <optional>
+#include <thread>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 
+#include "common/diag_log.h"
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
+#include "common/unique_function.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_bind_queue.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -108,6 +115,30 @@ public:
     }
 
     std::thread::id GetGpuCommandProcessorThread();
+
+    /// nhlport (CP60-10 step 4, NHLPORT_BIND_THREAD): on the command thread with the bind thread
+    /// on, queues f to run on the bind thread in stream order; otherwise runs it now. A guest
+    /// memory range f writes is a pending write until it ran.
+    template <typename F>
+    void RunOrdered(F&& f, VAddr write_addr = 0, u64 write_size = 0) {
+        if (OnBindPrepare()) {
+            DeferOp(Common::UniqueFunction<void>{std::decay_t<F>(std::forward<F>(f))}, write_addr,
+                    write_size);
+        } else {
+            f();
+        }
+    }
+    /// A command-thread read of [addr, addr + size) that must see every queued write.
+    void BeforePrepareRead(VAddr addr, u64 size);
+    /// A wait on guest memory or GPU state (WaitRegMem, semaphores, CondExec, Rewind).
+    void BindWaitPoint(VAddr addr, u64 size, bool blocked);
+    /// Lets the bind thread finish everything queued (submit end, idle, shutdown).
+    void DrainBindForSubmit();
+    /// The thread that owns the caches: the bind thread when it is on, else the command thread.
+    bool IsOwnerThread() const;
+    /// A page fault on the command thread with the bind thread on: drains it so that the fault
+    /// can be handled inline. Returns whether this thread may handle the fault as the owner.
+    bool ClaimFaultOwnership();
 #ifdef __linux__
     u32 GetGpuCommandProcessorThreadId();
 #endif
@@ -266,6 +297,63 @@ private:
         std::array<float, AmdGpu::NUM_CLIP_PLANES * 4> clip_planes{};
         AmdGpu::BorderColorBuffer ta_bc_base{};
     };
+    /// nhlport (CP60-10 step 4): one unit of bind-thread work, filled in place on the command
+    /// thread and executed in order on shadPS4:GpuBind.
+    struct BindItem {
+        enum class Kind : u8 { Draw, DrawIndirect, Dispatch, DispatchIndirect, Op };
+        Kind kind{};
+        DrawPacket draw;
+        ResourcePacket res;
+        const ComputePipeline* compute{};
+        AmdGpu::ComputeProgram cs{};
+        u32 index_offset{};
+        VAddr address{};
+        u32 offset{};
+        u32 stride{};
+        u32 max_count{};
+        u32 size{};
+        VAddr count_address{};
+        Common::UniqueFunction<void> op;
+        u64 write_seq{};
+        bool check_guest{};
+        std::array<std::array<u32, Shader::NUM_USER_DATA_REGS>, Shader::MaxStageTypes> user_data{};
+        std::array<std::vector<u32>, Shader::MaxStageTypes> walker_out;
+    };
+    enum class BindDrain : u8 { Wait, Write, Read, FastPath, Submit, Handover, Fault, Count };
+
+    bool OnBindPrepare() const {
+        return bind_live && std::this_thread::get_id() == prepare_thread;
+    }
+    void DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size);
+    void UpdateBindMode();
+    BindItem& AcquireBindItem(BindItem::Kind kind);
+    void PublishBindItem();
+    void DrainBind(BindDrain reason);
+    template <typename F>
+    void RunDrained(F&& f) {
+        if (OnBindPrepare()) {
+            DrainBind(BindDrain::FastPath);
+            const Diag::BindScope scope;
+            f();
+        } else {
+            f();
+        }
+    }
+    bool PendingWriteOverlaps(VAddr addr, u64 size);
+    void BindThreadMain(std::stop_token stop);
+    void ExecuteBindItem(BindItem& item);
+    void CheckGuestReads(const BindItem& item);
+    void SaveGuestReads(const Pipeline* pipeline, BindItem& item);
+    void ReportBindThread();
+
+    void BindDraw(const GraphicsPipeline* pipeline, DrawPacket& packet, bool resolve_ahead,
+                  u32 index_offset, Diag::DrawPhaseTimer& phases);
+    void BindDrawIndirect(const GraphicsPipeline* pipeline, DrawPacket& packet, bool resolve_ahead,
+                          VAddr arg_address, u32 offset, u32 stride, u32 max_count,
+                          VAddr count_address, Diag::DrawPhaseTimer& phases);
+    void BindDispatchDirect(const ComputePipeline* pipeline, const AmdGpu::ComputeProgram& cs_program);
+    void BindDispatchIndirect(const ComputePipeline* pipeline, VAddr address, u32 offset, u32 size);
+
     enum DrawPacketField : u32 {
         PacketDraw,
         PacketIndex,
@@ -438,8 +526,32 @@ private:
     ResourcePacket resource_check;
     AmdGpu::ComputeProgram dispatch_cs{};
     const AmdGpu::ComputeProgram* bind_cs{};
+    const ResourcePacket* bind_res{&resource_packet};
     u64 dispatches_verified{};
     u64 dispatch_mismatches{};
+
+    bool bind_thread_enabled{};
+    bool bind_thread_ab{};
+    bool bind_thread_check{};
+    bool bind_wait_all{true};
+    bool bind_read_strict{true};
+    std::atomic<bool> bind_live{false};
+    std::thread::id prepare_thread{};
+    std::atomic<std::thread::id> bind_thread_id{};
+    struct PendingWrite {
+        VAddr begin;
+        VAddr end;
+        u64 seq;
+    };
+    std::vector<PendingWrite> pending_writes;
+    u64 write_seq_issued{};
+    std::atomic<u64> write_seq_done{0};
+    std::array<u64, static_cast<size_t>(BindDrain::Count)> bind_drains{};
+    u64 bind_items{};
+    std::atomic<u64> bind_hazards{0};
+    std::atomic<u64> bind_checked{0};
+    std::unique_ptr<BindQueue<BindItem, 64>> bind_queue;
+    std::jthread bind_thread;
 };
 
 } // namespace Vulkan

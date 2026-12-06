@@ -160,8 +160,14 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
-        {
-            const Diag::BindScope scope;
+        if (rasterizer) {
+            rasterizer->RunOrdered(
+                [callback = std::move(callback)] {
+                    const Diag::BindScope scope;
+                    callback();
+                },
+                0, ~0ULL);
+        } else {
             callback();
         }
         ++packets_processed;
@@ -211,6 +217,9 @@ void Liverpool::Process(std::stop_token stoken) {
 
             if (task.done()) {
                 task.destroy();
+                if (rasterizer) {
+                    rasterizer->DrainBindForSubmit();
+                }
 
                 std::scoped_lock lock{queue.m_access};
                 queue.submits.pop();
@@ -242,6 +251,7 @@ void Liverpool::Process(std::stop_token stoken) {
             if (rasterizer) {
                 rasterizer->OnSubmit();
                 rasterizer->Flush();
+                rasterizer->DrainBindForSubmit();
             }
             submit_done = false;
         }
@@ -279,10 +289,19 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::DumpConstRam: {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
-            Core::Memory::Instance()->BeforeGuestWrite(dump_const->Address<VAddr>(),
-                                                       dump_const->Size());
-            memcpy(dump_const->Address<void*>(),
-                   cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
+            const auto dump = [address = dump_const->Address<VAddr>(),
+                               data = std::vector<u8>(
+                                   cblock.constants_heap.data() + dump_const->Offset(),
+                                   cblock.constants_heap.data() + dump_const->Offset() +
+                                       dump_const->Size())] {
+                Core::Memory::Instance()->BeforeGuestWrite(address, data.size());
+                memcpy(std::bit_cast<void*>(address), data.data(), data.size());
+            };
+            if (rasterizer) {
+                rasterizer->RunOrdered(dump, dump_const->Address<VAddr>(), dump_const->Size());
+            } else {
+                dump();
+            }
             break;
         }
         case PM4ItOpcode::IncrementCeCounter: {
@@ -298,6 +317,10 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::IndirectBufferConst: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            if (rasterizer) {
+                rasterizer->BeforePrepareRead(std::bit_cast<VAddr>(indirect_buffer->Address<const u32>()),
+                                              indirect_buffer->ib_size * sizeof(u32));
+            }
             auto task =
                 ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
             RESUME_CE(task);
@@ -369,9 +392,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
-                    VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
-                    Diag::OnGpuFrameBoundary();
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                    rasterizer->RunOrdered(
+                        [] {
+                            VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
+                            Diag::OnGpuFrameBoundary();
+                            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                        },
+                        0, ~0ULL);
                     break;
                 }
                 case PM4CmdNop::PayloadType::PatchedFlipEop: {
@@ -381,10 +408,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // relies on that per-flip EOP event to wake its GfxEopEventLoop thread,
                     // which processes the fences; without it the ice, players and textures
                     // never arrive and the game eventually deadlocks.
-                    VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
-                    Diag::OnGpuFrameBoundary();
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
-                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                    rasterizer->RunOrdered(
+                        [] {
+                            VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
+                            Diag::OnGpuFrameBoundary();
+                            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                        },
+                        0, ~0ULL);
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
@@ -763,10 +794,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
-                        Core::Memory::Instance()->BeforeGuestWrite(
-                            std::bit_cast<VAddr>(results), num_counter_pairs * 2 * sizeof(u64));
-                        for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
-                            *results = pixel_counter | OcclusionCounterValidMask;
+                        const u64 num_bytes = num_counter_pairs * 2 * sizeof(u64);
+                        const auto write = [results, pairs = num_counter_pairs, num_bytes,
+                                            value = pixel_counter | OcclusionCounterValidMask] {
+                            Core::Memory::Instance()->BeforeGuestWrite(
+                                std::bit_cast<VAddr>(results), num_bytes);
+                            u64* out = results;
+                            for (s32 i = 0; i < pairs; ++i, out += 2) {
+                                *out = value;
+                            }
+                        };
+                        if (rasterizer) {
+                            rasterizer->RunOrdered(write, std::bit_cast<VAddr>(results), num_bytes);
+                        } else {
+                            write();
                         }
                         pixel_counter += OcclusionCounterStep;
                     }
@@ -775,44 +816,60 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
-                if (rasterizer) {
-                    rasterizer->OnFence();
-                }
-                event_eos->SignalFence([this](void* address, u64 data, u32 num_bytes) {
+                const auto signal = [this, eos = *event_eos] {
                     if (rasterizer) {
-                        rasterizer->ResolvePendingReadbacks(std::bit_cast<VAddr>(address),
-                                                            num_bytes);
+                        rasterizer->OnFence();
                     }
-                    auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
-                });
-                if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
-                    ASSERT(event_eos->size == 1);
-                    if (rasterizer) {
-                        rasterizer->Finish();
-                        const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
-                        Core::Memory::Instance()->BeforeGuestWrite(
-                            std::bit_cast<VAddr>(event_eos->Address()), sizeof(u32));
-                        *event_eos->Address() = value;
-                    }
-                }
-                break;
-            }
-            case PM4ItOpcode::EventWriteEop: {
-                const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
-                if (rasterizer) {
-                    rasterizer->OnFence();
-                }
-                event_eop->SignalFence(
-                    [this](void* address, u64 data, u32 num_bytes) {
+                    eos.SignalFence([this](void* address, u64 data, u32 num_bytes) {
                         if (rasterizer) {
                             rasterizer->ResolvePendingReadbacks(std::bit_cast<VAddr>(address),
                                                                 num_bytes);
                         }
                         auto* memory = Core::Memory::Instance();
                         ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
-                    },
-                    [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                    });
+                    if (eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
+                        ASSERT(eos.size == 1);
+                        if (rasterizer) {
+                            rasterizer->Finish();
+                            const u32 value = rasterizer->ReadDataFromGds(eos.gds_index);
+                            Core::Memory::Instance()->BeforeGuestWrite(
+                                std::bit_cast<VAddr>(eos.Address()), sizeof(u32));
+                            *eos.Address() = value;
+                        }
+                    }
+                };
+                if (rasterizer) {
+                    rasterizer->RunOrdered(signal, std::bit_cast<VAddr>(event_eos->Address()),
+                                           sizeof(u64));
+                } else {
+                    signal();
+                }
+                break;
+            }
+            case PM4ItOpcode::EventWriteEop: {
+                const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                const auto signal = [this, eop = *event_eop] {
+                    if (rasterizer) {
+                        rasterizer->OnFence();
+                    }
+                    eop.SignalFence(
+                        [this](void* address, u64 data, u32 num_bytes) {
+                            if (rasterizer) {
+                                rasterizer->ResolvePendingReadbacks(
+                                    std::bit_cast<VAddr>(address), num_bytes);
+                            }
+                            auto* memory = Core::Memory::Instance();
+                            ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                        },
+                        [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                };
+                if (rasterizer) {
+                    rasterizer->RunOrdered(
+                        signal, std::bit_cast<VAddr>(event_eop->Address<u8>()), sizeof(u64));
+                } else {
+                    signal();
+                }
                 break;
             }
             case PM4ItOpcode::DmaData: {
@@ -884,11 +941,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::MemSemaphore: {
                 const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
                 if (mem_semaphore->IsSignaling()) {
-                    Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
-                                                               sizeof(u64));
-                    mem_semaphore->Signal();
+                    const auto signal = [sem = *mem_semaphore] {
+                        Core::Memory::Instance()->BeforeGuestWrite(sem.Address<VAddr>(),
+                                                                   sizeof(u64));
+                        sem.Signal();
+                    };
+                    if (rasterizer) {
+                        rasterizer->RunOrdered(signal, mem_semaphore->Address<VAddr>(),
+                                               sizeof(u64));
+                    } else {
+                        signal();
+                    }
                 } else {
                     Diag::NoteBindDrain([&] { return !mem_semaphore->Signaled(); });
+                    if (rasterizer) {
+                        rasterizer->BindWaitPoint(mem_semaphore->Address<VAddr>(), sizeof(u64),
+                                                  !mem_semaphore->Signaled());
+                    }
                     SpinDiag diag{};
                     while (!mem_semaphore->Signaled()) {
                         if (diag.Tick()) {
@@ -916,6 +985,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
+                rasterizer->BindWaitPoint(std::bit_cast<VAddr>(rewind), sizeof(PM4CmdRewind),
+                                          !rewind->Valid());
                 SpinDiag diag{};
                 while (!rewind->Valid()) {
                     if (diag.Tick()) {
@@ -932,6 +1003,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
+                if (rasterizer) {
+                    rasterizer->BindWaitPoint(wait_reg_mem->Address<VAddr>(), sizeof(u64),
+                                              !wait_reg_mem->Test(regs.reg_array));
+                }
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
                 // will write to the label when presentation is finished. So if
@@ -959,6 +1034,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+                if (rasterizer) {
+                    rasterizer->BeforePrepareRead(std::bit_cast<VAddr>(indirect_buffer->Address<const u32>()),
+                                                  indirect_buffer->ib_size * sizeof(u32));
+                }
                 auto task = ProcessGraphics(
                     {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
                 RESUME_GFX(task);
@@ -1000,6 +1079,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::CondExec: {
                 const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
                 Diag::NoteBindDrain();
+                if (rasterizer) {
+                    rasterizer->BindWaitPoint(std::bit_cast<VAddr>(cond_exec->Address()),
+                                              sizeof(u32), false);
+                }
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
@@ -1096,6 +1179,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
+            if (rasterizer) {
+                rasterizer->BeforePrepareRead(std::bit_cast<VAddr>(indirect_buffer->Address<const u32>()),
+                                              indirect_buffer->ib_size * sizeof(u32));
+            }
             auto task = ProcessCompute<true>(
                 {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
             RESUME_ASC(task, vqid);
@@ -1254,11 +1341,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::MemSemaphore: {
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
             if (mem_semaphore->IsSignaling()) {
-                Core::Memory::Instance()->BeforeGuestWrite(mem_semaphore->Address<VAddr>(),
-                                                           sizeof(u64));
-                mem_semaphore->Signal();
+                const auto signal = [sem = *mem_semaphore] {
+                    Core::Memory::Instance()->BeforeGuestWrite(sem.Address<VAddr>(), sizeof(u64));
+                    sem.Signal();
+                };
+                if (rasterizer) {
+                    rasterizer->RunOrdered(signal, mem_semaphore->Address<VAddr>(), sizeof(u64));
+                } else {
+                    signal();
+                }
             } else {
                 Diag::NoteBindDrain([&] { return !mem_semaphore->Signaled(); });
+                if (rasterizer) {
+                    rasterizer->BindWaitPoint(mem_semaphore->Address<VAddr>(), sizeof(u64),
+                                              !mem_semaphore->Signaled());
+                }
                 SpinDiag diag{};
                 while (!mem_semaphore->Signaled()) {
                     if (diag.Tick()) {
@@ -1281,6 +1378,10 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            if (rasterizer) {
+                rasterizer->BindWaitPoint(wait_reg_mem->Address<VAddr>(), sizeof(u64),
+                                          !wait_reg_mem->Test(regs.reg_array));
+            }
             SpinDiag diag{};
             while (!wait_reg_mem->Test(regs.reg_array)) {
                 if (diag.Tick()) {
@@ -1299,24 +1400,33 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::ReleaseMem: {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
+            const auto signal = [this, release = *release_mem, pipe_id = queue.pipe_id] {
+                if (rasterizer) {
+                    rasterizer->OnFence();
+                }
+                release.SignalFence(
+                    [this](VAddr address, const void* value, u32 num_bytes) {
+                        if (rasterizer) {
+                            rasterizer->InlineData(address, value, num_bytes);
+                        } else {
+                            Core::Memory::Instance()->BeforeGuestWrite(address, num_bytes);
+                            std::memcpy(std::bit_cast<void*>(address), value, num_bytes);
+                        }
+                    },
+                    [pipe_id] {
+                        Platform::IrqC::Instance()->Signal(
+                            static_cast<Platform::InterruptId>(pipe_id));
+                    },
+                    [this](VAddr dst, u16 gds_index, u16 num_dwords) {
+                        rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false,
+                                               true);
+                    });
+            };
             if (rasterizer) {
-                rasterizer->OnFence();
+                rasterizer->RunOrdered(signal, release_mem->Address<VAddr>(), sizeof(u64));
+            } else {
+                signal();
             }
-            release_mem->SignalFence(
-                [this](VAddr address, const void* value, u32 num_bytes) {
-                    if (rasterizer) {
-                        rasterizer->InlineData(address, value, num_bytes);
-                    } else {
-                        Core::Memory::Instance()->BeforeGuestWrite(address, num_bytes);
-                        std::memcpy(std::bit_cast<void*>(address), value, num_bytes);
-                    }
-                },
-                [pipe_id = queue.pipe_id] {
-                    Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe_id));
-                },
-                [this](VAddr dst, u16 gds_index, u16 num_dwords) {
-                    rasterizer->CopyBuffer(dst, gds_index, num_dwords * sizeof(u32), false, true);
-                });
             break;
         }
         case PM4ItOpcode::EventWrite: {

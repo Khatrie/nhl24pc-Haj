@@ -194,6 +194,11 @@ public:
         DrainSlow(reason);
     }
 
+    /// The next EndTail's thread becomes the producer (CP60-10 bind thread handover).
+    void ResetProducer() {
+        producer_thread = {};
+    }
+
 private:
     std::byte* Reserve(PacketType type, RecordFn fn, size_t payload_size);
     void WaitForSpace(u64 required);
