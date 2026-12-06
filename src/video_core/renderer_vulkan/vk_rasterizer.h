@@ -249,6 +249,21 @@ private:
 
         DynamicStateWrites dynamic;
     };
+    /// nhlport (CP60-10 step 2): sharps and per-draw user data of the bound stages, decoded
+    /// before the bind steps so that they do not read the per-draw fields of Shader::Info.
+    struct StageResources {
+        boost::container::static_vector<AmdGpu::Buffer, Shader::NUM_BUFFERS> buffers;
+        boost::container::static_vector<AmdGpu::Image, Shader::NUM_IMAGES> images;
+        boost::container::static_vector<AmdGpu::Sampler, Shader::NUM_SAMPLERS> samplers;
+        std::vector<u32> flatbuf;
+    };
+    struct ResourcePacket {
+        std::array<StageResources, Shader::MaxStageTypes> stages;
+        Shader::PushData push_data{};
+        bool clip_planes_enabled{};
+        std::array<float, AmdGpu::NUM_CLIP_PLANES * 4> clip_planes{};
+        AmdGpu::BorderColorBuffer ta_bc_base{};
+    };
     enum DrawPacketField : u32 {
         PacketDraw,
         PacketIndex,
@@ -256,8 +271,13 @@ private:
         PacketColor,
         PacketDepth,
         PacketDynamic,
+        PacketResources,
         PacketFieldCount,
     };
+
+    void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) const;
+    bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
+                       const ResourcePacket& b) const;
 
     bool DrawPacketActive() const;
     void ResolveDrawArgs(const AmdGpu::Regs& regs, DrawPacket& packet) const;
@@ -267,6 +287,8 @@ private:
     void ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
     u32 DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const;
     void VerifyDrawPacket(u32 index_offset);
+    const AmdGpu::ComputeProgram& ResolveDispatch(const ComputePipeline* pipeline);
+    void VerifyDispatchPacket(const ComputePipeline* pipeline);
 
     void PrepareRenderState(const DrawPacket& packet);
     RenderState BeginRendering(const DrawPacket& packet);
@@ -292,9 +314,10 @@ private:
 
     bool FilterDraw();
 
-    void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                     Shader::PushData& push_data);
-    void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
+    void BindBuffers(const Shader::Info& stage, const StageResources& sharps,
+                     Shader::Backend::Bindings& binding, Shader::PushData& push_data);
+    void BindTextures(const Shader::Info& stage, const StageResources& sharps,
+                      Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
     void BindVertexBuffers(const DrawPacket& packet);
@@ -407,6 +430,11 @@ private:
     bool draw_packet_verify{};
     u64 draw_packet_verified{};
     std::array<u64, PacketFieldCount> draw_packet_mismatches{};
+    ResourcePacket resource_packet;
+    AmdGpu::ComputeProgram dispatch_cs{};
+    const AmdGpu::ComputeProgram* bind_cs{};
+    u64 dispatches_verified{};
+    u64 dispatch_mismatches{};
 };
 
 } // namespace Vulkan

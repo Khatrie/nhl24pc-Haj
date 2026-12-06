@@ -314,13 +314,18 @@ u32 Rasterizer::DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const {
 // registers after the bind steps and compares it with the one the bind steps used.
 void Rasterizer::VerifyDrawPacket(u32 index_offset) {
     static constexpr std::array<const char*, PacketFieldCount> FieldNames = {
-        "draw", "index", "vertex", "color", "depth", "dynamic",
+        "draw", "index", "vertex", "color", "depth", "dynamic", "resources",
     };
     DrawPacket check;
     check.pipeline = draw_packet.pipeline;
     check.is_indexed = draw_packet.is_indexed;
     ResolveDrawPacket(liverpool->regs, index_offset, check);
-    const u32 diff = DiffDrawPacket(draw_packet, check);
+    ResourcePacket resources;
+    ResolveResources(draw_packet.pipeline, resources);
+    const u32 diff = DiffDrawPacket(draw_packet, check) |
+                     (SameResources(draw_packet.pipeline, resource_packet, resources)
+                          ? 0u
+                          : 1u << PacketResources);
     for (u32 field = 0; field < PacketFieldCount; ++field) {
         if (diff & (1u << field)) {
             if (draw_packet_mismatches[field]++ == 0) {
@@ -336,6 +341,106 @@ void Rasterizer::VerifyDrawPacket(u32 index_offset) {
         }
         LOG_INFO(Render_Vulkan, "CP60-10 draw packet verify: {} draws, mismatches:{}",
                  draw_packet_verified, fields);
+    }
+}
+
+void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) const {
+    const auto& regs = liverpool->regs;
+    packet.push_data = MakeUserData(regs);
+    packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
+    if (packet.clip_planes_enabled) {
+        for (u32 i = 0; i < AmdGpu::NUM_CLIP_PLANES; ++i) {
+            const auto& plane = regs.clip_user_data[i];
+            packet.clip_planes[i * 4 + 0] = std::bit_cast<float>(plane.data_x);
+            packet.clip_planes[i * 4 + 1] = std::bit_cast<float>(plane.data_y);
+            packet.clip_planes[i * 4 + 2] = std::bit_cast<float>(plane.data_z);
+            packet.clip_planes[i * 4 + 3] = std::bit_cast<float>(plane.data_w);
+        }
+    }
+    packet.ta_bc_base = regs.ta_bc_base;
+    u32 index = 0;
+    for (const auto* stage : pipeline->GetStages()) {
+        auto& out = packet.stages[index++];
+        out.buffers.clear();
+        out.images.clear();
+        out.samplers.clear();
+        if (!stage) {
+            continue;
+        }
+        for (const auto& desc : stage->buffers) {
+            out.buffers.push_back(desc.IsSpecial() ? AmdGpu::Buffer::Null()
+                                                   : desc.GetSharp(*stage));
+            if (desc.buffer_type == Shader::BufferType::Flatbuf) {
+                out.flatbuf.assign(stage->flattened_ud_buf.begin(),
+                                   stage->flattened_ud_buf.end());
+            }
+        }
+        for (const auto& desc : stage->images) {
+            out.images.push_back(desc.GetSharp(*stage));
+        }
+        for (const auto& desc : stage->samplers) {
+            out.samplers.push_back(desc.GetSharp(*stage));
+        }
+    }
+}
+
+bool Rasterizer::SameResources(const Pipeline* pipeline, const ResourcePacket& a,
+                               const ResourcePacket& b) const {
+    if (std::memcmp(&a.push_data, &b.push_data, sizeof(a.push_data)) != 0 ||
+        a.clip_planes_enabled != b.clip_planes_enabled ||
+        (a.clip_planes_enabled && a.clip_planes != b.clip_planes) ||
+        std::memcmp(&a.ta_bc_base, &b.ta_bc_base, sizeof(a.ta_bc_base)) != 0) {
+        return false;
+    }
+    u32 index = 0;
+    for (const auto* stage : pipeline->GetStages()) {
+        const auto& x = a.stages[index];
+        const auto& y = b.stages[index++];
+        if (!stage) {
+            continue;
+        }
+        if (x.buffers != y.buffers || x.samplers != y.samplers ||
+            x.images.size() != y.images.size() ||
+            std::memcmp(x.images.data(), y.images.data(),
+                        x.images.size() * sizeof(AmdGpu::Image)) != 0) {
+            return false;
+        }
+        const bool has_flatbuf = std::ranges::any_of(stage->buffers, [](const auto& desc) {
+            return desc.buffer_type == Shader::BufferType::Flatbuf;
+        });
+        if (has_flatbuf && x.flatbuf != y.flatbuf) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const AmdGpu::ComputeProgram& Rasterizer::ResolveDispatch(const ComputePipeline* pipeline) {
+    ResolveResources(pipeline, resource_packet);
+    const auto& live = liverpool->GetCsRegs();
+    if (!DrawPacketActive()) {
+        bind_cs = &live;
+        return live;
+    }
+    dispatch_cs = live;
+    bind_cs = &dispatch_cs;
+    return dispatch_cs;
+}
+
+void Rasterizer::VerifyDispatchPacket(const ComputePipeline* pipeline) {
+    if (!draw_packet_verify || bind_cs != &dispatch_cs) {
+        return;
+    }
+    ResourcePacket check;
+    ResolveResources(pipeline, check);
+    if ((std::memcmp(&dispatch_cs, &liverpool->GetCsRegs(), sizeof(dispatch_cs)) != 0 ||
+         !SameResources(pipeline, resource_packet, check)) &&
+        dispatch_mismatches++ == 0) {
+        LOG_WARNING(Render_Vulkan, "CP60-10 dispatch packet verify: first mismatch");
+    }
+    if (++dispatches_verified % 100'000 == 0) {
+        LOG_INFO(Render_Vulkan, "CP60-10 dispatch packet verify: {} dispatches, {} mismatches",
+                 dispatches_verified, dispatch_mismatches);
     }
 }
 
@@ -464,11 +569,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
+    bind_cs = &liverpool->GetCsRegs();
     auto& packet = draw_packet;
     packet.pipeline = pipeline;
     packet.is_indexed = is_indexed;
     if (resolve_ahead) {
         ResolveDrawPacket(regs, index_offset, packet);
+        ResolveResources(pipeline, resource_packet);
         if (split_timing) {
             Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
                                                   std::memory_order_relaxed);
@@ -478,6 +585,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
+    if (!resolve_ahead) {
+        ResolveResources(pipeline, resource_packet);
+    }
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
     if (!resources_bound) {
@@ -583,11 +693,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
 
     const auto& regs = liverpool->regs;
+    bind_cs = &liverpool->GetCsRegs();
     auto& packet = draw_packet;
     packet.pipeline = pipeline;
     packet.is_indexed = is_indexed;
     if (resolve_ahead) {
         ResolveDrawPacket(regs, 0, packet);
+        ResolveResources(pipeline, resource_packet);
         if (split_timing) {
             Diag::C::packet_resolve_tsc.fetch_add(Common::FencedRDTSC() - tsc_resolve,
                                                   std::memory_order_relaxed);
@@ -597,6 +709,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
     PrepareRenderState(packet);
     phases.Mark(Diag::DrawPhase::Targets);
+    if (!resolve_ahead) {
+        ResolveResources(pipeline, resource_packet);
+    }
     const bool resources_bound = BindResources(pipeline);
     phases.Mark(Diag::DrawPhase::Resources);
     if (!resources_bound) {
@@ -707,7 +822,6 @@ void Rasterizer::DispatchDirect() {
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
 
-    const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         if (Diag::Enabled()) {
@@ -715,10 +829,12 @@ void Rasterizer::DispatchDirect() {
         }
         return;
     }
+    const auto& cs_program = ResolveDispatch(pipeline);
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
     last_dispatch_hash = cs.pgm_hash;
-    if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
+    if (ExecuteShaderHLE(cs, resource_packet.stages[0].buffers, liverpool->regs, cs_program,
+                         *this)) {
         Diag::C::cs_hle.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -740,6 +856,7 @@ void Rasterizer::DispatchDirect() {
     scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     DebugState.IncDispatch();
+    VerifyDispatchPacket(pipeline);
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace("disp", pipeline, &pipeline->GetStage(Shader::SwStage::Compute));
@@ -764,7 +881,6 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     scheduler.PopPendingOperations();
     buffer_cache.FinalizeReadbacks();
 
-    const auto& cs_program = liverpool->GetCsRegs();
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         if (Diag::Enabled()) {
@@ -772,6 +888,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         }
         return;
     }
+    const auto& cs_program = ResolveDispatch(pipeline);
 
     if (!BindResources(pipeline)) {
         return;
@@ -805,6 +922,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
     DebugState.IncDispatch();
+    VerifyDispatchPacket(pipeline);
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace("disp", pipeline, &pipeline->GetStage(Shader::SwStage::Compute));
@@ -867,16 +985,18 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
-    push_data = MakeUserData(liverpool->regs);
+    push_data = resource_packet.push_data;
     buffer_cache.BeginStreamBatch();
+    u32 stage_index = 0;
     for (const auto* stage : pipeline->GetStages()) {
+        const auto& sharps = resource_packet.stages[stage_index++];
         if (!stage) {
             continue;
         }
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
-        BindBuffers(*stage, binding, push_data);
-        BindTextures(*stage, binding);
+        BindBuffers(*stage, sharps, binding, push_data);
+        BindTextures(*stage, sharps, binding);
         uses_dma |= stage->uses_dma;
     }
     buffer_cache.EndStreamBatch();
@@ -1414,7 +1534,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
 
     // Assume if a shader reads metadata, it is a copy shader.
     for (const auto& desc : info.buffers) {
-        const VAddr address = desc.GetSharp(info).base_address;
+        const VAddr address = resource_packet.stages[0].buffers[&desc - info.buffers.data()].base_address;
         if (!desc.IsSpecial() && !desc.is_written && texture_cache.IsMeta(address)) {
             return false;
         }
@@ -1427,7 +1547,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     if (!info.has_bitwise_xor) {
         // Assume if a shader writes metadata without address calculation, it is a clear shader.
         for (const auto& desc : info.buffers) {
-            const VAddr address = desc.GetSharp(info).base_address;
+            const VAddr address = resource_packet.stages[0].buffers[&desc - info.buffers.data()].base_address;
             if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
                 // Assume all slices were updates
                 LOG_TRACE(Render_Vulkan, "Metadata update skipped");
@@ -1437,7 +1557,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
                                                          address, reinterpret_cast<uintptr_t>(pipeline)));
                 }
                 if (Diag::Enabled()) {
-                    const auto& cs_pgm = liverpool->GetCsRegs();
+                    const auto& cs_pgm = *bind_cs;
                     Diag::NoteComputeShortcut(
                         "meta-clear", info.pgm_hash, address,
                         fmt::format("{} @ {:#x} marked cleared instead of running the shader; "
@@ -1460,7 +1580,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Ensure shader only has 2 bound buffers
-    const auto& cs_pgm = liverpool->GetCsRegs();
+    const auto& cs_pgm = *bind_cs;
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
     if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
         !info.images.empty()) {
@@ -1478,8 +1598,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     }
 
     // Buffers must have the same size and each thread of the dispatch must copy 1 dword of data
-    const AmdGpu::Buffer buf0 = desc0.GetSharp(info);
-    const AmdGpu::Buffer buf1 = desc1.GetSharp(info);
+    const AmdGpu::Buffer buf0 = resource_packet.stages[0].buffers[0];
+    const AmdGpu::Buffer buf1 = resource_packet.stages[0].buffers[1];
     if (buf0.GetSize() != buf1.GetSize() || cs_pgm.dim_x != (buf0.GetSize() / 256)) {
         return false;
     }
@@ -1527,7 +1647,7 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     // Ensure shader only has 2 bound buffers
-    const auto& cs_pgm = liverpool->GetCsRegs();
+    const auto& cs_pgm = *bind_cs;
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
     if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() < 2 || info.buffers.size() > 3 ||
         !info.images.empty()) {
@@ -1545,8 +1665,8 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     }
 
     // First buffer must have size of vec4 and second the size of a single layer
-    const AmdGpu::Buffer buf0 = desc0.GetSharp(info);
-    const AmdGpu::Buffer buf1 = desc1.GetSharp(info);
+    const AmdGpu::Buffer buf0 = resource_packet.stages[0].buffers[0];
+    const AmdGpu::Buffer buf1 = resource_packet.stages[0].buffers[1];
     const u32 buf1_bpp = AmdGpu::NumBitsPerBlock(buf1.GetDataFmt());
     if (buf0.GetSize() != 16 || (cs_pgm.dim_x * 128ULL * (buf1_bpp / 8)) != buf1.GetSize()) {
         return false;
@@ -1593,8 +1713,8 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     return true;
 }
 
-void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data) {
+void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sharps,
+                             Shader::Backend::Bindings& binding, Shader::PushData& push_data) {
     const Diag::BindPhaseTimer timer{Diag::BindPhase::Buffers};
     Diag::CountProfile(Diag::C::draw_profile.bound_buffers, stage.buffers.size());
     const u64 alignment = instance.StorageMinAlignment();
@@ -1612,25 +1732,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), src_access);
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
+                const u32 ubo_size = sharps.flatbuf.size() * sizeof(u32);
                 const u64 offset =
-                    vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
+                    vk_buffer.Copy(sharps.flatbuf.data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
-                if (liverpool->regs.clipper_control.user_clip_plane_enable == 0) {
+                if (!resource_packet.clip_planes_enabled) {
                     buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
                 } else {
                     auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                    std::array<float, AmdGpu::NUM_CLIP_PLANES * 4> planes{};
-                    for (u32 i = 0; i < AmdGpu::NUM_CLIP_PLANES; ++i) {
-                        const auto& plane = liverpool->regs.clip_user_data[i];
-                        planes[i * 4 + 0] = std::bit_cast<float>(plane.data_x);
-                        planes[i * 4 + 1] = std::bit_cast<float>(plane.data_y);
-                        planes[i * 4 + 2] = std::bit_cast<float>(plane.data_z);
-                        planes[i * 4 + 3] = std::bit_cast<float>(plane.data_w);
-                    }
+                    const auto& planes = resource_packet.clip_planes;
                     const u32 ubo_size = static_cast<u32>(sizeof(planes));
                     const u64 offset = vk_buffer.Copy(planes.data(), ubo_size, alignment);
                     buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
@@ -1643,8 +1756,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
                 auto& lds_buffer = buffer_cache.GetStreamBuffer();
-                const auto& cs_program = liverpool->GetCsRegs();
-                const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
+                const auto lds_size = bind_cs->SharedMemSize() * bind_cs->NumWorkgroups();
                 const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
                 std::memset(data, 0, lds_size);
                 lds_buffer.Commit();
@@ -1654,7 +1766,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             }
             steps.Lap(Diag::BufferStep::Special);
         } else {
-            const auto vsharp = desc.GetSharp(stage);
+            const auto vsharp = sharps.buffers[&desc - stage.buffers.data()];
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
@@ -1704,7 +1816,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
     }
 }
 
-void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
+void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& sharps,
+                              Shader::Backend::Bindings& binding) {
     const u32 first_image_idx = image_infos.size();
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
@@ -1712,7 +1825,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     u32 num_images{};
     std::optional<Diag::BindPhaseTimer> lookup_timer{std::in_place, Diag::BindPhase::TextureLookup};
     for (const auto& image_desc : stage.images) {
-        const auto tsharp = image_desc.GetSharp(stage);
+        const auto tsharp = sharps.images[&image_desc - stage.images.data()];
         const auto data_fmt = tsharp.GetDataFmt();
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
@@ -1734,7 +1847,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         }
 
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
-        const u32 num_bindings = image_desc.NumBindings(stage);
+        const u32 num_bindings = image_desc.NumBindings(tsharp);
 
         for (auto i = 0; i < num_bindings; i++) {
             auto& [image_id, desc] = image_bindings[num_images++];
@@ -1904,9 +2017,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     }
 
     for (const auto& sampler : stage.samplers) {
-        auto ssharp = sampler.GetSharp(stage);
+        auto ssharp = sharps.samplers[&sampler - stage.samplers.data()];
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
-                                liverpool->regs.ta_bc_base.Address() == 0)) {
+                                resource_packet.ta_bc_base.Address() == 0)) {
             LOG_WARNING(Render_Vulkan,
                         "Rejecting invalid S# max_aniso={}, filter_mode={}, mip_filter={}, "
                         "border_color_type={}, border_color_base={:#x}",
@@ -1914,11 +2027,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         static_cast<u32>(ssharp.filter_mode.Value()),
                         static_cast<u32>(ssharp.mip_filter.Value()),
                         static_cast<u32>(ssharp.border_color_type.Value()),
-                        liverpool->regs.ta_bc_base.Address());
+                        resource_packet.ta_bc_base.Address());
             ssharp = AmdGpu::Sampler{};
         }
         const auto vk_sampler =
-            texture_cache.GetSampler(ssharp, liverpool->regs.ta_bc_base, sampler.is_depth);
+            texture_cache.GetSampler(ssharp, resource_packet.ta_bc_base, sampler.is_depth);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
