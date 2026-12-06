@@ -374,6 +374,7 @@ private:
         obtain_memo_generation.fetch_add(1, std::memory_order_release);
     }
     bool obtain_memo{};
+    bool obtain_memo_ab{};
     bool obtain_memo_verify{};
     std::atomic<u64> obtain_memo_generation{0};
     u64 sync_uploads{};

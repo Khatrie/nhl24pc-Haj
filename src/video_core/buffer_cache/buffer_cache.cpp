@@ -143,17 +143,19 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     // nhlport (CP60-09a): memo of the cached ObtainBuffer branch, off unless
     // NHLPORT_OPT_OBTAIN_MEMO=1; NHLPORT_OPT_OBTAIN_MEMO_VERIFY=1 runs the full path on every hit
-    // and compares.
+    // and compares. NHLPORT_OPT_OBTAIN_MEMO=ab follows the in-run A/B arm (CP60-10 M1).
     {
-        const char* env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO");
-        obtain_memo = env && env[0] == '1';
+        const auto mode = Diag::ReadSwitch("NHLPORT_OPT_OBTAIN_MEMO");
+        obtain_memo = mode != Diag::SwitchMode::Off;
+        obtain_memo_ab = mode == Diag::SwitchMode::Ab;
         const char* verify_env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO_VERIFY");
         obtain_memo_verify = obtain_memo && verify_env && verify_env[0] == '1';
         if (obtain_memo) {
             obtain_memo_entries.resize(OBTAIN_MEMO_ENTRIES);
-            LOG_INFO(Render, "CP60-09a obtain memo enabled (verify {})",
+            LOG_INFO(Render, "CP60-09a obtain memo enabled (verify {}, A/B arm {})",
                      obtain_memo_verify ? "on: runs the full path on every hit and compares"
-                                        : "off");
+                                        : "off",
+                     obtain_memo_ab ? "on" : "off");
         }
     }
     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
@@ -829,7 +831,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
         return {&stream_buffer, offset};
     }
-    if (obtain_memo && !timing && (is_written || !is_texel_buffer)) [[unlikely]] {
+    if (obtain_memo && !timing && (is_written || !is_texel_buffer) &&
+        (!obtain_memo_ab || Diag::AbArmOn())) [[unlikely]] {
         return ObtainBufferMemo(device_addr, size, is_written);
     }
     return ObtainBufferFull(device_addr, size, is_written, is_texel_buffer, timing);

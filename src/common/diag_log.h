@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -67,6 +68,7 @@ enum class BindPhase : u32 {
 /// into per-frame deltas. All are cumulative since process start.
 namespace C {
 inline std::atomic<bool> enabled{false};
+inline std::atomic<u32> ab_arm{0}; ///< CP60-10 M1: in-run A/B arm, see NHLPORT_AB_PERIOD
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls
@@ -258,6 +260,26 @@ private:
 /// Whether the diagnostic log is active (cheap check for callers that build strings).
 inline bool Enabled() {
     return C::enabled.load(std::memory_order_relaxed);
+}
+
+/// nhlport (CP60-10 M1): with NHLPORT_AB_PERIOD=<frames> the present thread flips the A/B arm every
+/// that many frames and the frames CSV records it. A switch set to "ab" follows the arm: off in
+/// arm 0, on in arm 1. Each switch reads the arm at a point where flipping is safe.
+enum class SwitchMode : u8 { Off, On, Ab };
+
+inline SwitchMode ReadSwitch(const char* env) {
+    const char* v = std::getenv(env);
+    if (!v || !*v) {
+        return SwitchMode::Off;
+    }
+    if ((v[0] == 'a' || v[0] == 'A') && (v[1] == 'b' || v[1] == 'B')) {
+        return SwitchMode::Ab;
+    }
+    return v[0] == '1' ? SwitchMode::On : SwitchMode::Off;
+}
+
+inline bool AbArmOn() {
+    return C::ab_arm.load(std::memory_order_relaxed) != 0;
 }
 
 /// Opens the files and starts the sampler thread. Needs the user directory (log path).

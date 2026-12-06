@@ -95,13 +95,27 @@ struct ThreadSample {
 };
 
 /// Threads whose CPU time is tracked per frame (present thread), by role.
-enum KeySlot : u8 { SlotGpu, SlotPresent, SlotSim, SlotRender, SlotJobs, SlotCount };
+enum KeySlot : u8 {
+    SlotGpu,
+    SlotPresent,
+    SlotSim,
+    SlotRender,
+    SlotJobs,
+    SlotRecorder,
+    SlotCopy,
+    SlotBind,
+    SlotCount
+};
+
+/// nhlport (CP60-10 M2/M3): key threads with a cycle column and an optional fixed CPU.
+constexpr std::array<KeySlot, 4> CycleSlots{SlotGpu, SlotRecorder, SlotCopy, SlotBind};
 
 struct KeyThread {
     void* handle = nullptr;
     u32 tid = 0;
     u8 slot = 0;
     u64 last_100ns = 0;
+    u64 last_cycles = 0;
 };
 
 struct ImageBufferSample {
@@ -246,6 +260,9 @@ struct State {
     std::atomic<bool> initialized{false};
     std::atomic<bool> shutdown_done{false};
     bool frames_csv = true;
+    u32 ab_period = 0;              ///< CP60-10 M1: frames per A/B arm, 0 = off
+    double cycles_per_ms = 0;       ///< CP60-10 M2: QueryThreadCycleTime units per ms
+    std::array<s32, SlotCount> pin_cpu{}; ///< CP60-10 M3: logical CPU per key slot, -1 = none
     std::string session_id; ///< first column of every CSV row; separates stacked runs
     double interval_s = 10.0;
     Clock::time_point t0{};
@@ -508,7 +525,8 @@ constexpr const char* FramesHeader =
     "bind_buffers_cpu_ms,bind_texture_lookup_cpu_ms,bind_texture_views_cpu_ms,"
     "bind_samplers_cpu_ms,bound_buffers,bound_textures,stream_copy_kb,buf_special_cpu_ms,"
     "buf_sharp_cpu_ms,buf_obtain_stream_cpu_ms,buf_obtain_cached_cpu_ms,buf_gpu_inval_cpu_ms,"
-    "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count";
+    "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,arm,cp_cyc_ms,rec_cyc_ms,"
+    "copy_cyc_ms,bind_cyc_ms";
 
 #ifdef _WIN32
 u64 FileTimeTo100ns(const FILETIME& ft) {
@@ -521,6 +539,11 @@ u64 ThreadCpu100ns(HANDLE h) {
         return 0;
     }
     return FileTimeTo100ns(k) + FileTimeTo100ns(u);
+}
+
+u64 ThreadCycles(HANDLE h) {
+    ULONG64 cycles = 0;
+    return QueryThreadCycleTime(h, &cycles) ? cycles : 0;
 }
 
 u64 ProcessCpu100ns() {
@@ -562,8 +585,36 @@ u8 SlotFor(std::string_view name, bool& is_key) {
     if (name.starts_with("Job") && name.size() <= 5) {
         return SlotJobs;
     }
+    if (name == "shadPS4:GpuRecorder") {
+        return SlotRecorder;
+    }
+    if (name == "shadPS4:GpuCopy") {
+        return SlotCopy;
+    }
+    if (name == "shadPS4:GpuBind") {
+        return SlotBind;
+    }
     is_key = false;
     return 0;
+}
+
+/// nhlport (CP60-10 M3): fixes a key thread to its logical CPU (NHLPORT_PIN_THREADS).
+void PinKeyThread(State& s, u32 tid, const std::string& name) {
+    bool is_key = false;
+    const u8 slot = SlotFor(name, is_key);
+    if (!is_key || s.pin_cpu[slot] < 0) {
+        return;
+    }
+    const HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                                FALSE, tid);
+    if (!h) {
+        return;
+    }
+    const DWORD_PTR mask = DWORD_PTR{1} << s.pin_cpu[slot];
+    const bool ok = SetThreadAffinityMask(h, mask) != 0;
+    CloseHandle(h);
+    WriteStamped(s, "pin", fmt::format("{} (tid {}) -> cpu {}{}", name, tid, s.pin_cpu[slot],
+                                       ok ? "" : " failed"));
 }
 
 /// Refreshes the thread list and the per-thread CPU percentages (sampler thread).
@@ -605,6 +656,9 @@ void SampleThreads(State& s) {
                     ts.name = fmt::format("tid {}", ts.tid);
                 }
                 ts.cpu_100ns = ThreadCpu100ns(h);
+                if (!ts.generic_name) {
+                    PinKeyThread(s, ts.tid, ts.name);
+                }
                 s.thread_samples.push_back(std::move(ts));
             } while (Thread32Next(snap, &te));
         }
@@ -627,6 +681,7 @@ void SampleThreads(State& s) {
             if (!name.empty()) {
                 t.name = std::move(name);
                 t.generic_name = false;
+                PinKeyThread(s, t.tid, t.name);
             }
         }
         const u64 cpu = ThreadCpu100ns(t.handle);
@@ -659,15 +714,17 @@ void SampleThreads(State& s) {
             const auto it = std::find_if(s.key_threads.begin(), s.key_threads.end(),
                                          [&](const KeyThread& o) { return o.tid == k.tid; });
             k.last_100ns = it != s.key_threads.end() ? it->last_100ns : ThreadCpu100ns(k.handle);
+            k.last_cycles = it != s.key_threads.end() ? it->last_cycles : ThreadCycles(k.handle);
         }
         s.key_threads = std::move(keys);
     }
 }
 
 /// Present thread: CPU time (ms) consumed by each key role since the previous frame.
-void SampleKeyThreads(State& s, double out_ms[SlotCount]) {
+void SampleKeyThreads(State& s, double out_ms[SlotCount], double out_cycle_ms[SlotCount]) {
     for (u32 i = 0; i < SlotCount; ++i) {
         out_ms[i] = 0;
+        out_cycle_ms[i] = 0;
     }
     std::scoped_lock lk{s.kt_mutex};
     for (auto& k : s.key_threads) {
@@ -676,7 +733,25 @@ void SampleKeyThreads(State& s, double out_ms[SlotCount]) {
             out_ms[k.slot] += double(cpu - k.last_100ns) / 1e4;
         }
         k.last_100ns = cpu;
+        const u64 cycles = ThreadCycles(k.handle);
+        if (cycles > k.last_cycles && s.cycles_per_ms > 0) {
+            out_cycle_ms[k.slot] += double(cycles - k.last_cycles) / s.cycles_per_ms;
+        }
+        k.last_cycles = cycles;
     }
+}
+
+/// nhlport (CP60-10 M2): QueryThreadCycleTime counts time-stamp-counter ticks; calibrate them
+/// against the steady clock on a busy loop of this thread.
+double CalibrateCyclesPerMs() {
+    const HANDLE self = GetCurrentThread();
+    const u64 c0 = ThreadCycles(self);
+    const auto t0 = Clock::now();
+    while (Clock::now() - t0 < std::chrono::milliseconds(20)) {
+    }
+    const u64 c1 = ThreadCycles(self);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return ms > 0 ? double(c1 - c0) / ms : 0.0;
 }
 
 struct ProcMem {
@@ -709,10 +784,14 @@ std::string SystemSummary() {
 }
 #else
 void SampleThreads(State&) {}
-void SampleKeyThreads(State&, double out_ms[SlotCount]) {
+void SampleKeyThreads(State&, double out_ms[SlotCount], double out_cycle_ms[SlotCount]) {
     for (u32 i = 0; i < SlotCount; ++i) {
         out_ms[i] = 0;
+        out_cycle_ms[i] = 0;
     }
+}
+double CalibrateCyclesPerMs() {
+    return 0.0;
 }
 u64 ProcessCpu100ns() {
     return 0;
@@ -1494,6 +1573,31 @@ void Init() {
     if (const char* v = std::getenv("NHLPORT_DIAG_GPU_TIMESTAMPS"); v && v[0] == '1') {
         s.gpu_exec_column = true;
     }
+    // nhlport (CP60-10): in-run A/B arm period, cycle calibration and key-thread pinning
+    // (NHLPORT_PIN_THREADS=1 uses cpu 2/4/6/8 for command, recorder, copy and bind threads;
+    // NHLPORT_PIN_THREADS=c,r,w,b gives other logical CPUs, -1 leaves one unpinned).
+    if (const char* v = std::getenv("NHLPORT_AB_PERIOD"); v && *v) {
+        s.ab_period = u32(std::clamp<u64>(std::strtoull(v, nullptr, 10), 0, 100000));
+    }
+    s.cycles_per_ms = CalibrateCyclesPerMs();
+    s.pin_cpu.fill(-1);
+    if (const char* v = std::getenv("NHLPORT_PIN_THREADS"); v && *v && v[0] != '0') {
+        std::array<s32, CycleSlots.size()> cpus{2, 4, 6, 8};
+        if (std::string_view{v} != "1") {
+            const char* p = v;
+            for (auto& cpu : cpus) {
+                char* end = nullptr;
+                cpu = s32(std::strtol(p, &end, 10));
+                if (end == p || *end != ',') {
+                    break;
+                }
+                p = end + 1;
+            }
+        }
+        for (size_t i = 0; i < CycleSlots.size(); ++i) {
+            s.pin_cpu[CycleSlots[i]] = cpus[i] >= 0 && cpus[i] < 64 ? cpus[i] : -1;
+        }
+    }
     if (s.frames_csv) {
         const std::string header =
             std::string{"session,"} + FramesHeader + (s.gpu_exec_column ? ",gpu_exec_ms" : "");
@@ -1522,6 +1626,10 @@ void Init() {
                              "nhl24_frames.csv ({}); thread CPU in nhl24_threads.csv",
                              TimeString(), s.interval_s, s.frames_csv ? "on" : "off"));
     WriteLine(s, fmt::format("# host: {}", SystemSummary()));
+    WriteLine(s, fmt::format("# thread cycles: {:.0f} per ms; A/B arm period {} frames; pinned cpus "
+                             "command {} recorder {} copy {} bind {}",
+                             s.cycles_per_ms, s.ab_period, s.pin_cpu[SlotGpu], s.pin_cpu[SlotRecorder],
+                             s.pin_cpu[SlotCopy], s.pin_cpu[SlotBind]));
     {
         std::scoped_lock lk{s.info_mutex};
         for (const auto& [k, v] : s.pending_info) {
@@ -1546,6 +1654,7 @@ void Init() {
         "NHLPORT_OPT_PIPE_REUSE_VERIFY", "NHLPORT_FLIP_ON_ARRIVAL", "NHLPORT_GUEST_COPY_WORKER",
         "NHLPORT_GUEST_COPY_WORKER_VERIFY", "NHLPORT_GUEST_COPY_UPLOADS",
         "NHLPORT_OPT_OBTAIN_MEMO", "NHLPORT_OPT_OBTAIN_MEMO_VERIFY", "NHLPORT_OPT_COPY_BATCH",
+        "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -2020,7 +2129,9 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
     const u64 proc_100ns = ProcessCpu100ns();
     const ProcMem pm = ProcessMemory();
     double key_ms[SlotCount];
-    SampleKeyThreads(s, key_ms);
+    double key_cycle_ms[SlotCount];
+    SampleKeyThreads(s, key_ms, key_cycle_ms);
+    const u32 arm = C::ab_arm.load(std::memory_order_relaxed);
     if (!s.have_prev_frame || dt_ms < 0) {
         s.prev_frame = cur;
         s.prev_summary = cur;
@@ -2215,6 +2326,10 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
         }
         fmt::format_to(std::back_inserter(row), ",{},{}", d(&Counters::stream_buffers),
                        d(&Counters::cached_buffers));
+        fmt::format_to(std::back_inserter(row), ",{}", arm);
+        for (const KeySlot slot : CycleSlots) {
+            fmt::format_to(std::back_inserter(row), ",{:.3f}", key_cycle_ms[slot]);
+        }
         if (s.gpu_exec_column) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}",
                            double(d(&Counters::gpu_exec_ns)) / 1e6);
@@ -2222,6 +2337,10 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
         row += '\n';
         std::scoped_lock lk{s.frame_mutex};
         s.frames_buf += row;
+    }
+
+    if (s.ab_period != 0 && frame_no % s.ab_period == 0) {
+        C::ab_arm.store(arm ^ 1u, std::memory_order_relaxed);
     }
 
     // Worst-frame list and stutter events.
