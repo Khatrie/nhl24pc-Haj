@@ -811,6 +811,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
                                                         bool is_texel_buffer,
                                                         ImageBufferTiming* timing) {
+    Diag::NoteOwnedAccess();
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
         if (stream_reuse) [[unlikely]] {

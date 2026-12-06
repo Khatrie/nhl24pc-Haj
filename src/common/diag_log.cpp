@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/diag_log.h"
@@ -526,7 +527,8 @@ constexpr const char* FramesHeader =
     "bind_samplers_cpu_ms,bound_buffers,bound_textures,stream_copy_kb,buf_special_cpu_ms,"
     "buf_sharp_cpu_ms,buf_obtain_stream_cpu_ms,buf_obtain_cached_cpu_ms,buf_gpu_inval_cpu_ms,"
     "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,arm,cp_cyc_ms,rec_cyc_ms,"
-    "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms";
+    "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms,bind_ops,bind_drains,bind_drains_blocked,"
+    "bind_outside,bind_guest_writes";
 
 #ifdef _WIN32
 u64 FileTimeTo100ns(const FILETIME& ft) {
@@ -1505,6 +1507,7 @@ void Run(u32 hz, std::filesystem::path out_path, std::string session_id, Clock::
 } // namespace
 
 void RegisterGpuCommandThread() {
+    bind_check_thread = true;
 #ifdef _WIN32
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                           FALSE, GetCurrentThreadId());
@@ -1545,6 +1548,7 @@ void Init() {
         return;
     }
     s.frames_csv = env_on("NHLPORT_DIAG_FRAMES", true);
+    C::bind_ops_check.store(env_on("NHLPORT_BIND_OPS", false), std::memory_order_relaxed);
     C::draw_profile.enabled.store(env_on("NHLPORT_DIAG_DRAW_PHASES", false),
                                   std::memory_order_relaxed);
     if (const char* v = std::getenv("NHLPORT_DIAG_INTERVAL"); v && *v) {
@@ -1655,7 +1659,7 @@ void Init() {
         "NHLPORT_GUEST_COPY_WORKER_VERIFY", "NHLPORT_GUEST_COPY_UPLOADS",
         "NHLPORT_OPT_OBTAIN_MEMO", "NHLPORT_OPT_OBTAIN_MEMO_VERIFY", "NHLPORT_OPT_COPY_BATCH",
         "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS", "NHLPORT_DRAW_PACKET",
-        "NHLPORT_DRAW_PACKET_VERIFY",
+        "NHLPORT_DRAW_PACKET_VERIFY", "NHLPORT_BIND_OPS",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -1810,6 +1814,20 @@ void Shutdown(const char* reason) {
         std::fclose(s.threads);
         s.threads = nullptr;
     }
+}
+
+void RecordOwnedOutside(const std::source_location& loc) {
+    C::bind_outside.fetch_add(1, std::memory_order_relaxed);
+    static std::mutex mutex;
+    static std::unordered_set<std::string> seen;
+    std::string site = fmt::format("{}:{} {}", loc.file_name(), loc.line(), loc.function_name());
+    {
+        std::scoped_lock lk{mutex};
+        if (!seen.insert(site).second) {
+            return;
+        }
+    }
+    Event("bind-ops", fmt::format("owned access outside a bind scope: {}", site));
 }
 
 void Event(const char* category, std::string message) {
@@ -2336,6 +2354,12 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
             std::back_inserter(row), ",{:.3f},{:.3f}",
             double(C::packet_resolve_tsc.exchange(0, std::memory_order_relaxed)) / tsc_ms,
             double(C::packet_draw_tsc.exchange(0, std::memory_order_relaxed)) / tsc_ms);
+        fmt::format_to(std::back_inserter(row), ",{},{},{},{},{}",
+                       C::bind_ops.exchange(0, std::memory_order_relaxed),
+                       C::bind_drains.exchange(0, std::memory_order_relaxed),
+                       C::bind_drains_blocked.exchange(0, std::memory_order_relaxed),
+                       C::bind_outside.exchange(0, std::memory_order_relaxed),
+                       C::bind_guest_writes.exchange(0, std::memory_order_relaxed));
         if (s.gpu_exec_column) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}",
                            double(d(&Counters::gpu_exec_ns)) / 1e6);

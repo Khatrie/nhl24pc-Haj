@@ -236,6 +236,7 @@ void Scheduler::ReadGpuTimestamps(u64 completed_tick) {
 }
 
 void Scheduler::CommandBufferHook(const std::source_location& loc) const {
+    Diag::NoteOwnedAccess(loc);
     if (drain_stats_enabled) {
         NoteCommandBufferUse(loc);
     }

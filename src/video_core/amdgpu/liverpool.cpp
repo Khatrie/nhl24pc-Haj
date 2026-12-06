@@ -160,7 +160,10 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
-        callback();
+        {
+            const Diag::BindScope scope;
+            callback();
+        }
         ++packets_processed;
     }
 }
@@ -885,6 +888,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                                sizeof(u64));
                     mem_semaphore->Signal();
                 } else {
+                    Diag::NoteBindDrain([&] { return !mem_semaphore->Signaled(); });
                     SpinDiag diag{};
                     while (!mem_semaphore->Signaled()) {
                         if (diag.Tick()) {
@@ -927,6 +931,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
                 // will write to the label when presentation is finished. So if
@@ -994,6 +999,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::CondExec: {
                 const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
+                Diag::NoteBindDrain();
                 if (cond_exec->command.Value() != 0) {
                     LOG_WARNING(Render, "IT_COND_EXEC used a reserved command");
                 }
@@ -1252,6 +1258,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                                            sizeof(u64));
                 mem_semaphore->Signal();
             } else {
+                Diag::NoteBindDrain([&] { return !mem_semaphore->Signaled(); });
                 SpinDiag diag{};
                 while (!mem_semaphore->Signaled()) {
                     if (diag.Tick()) {
@@ -1272,6 +1279,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+            Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             SpinDiag diag{};
             while (!wait_reg_mem->Test(regs.reg_array)) {

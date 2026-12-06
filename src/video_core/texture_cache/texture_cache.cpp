@@ -2545,6 +2545,7 @@ void TextureCache::TexMemoReport() {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+    Diag::NoteOwnedAccess();
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 

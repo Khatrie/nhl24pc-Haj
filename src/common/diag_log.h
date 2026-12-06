@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -71,6 +72,12 @@ inline std::atomic<bool> enabled{false};
 inline std::atomic<u32> ab_arm{0}; ///< CP60-10 M1: in-run A/B arm, see NHLPORT_AB_PERIOD
 inline std::atomic<u64> packet_resolve_tsc{0}; ///< CP60-10 step 1: TSC ticks resolving draw packets
 inline std::atomic<u64> packet_draw_tsc{0};    ///< CP60-10 step 1: TSC ticks in packet-mode draws
+inline std::atomic<bool> bind_ops_check{false}; ///< CP60-10 step 3: NHLPORT_BIND_OPS=1
+inline std::atomic<u64> bind_ops{0};         ///< owned-state operations outside draws/dispatches
+inline std::atomic<u64> bind_drains{0};      ///< points where a bind thread would be drained
+inline std::atomic<u64> bind_drains_blocked{0}; ///< of those, waits not already satisfied
+inline std::atomic<u64> bind_outside{0};     ///< owned-state accesses outside any bind scope
+inline std::atomic<u64> bind_guest_writes{0}; ///< guest memory writes by the command processor
 inline std::atomic<u64> guest_gfx_submits{0};   ///< Liverpool::SubmitGfx (game command buffers)
 inline std::atomic<u64> guest_asc_submits{0};   ///< Liverpool::SubmitAsc (compute queues)
 inline std::atomic<u64> render_passes{0};       ///< Rasterizer::BeginRendering calls
@@ -282,6 +289,76 @@ inline SwitchMode ReadSwitch(const char* env) {
 
 inline bool AbArmOn() {
     return C::ab_arm.load(std::memory_order_relaxed) != 0;
+}
+
+/// CP60-10 step 3 (RENDERER_PARALLEL_PREPARE.md): code on the GPU command thread that touches
+/// state a bind thread would own (caches, tracker, barriers, recording) runs inside a BindScope.
+/// With NHLPORT_BIND_OPS=1, an owned access outside every scope is counted and its first
+/// location per call site is logged.
+inline thread_local u32 bind_scope_depth = 0;
+inline thread_local bool bind_check_thread = false;
+
+enum class BindKind : u8 { Bind, Op };
+
+class BindScope {
+public:
+    explicit BindScope(BindKind kind = BindKind::Op) {
+        if (bind_scope_depth++ == 0 && kind == BindKind::Op && bind_check_thread &&
+            C::bind_ops_check.load(std::memory_order_relaxed)) [[unlikely]] {
+            C::bind_ops.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    ~BindScope() {
+        --bind_scope_depth;
+    }
+    BindScope(const BindScope&) = delete;
+    BindScope& operator=(const BindScope&) = delete;
+};
+
+/// Marks work that a prepare thread would do: owned accesses inside it count as outside.
+class PrepareScope {
+public:
+    PrepareScope() : saved{bind_scope_depth} {
+        bind_scope_depth = 0;
+    }
+    ~PrepareScope() {
+        bind_scope_depth = saved;
+    }
+    PrepareScope(const PrepareScope&) = delete;
+    PrepareScope& operator=(const PrepareScope&) = delete;
+
+private:
+    u32 saved;
+};
+
+void RecordOwnedOutside(const std::source_location& loc);
+
+inline void NoteOwnedAccess(
+    const std::source_location& loc = std::source_location::current()) {
+    if (bind_scope_depth == 0 && bind_check_thread &&
+        C::bind_ops_check.load(std::memory_order_relaxed)) [[unlikely]] {
+        RecordOwnedOutside(loc);
+    }
+}
+
+template <typename Blocked>
+inline void NoteBindDrain(Blocked&& blocked) {
+    if (bind_check_thread && C::bind_ops_check.load(std::memory_order_relaxed)) [[unlikely]] {
+        C::bind_drains.fetch_add(1, std::memory_order_relaxed);
+        if (blocked()) {
+            C::bind_drains_blocked.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+inline void NoteBindDrain() {
+    NoteBindDrain([] { return false; });
+}
+
+inline void NoteGuestWrite() {
+    if (bind_check_thread && C::bind_ops_check.load(std::memory_order_relaxed)) [[unlikely]] {
+        C::bind_guest_writes.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 /// Opens the files and starts the sampler thread. Needs the user directory (log path).

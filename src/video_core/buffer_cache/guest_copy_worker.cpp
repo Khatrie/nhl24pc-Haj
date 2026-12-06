@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "common/assert.h"
+#include "common/diag_log.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "core/memory.h"
@@ -136,6 +137,7 @@ void GuestCopyWorker::Drain() {
 }
 
 void GuestCopyWorker::BeforeGuestWrite(VAddr addr, u64 size) {
+    Diag::NoteGuestWrite();
     if (batching_worker == this) {
         Publish(pending_end);
     }

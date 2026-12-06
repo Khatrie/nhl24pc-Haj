@@ -480,7 +480,10 @@ bool Rasterizer::SameResources(const Pipeline* pipeline, const ResourcePacket& a
 }
 
 const AmdGpu::ComputeProgram& Rasterizer::ResolveDispatch(const ComputePipeline* pipeline) {
-    ResolveResources(pipeline, resource_packet);
+    {
+        const Diag::PrepareScope prepare;
+        ResolveResources(pipeline, resource_packet);
+    }
     const auto& live = liverpool->GetCsRegs();
     if (!DrawPacketActive()) {
         bind_cs = &live;
@@ -605,6 +608,7 @@ void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
     Diag::DrawPhaseTimer phases;
     const bool resolve_ahead = DrawPacketActive();
     const bool split_timing = resolve_ahead && Diag::Enabled();
@@ -638,6 +642,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     packet.pipeline = pipeline;
     packet.is_indexed = is_indexed;
     if (resolve_ahead) {
+        const Diag::PrepareScope prepare;
         ResolveDrawPacket(regs, index_offset, packet);
         ResolveResources(pipeline, resource_packet);
         if (split_timing) {
@@ -725,6 +730,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
     Diag::DrawPhaseTimer phases;
     const bool resolve_ahead = DrawPacketActive();
     const bool split_timing = resolve_ahead && Diag::Enabled();
@@ -762,6 +768,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     packet.pipeline = pipeline;
     packet.is_indexed = is_indexed;
     if (resolve_ahead) {
+        const Diag::PrepareScope prepare;
         ResolveDrawPacket(regs, 0, packet);
         ResolveResources(pipeline, resource_packet);
         if (split_timing) {
@@ -875,6 +882,7 @@ void Rasterizer::DispatchDirect() {
         VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
     }
     RENDERER_TRACE;
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
     Diag::DrawPhaseTimer phases;
     struct MarkOnExit {
         Diag::DrawPhaseTimer& timer;
@@ -934,6 +942,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         VideoCore::Perf::dispatches.fetch_add(1, std::memory_order_relaxed);
     }
     RENDERER_TRACE;
+    const Diag::BindScope bind_scope{Diag::BindKind::Bind};
     Diag::DrawPhaseTimer phases;
     struct MarkOnExit {
         Diag::DrawPhaseTimer& timer;
@@ -996,6 +1005,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 }
 
 u64 Rasterizer::Flush() {
+    const Diag::BindScope scope;
     const u64 current_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
@@ -1003,10 +1013,13 @@ u64 Rasterizer::Flush() {
 }
 
 void Rasterizer::Finish() {
+    const Diag::BindScope scope;
+    Diag::NoteBindDrain([] { return true; });
     scheduler.Finish();
 }
 
 void Rasterizer::OnSubmit() {
+    const Diag::BindScope scope;
     // nhlport (T1-03): sampler GC below destroys samplers immediately; queued packets may use them.
     scheduler.DrainCommandStream();
     pipeline_cache.TickDriverCacheSave();
@@ -1018,7 +1031,13 @@ void Rasterizer::OnSubmit() {
     page_manager.LogProtectStatsIfDue();
 }
 
+void Rasterizer::ResolvePendingReadbacks(VAddr addr, u64 size) {
+    const Diag::BindScope scope;
+    buffer_cache.ResolvePendingReadbacks(addr, size, true);
+}
+
 void Rasterizer::OnFence() {
+    const Diag::BindScope scope;
     texture_cache.ProcessDownloadImages();
 }
 
@@ -2241,6 +2260,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
+    const Diag::BindScope scope;
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
@@ -2272,6 +2292,7 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
+    const Diag::BindScope scope;
     // nhlport: WRITE_DATA (fences, counters) used to be a plain store through the protected
     // guest view. NHL 24 keeps those labels in pages that also hold GPU-written buffers, so each
     // store faulted and forced a full GPU drain to read the page back (1.7-3 per frame). Write
@@ -2293,6 +2314,7 @@ void Rasterizer::InlineData(VAddr address, const void* data, u32 num_bytes) {
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    const Diag::BindScope scope;
     if ((dst_gds || src_gds) && VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         VideoCore::Perf::DrawLog(fmt::format("gds-copy f{} {} {:#x} -> {} {:#x} size {}",
                                              VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed),
@@ -2332,6 +2354,7 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
 }
 
 u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
+    const Diag::BindScope scope;
     auto* gds_buf = buffer_cache.GetGdsBuffer();
     u32 value;
     std::memcpy(&value, gds_buf->mapped_data.data() + gds_offset, sizeof(u32));
@@ -2339,6 +2362,7 @@ u32 Rasterizer::ReadDataFromGds(u32 gds_offset) {
 }
 
 bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
+    Diag::NoteOwnedAccess();
     if (!IsMapped(addr, size)) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
@@ -2740,6 +2764,7 @@ void Rasterizer::ScopeMarkerBegin(const std::string_view& str, bool from_guest) 
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),
@@ -2751,6 +2776,7 @@ void Rasterizer::ScopeMarkerEnd(bool from_guest) {
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.endDebugUtilsLabelEXT();
 }
@@ -2760,6 +2786,7 @@ void Rasterizer::ScopedMarkerInsert(const std::string_view& str, bool from_guest
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),
@@ -2772,6 +2799,7 @@ void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 
         (!from_guest && !EmulatorSettings.IsVkHostMarkersEnabled())) {
         return;
     }
+    const Diag::BindScope scope;
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.insertDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
         .pLabelName = str.data(),
