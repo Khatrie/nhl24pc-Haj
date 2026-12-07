@@ -97,10 +97,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                      draw_packet_verify ? "on" : "off", draw_packet_ab ? "on" : "off");
         }
     }
-    // nhlport (CP60-10 step 4): bind work on shadPS4:GpuBind, off unless NHLPORT_BIND_THREAD=1
-    // (or "ab" to follow the in-run A/B arm). It needs the draw packet, which it turns on.
+    // nhlport (CP60-11): bind work on shadPS4:GpuBind unless NHLPORT_BIND_THREAD=0 ("ab" follows
+    // the in-run A/B arm). It needs the draw packet, which it turns on.
     {
-        const auto mode = Diag::ReadSwitch("NHLPORT_BIND_THREAD");
+        const auto mode = Diag::ReadSwitch("NHLPORT_BIND_THREAD", Diag::SwitchMode::On);
         bind_thread_enabled = mode != Diag::SwitchMode::Off;
         bind_thread_ab = mode == Diag::SwitchMode::Ab;
         if (bind_thread_enabled) {
@@ -110,7 +110,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             };
             bind_thread_check = env_is("NHLPORT_BIND_THREAD_VERIFY", "1");
             bind_wait_all = env_is("NHLPORT_BIND_THREAD_WAITS", "all");
-            bind_read_strict = !env_is("NHLPORT_BIND_THREAD_READS", "relaxed");
+            bind_read_strict = env_is("NHLPORT_BIND_THREAD_READS", "strict");
             draw_packet_enabled = true;
             draw_packet_ab = false;
             draw_packet_verify = false;

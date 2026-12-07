@@ -289,10 +289,10 @@ inline bool Enabled() {
 /// arm 0, on in arm 1. Each switch reads the arm at a point where flipping is safe.
 enum class SwitchMode : u8 { Off, On, Ab };
 
-inline SwitchMode ReadSwitch(const char* env) {
+inline SwitchMode ReadSwitch(const char* env, SwitchMode unset = SwitchMode::Off) {
     const char* v = std::getenv(env);
     if (!v || !*v) {
-        return SwitchMode::Off;
+        return unset;
     }
     if ((v[0] == 'a' || v[0] == 'A') && (v[1] == 'b' || v[1] == 'B')) {
         return SwitchMode::Ab;
