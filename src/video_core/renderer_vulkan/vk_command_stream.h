@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 
 #include "common/types.h"
@@ -84,6 +85,9 @@ public:
         PipelineBarrier2,
         Dispatch,
         DispatchIndirect,
+        CopyBuffer,
+        UpdateBuffer,
+        FillBuffer,
         Count,
     };
 
@@ -165,6 +169,10 @@ public:
         void pipelineBarrier2(const vk::DependencyInfo& dependency_info);
         void dispatch(u32 group_count_x, u32 group_count_y, u32 group_count_z);
         void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset);
+        void copyBuffer(vk::Buffer src, vk::Buffer dst, std::span<const vk::BufferCopy> regions);
+        void updateBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
+                          const void* data);
+        void fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size, u32 data);
 
     private:
         template <typename F, typename... Args>

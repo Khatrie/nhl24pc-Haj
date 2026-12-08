@@ -124,7 +124,12 @@ void Runtime::TickFrame() {
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
-    scheduler.EndRendering();
+    auto* writer = scheduler.CopyWriter();
+    if (writer) {
+        scheduler.EndRendering(*writer);
+    } else {
+        scheduler.EndRendering();
+    }
 
     bool needs_flush{};
     for (const auto& copy : copies) {
@@ -132,11 +137,15 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         needs_flush |= IsBufferAccessed(dst, copy.dstOffset, copy.size, true);
     }
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(writer);
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+    if (writer) {
+        writer->copyBuffer(src->Handle(), dst->Handle(), copies);
+        scheduler.PublishStream();
+    } else {
+        scheduler.CommandBuffer().copyBuffer(src->Handle(), dst->Handle(), copies);
+    }
 
     for (const auto& copy : copies) {
         AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
@@ -147,42 +156,50 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
 }
 
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
-    scheduler.EndRendering();
-
-    if (IsBufferAccessed(dst, offset, size, true)) {
-        FlushBarriers();
+    auto* writer = scheduler.CopyWriter();
+    if (writer) {
+        scheduler.EndRendering(*writer);
+    } else {
+        scheduler.EndRendering();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
+    if (IsBufferAccessed(dst, offset, size, true)) {
+        FlushBarriers(writer);
+    }
+
+    if (writer) {
+        writer->fillBuffer(dst->Handle(), offset, size, value);
+        scheduler.PublishStream();
+    } else {
+        scheduler.CommandBuffer().fillBuffer(dst->Handle(), offset, size, value);
+    }
 
     AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eClear,
                  vk::AccessFlagBits2::eTransferWrite);
 }
 
 void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
-    scheduler.EndRendering();
-
-    if (IsBufferAccessed(dst, offset, sizeof(value), true)) {
-        FlushBarriers();
-    }
-
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
-
-    AccessBuffer(dst, offset, sizeof(value), vk::PipelineStageFlagBits2::eCopy,
-                 vk::AccessFlagBits2::eTransferWrite);
+    InlineData(dst, offset, &value, sizeof(value));
 }
 
 void Runtime::InlineData(const VideoCore::Buffer* dst, u64 offset, const void* data, u32 size) {
-    scheduler.EndRendering();
-
-    if (IsBufferAccessed(dst, offset, size, true)) {
-        FlushBarriers();
+    auto* writer = scheduler.CopyWriter();
+    if (writer) {
+        scheduler.EndRendering(*writer);
+    } else {
+        scheduler.EndRendering();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.updateBuffer(dst->Handle(), offset, size, data);
+    if (IsBufferAccessed(dst, offset, size, true)) {
+        FlushBarriers(writer);
+    }
+
+    if (writer) {
+        writer->updateBuffer(dst->Handle(), offset, size, data);
+        scheduler.PublishStream();
+    } else {
+        scheduler.CommandBuffer().updateBuffer(dst->Handle(), offset, size, data);
+    }
 
     AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferWrite);

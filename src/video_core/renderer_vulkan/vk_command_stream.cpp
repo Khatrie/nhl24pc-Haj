@@ -1029,4 +1029,53 @@ void CommandStream::Writer::dispatchIndirect(vk::Buffer buffer, vk::DeviceSize o
     Call<F>(PacketType::DispatchIndirect, buffer, offset);
 }
 
+void CommandStream::Writer::copyBuffer(vk::Buffer src, vk::Buffer dst,
+                                       std::span<const vk::BufferCopy> regions) {
+    struct alignas(8) Payload {
+        vk::Buffer src;
+        vk::Buffer dst;
+        u32 num_regions;
+    };
+    const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* data) {
+        const auto& p = *PayloadAt<Payload>(data, 0);
+        cmdbuf.copyBuffer(p.src, p.dst, p.num_regions,
+                          PayloadAt<vk::BufferCopy>(data, ArrayBytes(1, sizeof(Payload))));
+    };
+    std::byte* data =
+        stream.Reserve(PacketType::CopyBuffer, fn,
+                       ArrayBytes(1, sizeof(Payload)) +
+                           ArrayBytes(regions.size(), sizeof(vk::BufferCopy)));
+    size_t offset = 0;
+    const Payload payload{src, dst, static_cast<u32>(regions.size())};
+    CopyArray(data, offset, &payload, 1);
+    CopyArray(data, offset, regions.data(), regions.size());
+}
+
+void CommandStream::Writer::updateBuffer(vk::Buffer dst, vk::DeviceSize offset,
+                                         vk::DeviceSize size, const void* data) {
+    struct alignas(8) Payload {
+        vk::Buffer dst;
+        vk::DeviceSize offset;
+        vk::DeviceSize size;
+    };
+    const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* packet) {
+        const auto& p = *PayloadAt<Payload>(packet, 0);
+        cmdbuf.updateBuffer(p.dst, p.offset, p.size, packet + sizeof(Payload));
+    };
+    std::byte* packet = stream.Reserve(PacketType::UpdateBuffer, fn, sizeof(Payload) + size);
+    new (packet) Payload{dst, offset, size};
+    std::memcpy(packet + sizeof(Payload), data, size);
+}
+
+void CommandStream::Writer::fillBuffer(vk::Buffer dst, vk::DeviceSize offset, vk::DeviceSize size,
+                                       u32 data) {
+    struct F {
+        void operator()(vk::CommandBuffer c, vk::Buffer b, vk::DeviceSize o, vk::DeviceSize s,
+                        u32 v) {
+            c.fillBuffer(b, o, s, v);
+        }
+    };
+    Call<F>(PacketType::FillBuffer, dst, offset, size, data);
+}
+
 } // namespace Vulkan

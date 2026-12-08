@@ -459,6 +459,17 @@ public:
         return &stream->GetWriter();
     }
 
+    /// nhlport (CP60-14): the sink for the buffer copies, updates and fills of Runtime
+    /// (NHLPORT_T1_STREAM_COPIES, on by default; =0 restores, "ab" follows the in-run A/B
+    /// arm), with the same producer and command-buffer rules as OpWriter().
+    CommandStream::Writer* CopyWriter() const {
+        if (!stream || !(stream_copies_ab ? Diag::AbArmOn() : stream_copies) ||
+            !stream->IsProducer()) {
+            return nullptr;
+        }
+        return &stream->GetWriter();
+    }
+
     /// nhlport (T1-03): waits until the recorder has recorded everything queued (no-op when off).
     void DrainCommandStream() {
         if (stream) {
@@ -564,6 +575,8 @@ private:
     std::unique_ptr<CommandStream> stream;
     bool stream_ops{};
     bool stream_ops_ab{};
+    bool stream_copies{};
+    bool stream_copies_ab{};
     std::unique_ptr<GpuTimestamps> gpu_ts;
     DynamicState dynamic_state;
     SessionFunc on_session{};
