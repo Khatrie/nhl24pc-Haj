@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <source_location>
+
 #include "common/interval_set.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -78,7 +80,8 @@ public:
 
     /// nhlport (CP60-12): a non-null writer records the rendering end and the barrier into the
     /// recorder stream; only for callers that hold no command buffer of their own.
-    void FlushBarriers(CommandStream::Writer* writer = nullptr);
+    void FlushBarriers(CommandStream::Writer* writer = nullptr,
+                       std::source_location loc = std::source_location::current());
 
     /// nhlport (NHLPORT_OPT_STREAM_UNTRACKED): read-only accesses to this buffer are not tracked.
     /// Only valid for a buffer the GPU never writes where it is read (the stream buffer: draws read

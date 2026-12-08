@@ -385,7 +385,7 @@ public:
     void BeginRendering(const RenderState& new_state);
 
     /// Ends current rendering scope.
-    void EndRendering();
+    void EndRendering(std::source_location loc = std::source_location::current());
 
     /// nhlport (T1-03): the same, recorded into a command sink (vk::CommandBuffer or
     /// CommandStream::Writer).

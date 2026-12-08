@@ -818,7 +818,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers(CommandStream::Writer* writer) {
+void Runtime::FlushBarriers(CommandStream::Writer* writer, std::source_location loc) {
     vk::DependencyInfo dep_info{};
 
     if (memory_barrier.srcStageMask) {
@@ -837,7 +837,7 @@ void Runtime::FlushBarriers(CommandStream::Writer* writer) {
     if (writer) {
         scheduler.EndRendering(*writer);
     } else {
-        scheduler.EndRendering();
+        scheduler.EndRendering(loc);
     }
     // nhlport (from the Be a Pro fork, R8): a depth attachment that is also sampled still does its
     // attachment store at EndRendering, after resource binding may have recorded ShaderRead only.
@@ -864,7 +864,7 @@ void Runtime::FlushBarriers(CommandStream::Writer* writer) {
     if (writer) {
         writer->pipelineBarrier2(dep_info);
     } else {
-        scheduler.CommandBuffer().pipelineBarrier2(dep_info);
+        scheduler.CommandBuffer(loc).pipelineBarrier2(dep_info);
     }
 
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;

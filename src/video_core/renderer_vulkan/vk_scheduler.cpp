@@ -316,11 +316,11 @@ void Scheduler::BeginRendering(Cmd& cmdbuf, const RenderState& new_state) {
     cmdbuf.beginRendering(rendering_info);
 }
 
-void Scheduler::EndRendering() {
+void Scheduler::EndRendering(std::source_location loc) {
     if (!is_rendering) {
         return;
     }
-    auto cmdbuf = CommandBuffer();
+    auto cmdbuf = CommandBuffer(loc);
     EndRendering(cmdbuf);
 }
 
