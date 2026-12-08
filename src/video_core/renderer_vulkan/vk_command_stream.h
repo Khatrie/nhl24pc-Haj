@@ -81,6 +81,9 @@ public:
         DrawIndexedIndirect,
         DrawIndirectCount,
         DrawIndexedIndirectCount,
+        PipelineBarrier2,
+        Dispatch,
+        DispatchIndirect,
         Count,
     };
 
@@ -159,6 +162,10 @@ public:
                                       vk::Buffer count_buffer, vk::DeviceSize count_offset,
                                       u32 max_draw_count, u32 stride);
 
+        void pipelineBarrier2(const vk::DependencyInfo& dependency_info);
+        void dispatch(u32 group_count_x, u32 group_count_y, u32 group_count_z);
+        void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset);
+
     private:
         template <typename F, typename... Args>
         void Call(PacketType type, Args... args);
@@ -197,6 +204,11 @@ public:
     /// The next EndTail's thread becomes the producer (CP60-10 bind thread handover).
     void ResetProducer() {
         producer_thread = {};
+    }
+
+    /// True on the thread that streams draw tails, once it has streamed one.
+    bool IsProducer() const {
+        return producer_thread == std::this_thread::get_id();
     }
 
 private:

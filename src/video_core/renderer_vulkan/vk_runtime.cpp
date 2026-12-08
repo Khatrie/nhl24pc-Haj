@@ -818,7 +818,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(CommandStream::Writer* writer) {
     vk::DependencyInfo dep_info{};
 
     if (memory_barrier.srcStageMask) {
@@ -834,8 +834,11 @@ void Runtime::FlushBarriers() {
         return;
     }
 
-    scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
+    if (writer) {
+        scheduler.EndRendering(*writer);
+    } else {
+        scheduler.EndRendering();
+    }
     // nhlport (from the Be a Pro fork, R8): a depth attachment that is also sampled still does its
     // attachment store at EndRendering, after resource binding may have recorded ShaderRead only.
     // Include that store in the source scope of the transitions (Vulkan validation:
@@ -858,7 +861,11 @@ void Runtime::FlushBarriers() {
                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
         }
     }
-    cmdbuf.pipelineBarrier2(dep_info);
+    if (writer) {
+        writer->pipelineBarrier2(dep_info);
+    } else {
+        scheduler.CommandBuffer().pipelineBarrier2(dep_info);
+    }
 
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;

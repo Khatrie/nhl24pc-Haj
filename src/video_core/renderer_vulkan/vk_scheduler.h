@@ -10,6 +10,7 @@
 #include <source_location>
 #include <string_view>
 
+#include "common/diag_log.h"
 #include "common/interval_set.h"
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
@@ -447,11 +448,26 @@ public:
         return stream ? &stream->GetWriter() : nullptr;
     }
 
+    /// nhlport (CP60-12): the sink for the barriers and dispatches of the bind steps with
+    /// NHLPORT_T1_STREAM_OPS=1 ("ab" follows the in-run A/B arm), on the tail's producer thread;
+    /// nullptr when they go to CommandBuffer(), which drains the stream. Callers must not hold a
+    /// command buffer from CommandBuffer() across a streamed call.
+    CommandStream::Writer* OpWriter() const {
+        if (!stream || !(stream_ops_ab ? Diag::AbArmOn() : stream_ops) || !stream->IsProducer()) {
+            return nullptr;
+        }
+        return &stream->GetWriter();
+    }
+
     /// nhlport (T1-03): waits until the recorder has recorded everything queued (no-op when off).
     void DrainCommandStream() {
         if (stream) {
             stream->Drain(DrainReason::Submit);
         }
+    }
+
+    void PublishStream() {
+        stream->Publish();
     }
 
     /// nhlport (T1-03): ends a streamed draw tail (publish and metrics).
@@ -546,6 +562,8 @@ private:
     CommandPool command_pool;
     // nhlport (T1-03): declared after command_pool so the recorder stops before the pool goes.
     std::unique_ptr<CommandStream> stream;
+    bool stream_ops{};
+    bool stream_ops_ab{};
     std::unique_ptr<GpuTimestamps> gpu_ts;
     DynamicState dynamic_state;
     SessionFunc on_session{};

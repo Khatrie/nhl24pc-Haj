@@ -6,6 +6,7 @@
 #include "common/interval_set.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/types.h"
@@ -75,7 +76,9 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
-    void FlushBarriers();
+    /// nhlport (CP60-12): a non-null writer records the rendering end and the barrier into the
+    /// recorder stream; only for callers that hold no command buffer of their own.
+    void FlushBarriers(CommandStream::Writer* writer = nullptr);
 
     /// nhlport (NHLPORT_OPT_STREAM_UNTRACKED): read-only accesses to this buffer are not tracked.
     /// Only valid for a buffer the GPU never writes where it is read (the stream buffer: draws read
@@ -119,7 +122,8 @@ private:
     // are live), handles are scanned in a dense array, ranges are merged in place (AddMerge),
     // and an access inside the last range added to that list skips the list. Only the command
     // thread touches this; nothing outside Runtime holds pointers into it, and no recorder
-    // packet refers to it (FlushBarriers records through CommandBuffer(), which drains).
+    // packet refers to it (FlushBarriers records through CommandBuffer(), which drains, or copies
+    // the barriers into a recorder packet).
     static constexpr u8 BARRIER_FAST_OFF = 0;
     static constexpr u8 BARRIER_FAST_ON = 1;
     static constexpr u8 BARRIER_FAST_VERIFY = 2; ///< both trackers; the old one decides.

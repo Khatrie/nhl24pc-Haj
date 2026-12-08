@@ -961,4 +961,60 @@ void CommandStream::Writer::drawIndexedIndirectCount(vk::Buffer buffer, vk::Devi
             max_draw_count, stride);
 }
 
+void CommandStream::Writer::pipelineBarrier2(const vk::DependencyInfo& dependency_info) {
+    ASSERT_MSG(dependency_info.pNext == nullptr, "T1 recorder: DependencyInfo with pNext");
+    const u32 num_memory = dependency_info.memoryBarrierCount;
+    const u32 num_buffers = dependency_info.bufferMemoryBarrierCount;
+    const u32 num_images = dependency_info.imageMemoryBarrierCount;
+    for (u32 i = 0; i < num_memory; ++i) {
+        ASSERT_MSG(dependency_info.pMemoryBarriers[i].pNext == nullptr,
+                   "T1 recorder: memory barrier with pNext");
+    }
+    for (u32 i = 0; i < num_buffers; ++i) {
+        ASSERT_MSG(dependency_info.pBufferMemoryBarriers[i].pNext == nullptr,
+                   "T1 recorder: buffer barrier with pNext");
+    }
+    for (u32 i = 0; i < num_images; ++i) {
+        ASSERT_MSG(dependency_info.pImageMemoryBarriers[i].pNext == nullptr,
+                   "T1 recorder: image barrier with pNext");
+    }
+    const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* data) {
+        cmdbuf.pipelineBarrier2(*PayloadAt<vk::DependencyInfo>(data, 0));
+    };
+    std::byte* data = stream.Reserve(
+        PacketType::PipelineBarrier2, fn,
+        ArrayBytes(1, sizeof(vk::DependencyInfo)) +
+            ArrayBytes(num_memory, sizeof(vk::MemoryBarrier2)) +
+            ArrayBytes(num_buffers, sizeof(vk::BufferMemoryBarrier2)) +
+            ArrayBytes(num_images, sizeof(vk::ImageMemoryBarrier2)));
+    size_t offset = 0;
+    auto* info = CopyArray(data, offset, &dependency_info, 1);
+    info->pMemoryBarriers =
+        num_memory ? CopyArray(data, offset, dependency_info.pMemoryBarriers, num_memory) : nullptr;
+    info->pBufferMemoryBarriers =
+        num_buffers ? CopyArray(data, offset, dependency_info.pBufferMemoryBarriers, num_buffers)
+                    : nullptr;
+    info->pImageMemoryBarriers =
+        num_images ? CopyArray(data, offset, dependency_info.pImageMemoryBarriers, num_images)
+                   : nullptr;
+}
+
+void CommandStream::Writer::dispatch(u32 group_count_x, u32 group_count_y, u32 group_count_z) {
+    struct F {
+        void operator()(vk::CommandBuffer c, u32 x, u32 y, u32 z) {
+            c.dispatch(x, y, z);
+        }
+    };
+    Call<F>(PacketType::Dispatch, group_count_x, group_count_y, group_count_z);
+}
+
+void CommandStream::Writer::dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) {
+    struct F {
+        void operator()(vk::CommandBuffer c, vk::Buffer b, vk::DeviceSize o) {
+            c.dispatchIndirect(b, o);
+        }
+    };
+    Call<F>(PacketType::DispatchIndirect, buffer, offset);
+}
+
 } // namespace Vulkan

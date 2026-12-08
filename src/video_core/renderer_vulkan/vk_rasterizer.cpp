@@ -1290,7 +1290,7 @@ void Rasterizer::BindDraw(const GraphicsPipeline* pipeline, DrawPacket& packet, 
     phases.Mark(Diag::DrawPhase::VertexIndex);
 
     if (needs_barrier) {
-        runtime.FlushBarriers();
+        runtime.FlushBarriers(scheduler.OpWriter());
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     if (!resolve_ahead) {
@@ -1380,7 +1380,7 @@ void Rasterizer::BindDrawIndirect(const GraphicsPipeline* pipeline, DrawPacket& 
     phases.Mark(Diag::DrawPhase::VertexIndex);
 
     if (needs_barrier) {
-        runtime.FlushBarriers();
+        runtime.FlushBarriers(scheduler.OpWriter());
     }
     phases.Mark(Diag::DrawPhase::Barriers);
     if (!resolve_ahead) {
@@ -1449,16 +1449,24 @@ void Rasterizer::BindDispatchDirect(const ComputePipeline* pipeline,
         return;
     }
 
+    auto* writer = scheduler.OpWriter();
     if (needs_barrier) {
-        runtime.FlushBarriers();
+        runtime.FlushBarriers(writer);
     }
 
-    scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
-
-    const auto cmdbuf = scheduler.CommandBuffer();
-    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
-    cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    if (writer) {
+        scheduler.EndRendering(*writer);
+        pipeline->BindResources(*writer, set_writes, push_data);
+        scheduler.BindPipeline(*writer, vk::PipelineBindPoint::eCompute, pipeline->Handle());
+        writer->dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        scheduler.PublishStream();
+    } else {
+        scheduler.EndRendering();
+        pipeline->BindResources(set_writes, push_data);
+        const auto cmdbuf = scheduler.CommandBuffer();
+        scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+        cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+    }
     DebugState.IncDispatch();
     VerifyDispatchPacket(pipeline);
 
@@ -1493,16 +1501,24 @@ void Rasterizer::BindDispatchIndirect(const ComputePipeline* pipeline, VAddr add
     needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
     bound_buffers.emplace_back(buffer, base, size, vk::AccessFlagBits2::eIndirectCommandRead);
 
+    auto* writer = scheduler.OpWriter();
     if (needs_barrier) {
-        runtime.FlushBarriers();
+        runtime.FlushBarriers(writer);
     }
 
-    scheduler.EndRendering();
-    pipeline->BindResources(set_writes, push_data);
-
-    const auto cmdbuf = scheduler.CommandBuffer();
-    scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
-    cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    if (writer) {
+        scheduler.EndRendering(*writer);
+        pipeline->BindResources(*writer, set_writes, push_data);
+        scheduler.BindPipeline(*writer, vk::PipelineBindPoint::eCompute, pipeline->Handle());
+        writer->dispatchIndirect(buffer->Handle(), base);
+        scheduler.PublishStream();
+    } else {
+        scheduler.EndRendering();
+        pipeline->BindResources(set_writes, push_data);
+        const auto cmdbuf = scheduler.CommandBuffer();
+        scheduler.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
+        cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    }
     DebugState.IncDispatch();
     VerifyDispatchPacket(pipeline);
 

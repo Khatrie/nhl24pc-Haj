@@ -113,8 +113,12 @@ void Scheduler::EnableCommandStream(std::string_view reason) {
     stream = std::make_unique<CommandStream>();
     stream->SetTarget(sessions.back().primary);
     command_buffer_hook = true;
+    const auto ops_mode = Diag::ReadSwitch("NHLPORT_T1_STREAM_OPS");
+    stream_ops = ops_mode == Diag::SwitchMode::On;
+    stream_ops_ab = ops_mode == Diag::SwitchMode::Ab;
     // nhlport (CP60-01): on by default, NHLPORT_T1_RECORDER=0 disables.
-    LOG_INFO(Render_Vulkan, "T1 recorder on ({})", reason);
+    LOG_INFO(Render_Vulkan, "T1 recorder on ({}), streamed ops {}", reason,
+             stream_ops ? "on" : stream_ops_ab ? "A/B" : "off");
 }
 
 void Scheduler::EnableGpuTimestamps() {
