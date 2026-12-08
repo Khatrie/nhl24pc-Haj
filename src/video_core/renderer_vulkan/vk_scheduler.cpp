@@ -113,7 +113,7 @@ void Scheduler::EnableCommandStream(std::string_view reason) {
     stream = std::make_unique<CommandStream>();
     stream->SetTarget(sessions.back().primary);
     command_buffer_hook = true;
-    const auto ops_mode = Diag::ReadSwitch("NHLPORT_T1_STREAM_OPS");
+    const auto ops_mode = Diag::ReadSwitch("NHLPORT_T1_STREAM_OPS", Diag::SwitchMode::On);
     stream_ops = ops_mode == Diag::SwitchMode::On;
     stream_ops_ab = ops_mode == Diag::SwitchMode::Ab;
     // nhlport (CP60-01): on by default, NHLPORT_T1_RECORDER=0 disables.
@@ -242,7 +242,7 @@ void Scheduler::ReadGpuTimestamps(u64 completed_tick) {
 void Scheduler::CommandBufferHook(const std::source_location& loc) const {
     Diag::NoteOwnedAccess(loc);
     if (drain_stats_enabled) {
-        NoteCommandBufferUse(loc);
+        NoteCommandBufferUse(loc, stream && stream->NeedsDrain());
     }
     if (stream) {
         stream->Drain(DrainReason::CommandBuffer);
@@ -795,29 +795,36 @@ struct DrainStats {
     u64 draws_with_drain = 0;
     u64 prepare_uses = 0;
     u64 tail_uses = 0;
+    u64 drains = 0;
     std::unordered_map<std::string, u64> sites;
+    std::unordered_map<std::string, u64> drain_sites;
 };
 DrainStats drain_stats;
 
 void ReportDrainStats() {
     auto& s = drain_stats;
-    std::vector<std::pair<std::string, u64>> top(s.sites.begin(), s.sites.end());
-    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
-    std::string sites;
-    for (size_t i = 0; i < top.size() && i < 15; ++i) {
-        sites += fmt::format("\n    {:>6.3f}/draw  {}", double(top[i].second) / double(s.draws),
-                             top[i].first);
-    }
+    const auto format_top = [&](const std::unordered_map<std::string, u64>& counts) {
+        std::vector<std::pair<std::string, u64>> top(counts.begin(), counts.end());
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::string out;
+        for (size_t i = 0; i < top.size() && i < 15; ++i) {
+            out += fmt::format("\n    {:>6.3f}/draw  {}", double(top[i].second) / double(s.draws),
+                               top[i].first);
+        }
+        return out;
+    };
     LOG_INFO(Render_Vulkan,
              "T1 drains: {} draws, {} ({:.1f}%) preceded by a prepare-side command-buffer use, "
              "{:.2f} prepare-side uses/draw, {:.2f} tail uses/draw; prepare-side sites:{}",
              s.draws, s.draws_with_drain, 100.0 * double(s.draws_with_drain) / double(s.draws),
              double(s.prepare_uses) / double(s.draws), double(s.tail_uses) / double(s.draws),
-             sites);
+             format_top(s.sites));
+    LOG_INFO(Render_Vulkan, "T1 drains: {:.3f} recorder drains/draw; draining sites:{}",
+             double(s.drains) / double(s.draws), format_top(s.drain_sites));
 }
 } // namespace
 
-void Scheduler::NoteCommandBufferUse(const std::source_location& loc) {
+void Scheduler::NoteCommandBufferUse(const std::source_location& loc, bool drains) {
     auto& s = drain_stats;
     if (s.owner != std::this_thread::get_id()) {
         return;
@@ -832,7 +839,12 @@ void Scheduler::NoteCommandBufferUse(const std::source_location& loc) {
     if (const auto pos = file.find("src"); pos != std::string_view::npos) {
         file.remove_prefix(pos + 4);
     }
-    ++s.sites[fmt::format("{}:{} ({})", file, loc.line(), loc.function_name())];
+    auto site = fmt::format("{}:{} ({})", file, loc.line(), loc.function_name());
+    if (drains) {
+        ++s.drains;
+        ++s.drain_sites[site];
+    }
+    ++s.sites[std::move(site)];
 }
 
 void Scheduler::NoteRecordTail(bool in_tail) {

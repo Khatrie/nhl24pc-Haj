@@ -448,10 +448,10 @@ public:
         return stream ? &stream->GetWriter() : nullptr;
     }
 
-    /// nhlport (CP60-12): the sink for the barriers and dispatches of the bind steps with
-    /// NHLPORT_T1_STREAM_OPS=1 ("ab" follows the in-run A/B arm), on the tail's producer thread;
-    /// nullptr when they go to CommandBuffer(), which drains the stream. Callers must not hold a
-    /// command buffer from CommandBuffer() across a streamed call.
+    /// nhlport (CP60-12/13): the sink for the barriers and dispatches of the bind steps (on by
+    /// default; NHLPORT_T1_STREAM_OPS=0 restores, "ab" follows the in-run A/B arm), on the tail's
+    /// producer thread; nullptr when they go to CommandBuffer(), which drains the stream. Callers
+    /// must not hold a command buffer from CommandBuffer() across a streamed call.
     CommandStream::Writer* OpWriter() const {
         if (!stream || !(stream_ops_ab ? Diag::AbArmOn() : stream_ops) || !stream->IsProducer()) {
             return nullptr;
@@ -489,7 +489,7 @@ public:
     void InvalidateBoundPipelines();
 
 private:
-    static void NoteCommandBufferUse(const std::source_location& loc);
+    static void NoteCommandBufferUse(const std::source_location& loc, bool drains);
     static void NoteRecordTail(bool in_tail);
     void CommandBufferHook(const std::source_location& loc) const;
     bool drain_stats_enabled{};

@@ -195,10 +195,15 @@ public:
     /// Waits until the recorder has recorded everything written so far. Afterwards the caller
     /// owns the target command buffer until it writes the next packet.
     void Drain(DrainReason reason) {
-        if (!published_since_drain && write_pos == published_local) [[likely]] {
+        if (!NeedsDrain()) [[likely]] {
             return;
         }
         DrainSlow(reason);
+    }
+
+    /// True when Drain would wait for the recorder (producer thread only).
+    bool NeedsDrain() const {
+        return published_since_drain || write_pos != published_local;
     }
 
     /// The next EndTail's thread becomes the producer (CP60-10 bind thread handover).

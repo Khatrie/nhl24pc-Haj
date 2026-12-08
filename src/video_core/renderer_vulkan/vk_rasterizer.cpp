@@ -185,9 +185,10 @@ void Rasterizer::PublishBindItem() {
 }
 
 void Rasterizer::DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size,
-                         const void* value, u32 value_size) {
+                         const void* value, u32 value_size, std::source_location site) {
     auto& item = AcquireBindItem(BindItem::Kind::Op);
     item.op = std::move(op);
+    item.site = site;
     if (write_size != 0) {
         item.write_seq = ++write_seq_issued;
         const VAddr end = write_size > ~0ULL - write_addr ? ~0ULL : write_addr + write_size;
@@ -352,10 +353,23 @@ void Rasterizer::BindThreadMain(std::stop_token stop) {
     while (BindItem* item = bind_queue->Front(stop)) {
         const bool timing = Diag::Enabled();
         const u64 begin = timing ? Common::FencedRDTSC() : 0;
+        const auto start = timing ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+        const auto kind = item->kind;
+        const auto site = item->site;
         ExecuteBindItem(*item);
         if (timing) {
             Diag::C::bt_busy_tsc.fetch_add(Common::FencedRDTSC() - begin,
                                            std::memory_order_relaxed);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+            if (ms >= 250 && bind_slow_items++ < 64) {
+                const bool op = kind == BindItem::Kind::Op;
+                LOG_WARNING(Render_Vulkan, "CP60-10 bind thread: item kind {} took {} ms ({}:{})",
+                            static_cast<int>(kind), ms, op ? site.file_name() : "-",
+                            op ? site.line() : 0);
+            }
         }
         bind_queue->Pop();
     }

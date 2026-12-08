@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <thread>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -122,10 +123,11 @@ public:
     /// now, value repeats with a period of value_size over the range.
     template <typename F>
     void RunOrdered(F&& f, VAddr write_addr = 0, u64 write_size = 0, const void* value = nullptr,
-                    u32 value_size = 0) {
+                    u32 value_size = 0,
+                    std::source_location site = std::source_location::current()) {
         if (OnBindPrepare()) {
             DeferOp(Common::UniqueFunction<void>{std::decay_t<F>(std::forward<F>(f))}, write_addr,
-                    write_size, value, value_size);
+                    write_size, value, value_size, site);
         } else {
             f();
         }
@@ -342,6 +344,7 @@ private:
         u32 size{};
         VAddr count_address{};
         Common::UniqueFunction<void> op;
+        std::source_location site{};
         u64 write_seq{};
         bool check_guest{};
         std::array<std::array<u32, Shader::NUM_USER_DATA_REGS>, Shader::MaxStageTypes> user_data{};
@@ -363,7 +366,8 @@ private:
         return bind_live && std::this_thread::get_id() == prepare_thread;
     }
     void DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u64 write_size,
-                 const void* value = nullptr, u32 value_size = 0);
+                 const void* value = nullptr, u32 value_size = 0,
+                 std::source_location site = std::source_location::current());
     bool ForwardDword(VAddr addr, u32& value, bool& from_pending);
     void NoteForwarded(bool from_pending);
     void NoteForwardMismatch(VAddr addr, u32 forwarded, u32 real);
@@ -599,6 +603,7 @@ private:
     u64 bind_forward_bad{};
     std::atomic<u64> bind_ib_checked{0};
     std::atomic<u64> bind_ib_bad{0};
+    u32 bind_slow_items{};
     std::unique_ptr<BindQueue<BindItem, 64>> bind_queue;
     std::jthread bind_thread;
 };
