@@ -14,7 +14,9 @@
 #include <condition_variable>
 #include <mutex>
 #include <stop_token>
+#include <string>
 #include <thread>
+#include <fmt/format.h>
 
 #include "common/types.h"
 
@@ -89,6 +91,15 @@ public:
             std::scoped_lock lk{mutex};
             producer_cv.notify_one();
         }
+    }
+
+    std::string StallReport() const {
+        return fmt::format("bind queue: published {} popped {} consumer sleeping {} producer "
+                           "sleeping {}",
+                           published.load(std::memory_order_relaxed),
+                           tail.load(std::memory_order_relaxed),
+                           consumer_sleeping.load(std::memory_order_relaxed),
+                           producer_sleeping.load(std::memory_order_relaxed));
     }
 
     u64 TakeFullWaitNs() {

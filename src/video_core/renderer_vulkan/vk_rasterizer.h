@@ -604,6 +604,11 @@ private:
     std::atomic<u64> bind_ib_checked{0};
     std::atomic<u64> bind_ib_bad{0};
     u32 bind_slow_items{};
+    u32 bind_stall_reporter{};
+    std::atomic<s64> bind_item_start_ns{0};
+    std::atomic<const char*> bind_item_file{nullptr};
+    std::atomic<u32> bind_item_line{0};
+    std::atomic<u8> bind_item_kind{0};
     std::unique_ptr<BindQueue<BindItem, 64>> bind_queue;
     std::jthread bind_thread;
 };

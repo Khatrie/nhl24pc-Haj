@@ -349,6 +349,16 @@ struct State {
     std::mutex tl_mutex;
     s64 last_complete_ns = 0;
 
+    // Stall watchdog (sampler thread).
+    bool stall_watchdog = false;
+    std::atomic<s64> last_present_ns{0};
+    s64 stall_seen_present_ns = 0;
+    u32 stall_stage = 0;
+    u32 stall_dumps = 0;
+    std::mutex stall_mutex;
+    std::vector<std::pair<u32, std::function<std::string()>>> stall_reporters;
+    u32 next_stall_reporter = 0;
+
     // Sampler thread.
     std::thread sampler;
     std::mutex sampler_mutex;
@@ -1033,6 +1043,8 @@ void WriteSummary(State& s, double interval) {
     }
 }
 
+void CheckStall(State& s);
+
 void SamplerThread() {
     Common::SetCurrentThreadName("nhlport:Diag");
     State& s = S();
@@ -1052,6 +1064,7 @@ void SamplerThread() {
         ++tick;
         FlushFrames(s);
         SampleThreads(s);
+        CheckStall(s);
         if (s.threads) {
             const double t = Seconds(s);
             std::string rows;
@@ -1504,9 +1517,115 @@ void Run(u32 hz, std::filesystem::path out_path, std::string session_id, Clock::
 }
 
 } // namespace CpSampler
+
+void DumpStall(State& s, double stalled_s) {
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
+                      fmt::format("nhl24_stall-{}.txt", s.session_id);
+    std::FILE* f = _wfopen(path.c_str(), L"ab");
+    if (!f) {
+        return;
+    }
+    const bool cp_sampler = CpSampler::thread.joinable();
+    if (!cp_sampler) {
+        CpSampler::RefreshModules();
+    }
+    std::fprintf(f, "# stall %u at %.3f s: no frame presented for %.1f s\n", s.stall_dumps,
+                 Seconds(s), stalled_s);
+    {
+        std::scoped_lock lk{s.stall_mutex};
+        for (const auto& [id, reporter] : s.stall_reporters) {
+            std::fprintf(f, "report %s\n", reporter().c_str());
+        }
+    }
+    if (cp_sampler) {
+        std::fprintf(f, "# no stacks: the command-thread sampler owns the module table\n");
+        std::fclose(f);
+        return;
+    }
+    for (const auto& m : CpSampler::modules) {
+        std::fprintf(f, "module %llx %llx %s\n", static_cast<unsigned long long>(m.base),
+                     static_cast<unsigned long long>(m.end - m.base), m.path.c_str());
+    }
+    const DWORD self = GetCurrentThreadId();
+    std::array<u64, CpSampler::MaxFrames> pcs{};
+    for (const auto& th : s.thread_samples) {
+        if (!th.alive || th.generic_name || th.tid == self ||
+            th.name.starts_with("nhlport:")) {
+            continue;
+        }
+        const HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                        THREAD_QUERY_INFORMATION,
+                                    FALSE, th.tid);
+        if (!h) {
+            continue;
+        }
+        u32 n = 0;
+        bool unknown_module = false;
+        if (SuspendThread(h) != static_cast<DWORD>(-1)) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            if (GetThreadContext(h, &ctx)) {
+                n = CpSampler::Unwind(ctx, pcs, unknown_module);
+            }
+            ResumeThread(h);
+        }
+        CloseHandle(h);
+        std::fprintf(f, "thread %u %s\nstack", th.tid, th.name.c_str());
+        for (u32 i = 0; i < n; ++i) {
+            std::fprintf(f, " %llx", static_cast<unsigned long long>(pcs[i]));
+        }
+        std::fputc('\n', f);
+    }
+    std::fclose(f);
+    WriteStamped(s, "stall",
+                 fmt::format("no frame presented for {:.1f} s; stacks in {}", stalled_s,
+                             path.filename().string()));
+}
 #endif
 
+void CheckStall(State& s) {
+    if (!s.stall_watchdog) {
+        return;
+    }
+    const s64 last = s.last_present_ns.load(std::memory_order_relaxed);
+    if (last == 0) {
+        return;
+    }
+    if (last != s.stall_seen_present_ns) {
+        s.stall_seen_present_ns = last;
+        s.stall_stage = 0;
+        return;
+    }
+    const double stalled_s = double(NowNs() - last) * 1e-9;
+    constexpr std::array<double, 2> Stages{1.5, 8.0};
+    if (s.stall_stage >= Stages.size() || stalled_s < Stages[s.stall_stage] ||
+        s.stall_dumps >= 16) {
+        return;
+    }
+    ++s.stall_stage;
+    ++s.stall_dumps;
+#ifdef _WIN32
+    DumpStall(s, stalled_s);
+#else
+    WriteStamped(s, "stall", fmt::format("no frame presented for {:.1f} s", stalled_s));
+#endif
+}
+
 } // namespace
+
+u32 AddStallReporter(std::function<std::string()> reporter) {
+    State& s = S();
+    std::scoped_lock lk{s.stall_mutex};
+    const u32 id = ++s.next_stall_reporter;
+    s.stall_reporters.emplace_back(id, std::move(reporter));
+    return id;
+}
+
+void RemoveStallReporter(u32 id) {
+    State& s = S();
+    std::scoped_lock lk{s.stall_mutex};
+    std::erase_if(s.stall_reporters, [id](const auto& r) { return r.first == id; });
+}
 
 void RegisterGpuCommandThread() {
     bind_check_thread = true;
@@ -1663,6 +1782,7 @@ void Init() {
         "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS", "NHLPORT_DRAW_PACKET",
         "NHLPORT_DRAW_PACKET_VERIFY", "NHLPORT_BIND_OPS", "NHLPORT_BIND_THREAD",
         "NHLPORT_BIND_THREAD_VERIFY", "NHLPORT_BIND_THREAD_WAITS", "NHLPORT_BIND_THREAD_READS",
+        "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -1686,6 +1806,7 @@ void Init() {
     if (s.threads) {
         std::fflush(s.threads);
     }
+    s.stall_watchdog = env_on("NHLPORT_STALL_WATCHDOG", true);
     s.initialized.store(true, std::memory_order_release);
     C::enabled.store(true, std::memory_order_release);
     s.sampler = std::thread(SamplerThread);
@@ -2147,6 +2268,7 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
     if (!C::enabled.load(std::memory_order_relaxed)) {
         return;
     }
+    s.last_present_ns.store(NowNs(), std::memory_order_relaxed);
     const Counters cur = Snapshot();
     const u64 proc_100ns = ProcessCpu100ns();
     const ProcMem pm = ProcessMemory();

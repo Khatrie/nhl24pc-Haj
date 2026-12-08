@@ -276,6 +276,7 @@ private:
     // thread (no recorder thread); NHLPORT_T1_RECORDER_SYNC=1 waits for the recorder after each tail.
     bool inline_mode = false;
     bool sync_mode = false;
+    u32 stall_reporter = 0;
 
     std::jthread recorder_thread;
 };

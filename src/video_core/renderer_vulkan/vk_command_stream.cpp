@@ -13,6 +13,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/diag_log.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
@@ -117,9 +118,20 @@ CommandStream::CommandStream()
     if (!inline_mode) {
         recorder_thread = std::jthread(std::bind_front(&CommandStream::RecorderThread, this));
     }
+    stall_reporter = Diag::AddStallReporter([this] {
+        std::unique_lock lk{mutex, std::try_to_lock};
+        if (!lk.owns_lock()) {
+            return std::string{"T1 recorder: stream mutex held"};
+        }
+        return fmt::format("T1 recorder: published {:#x} consumed {:#x} hint {:#x} recorder "
+                           "sleeping {} producer waiting {}",
+                           published, consumed, published_hint.load(std::memory_order_relaxed),
+                           recorder_sleeping, producer_waiting);
+    });
 }
 
 CommandStream::~CommandStream() {
+    Diag::RemoveStallReporter(stall_reporter);
     Drain(DrainReason::Shutdown);
     if (recorder_thread.joinable()) {
         recorder_thread.request_stop();

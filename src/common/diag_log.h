@@ -450,6 +450,13 @@ using GpuTimestampReader = void (*)(void* ctx, u64 completed_tick);
 bool SetGpuTimestampReader(GpuTimestampReader reader, void* ctx);
 
 /// Probes polled by the sampler thread / the present thread.
+/// nhlport (stall watchdog, NHLPORT_STALL_WATCHDOG, on with diagnostics; =0 disables): when
+/// no frame is presented for 1.5 s (and again at 8 s), the diag thread writes the call stack of
+/// every named thread and the lines of every reporter to log/nhl24_stall-<session>.txt.
+/// Reporters run on the diag thread and must not block.
+u32 AddStallReporter(std::function<std::string()> reporter);
+void RemoveStallReporter(u32 id);
+
 using VramProbe = std::function<std::pair<u64, u64>()>; ///< (used bytes, budget bytes)
 using GuestMemProbe = std::function<std::tuple<u64, u64, u64>()>; ///< (direct total, flexible total, flexible free)
 using WindowProbe = std::function<std::pair<u32, u32>()>;         ///< window size in pixels

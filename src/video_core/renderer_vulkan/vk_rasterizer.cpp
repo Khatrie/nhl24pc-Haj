@@ -116,6 +116,23 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             draw_packet_verify = false;
             bind_queue = std::make_unique<BindQueue<BindItem, 64>>();
             bind_thread = std::jthread([this](std::stop_token stop) { BindThreadMain(stop); });
+            bind_stall_reporter = Diag::AddStallReporter([this] {
+                const s64 start = bind_item_start_ns.load(std::memory_order_relaxed);
+                std::string item = "none";
+                if (start != 0) {
+                    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count();
+                    const char* file = bind_item_file.load(std::memory_order_relaxed);
+                    item = fmt::format("kind {} for {} ms ({}:{})",
+                                       bind_item_kind.load(std::memory_order_relaxed),
+                                       (now - start) / 1'000'000, file ? file : "-",
+                                       bind_item_line.load(std::memory_order_relaxed));
+                }
+                return fmt::format("CP60-10 bind thread: live {} item {}; {}",
+                                   bind_live.load(std::memory_order_relaxed), item,
+                                   bind_queue->StallReport());
+            });
             LOG_INFO(Render_Vulkan,
                      "CP60-10 bind thread on (A/B arm {}, verify {}, waits {}, reads {})",
                      bind_thread_ab ? "on" : "off", bind_thread_check ? "on" : "off",
@@ -138,6 +155,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() {
+    Diag::RemoveStallReporter(bind_stall_reporter);
     if (bind_thread.joinable()) {
         bind_thread.request_stop();
         bind_thread.join();
@@ -357,8 +375,19 @@ void Rasterizer::BindThreadMain(std::stop_token stop) {
                                   : std::chrono::steady_clock::time_point{};
         const auto kind = item->kind;
         const auto site = item->site;
+        if (timing) {
+            const bool op = kind == BindItem::Kind::Op;
+            bind_item_kind.store(static_cast<u8>(kind), std::memory_order_relaxed);
+            bind_item_file.store(op ? site.file_name() : nullptr, std::memory_order_relaxed);
+            bind_item_line.store(op ? site.line() : 0, std::memory_order_relaxed);
+            bind_item_start_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         start.time_since_epoch())
+                                         .count(),
+                                     std::memory_order_relaxed);
+        }
         ExecuteBindItem(*item);
         if (timing) {
+            bind_item_start_ns.store(0, std::memory_order_relaxed);
             Diag::C::bt_busy_tsc.fetch_add(Common::FencedRDTSC() - begin,
                                            std::memory_order_relaxed);
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
