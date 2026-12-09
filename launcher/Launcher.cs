@@ -578,7 +578,6 @@ namespace NhlPort
         PadAction capturing;
         ComboBox resolutionBox;
         ComboBox promptLayoutBox;
-        bool promptFontHelperWarningShown;
         string promptFontCheckedLayout;
         string promptFontCheckedFolder;
         ComboBox fpsCapBox;
@@ -2309,70 +2308,77 @@ namespace NhlPort
             string folder = Path.GetFullPath(GameFolder);
             if (layout == promptFontCheckedLayout &&
                 String.Equals(folder, promptFontCheckedFolder, StringComparison.OrdinalIgnoreCase)) return;
+            promptFontCheckedLayout = layout;
+            promptFontCheckedFolder = folder;
             string helper = Path.Combine(baseDir, "tools", "font-helper", "nhl24-font-patch.exe");
             if (!File.Exists(helper))
             {
                 string previous = Convert.ToString(LauncherValue("prompt_font_layout", "playstation"));
-                if (!promptFontHelperWarningShown && (layout != "playstation" || previous != "playstation"))
-                {
-                    MessageBox.Show(this,
-                        "The button artwork will use the selected layout. The controls reference font could not be updated because the font patch tool is missing.",
-                        "NHL24 PC", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    promptFontHelperWarningShown = true;
-                }
-                promptFontCheckedLayout = layout;
-                promptFontCheckedFolder = folder;
+                if (layout != "playstation" || previous != "playstation")
+                    ReportPromptFontProblem("the font patch tool is missing");
                 return;
             }
+            // The tool is only run when its inputs changed since the last successful run: the layout,
+            // the game folder, the patched index file or the tool itself.
+            string stamp = PromptFontStamp(layout, folder, helper);
+            if (stamp == Convert.ToString(LauncherValue("prompt_font_stamp", ""))) return;
 
-            string failure = null;
-            string unsupported = null;
-            using (var progress = new Form { Text = "Updating button prompts", Width = 420, Height = 110,
-                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
-                ControlBox = false, ShowInTaskbar = false })
-            using (var worker = new BackgroundWorker())
+            string error;
+            int exitCode;
+            try
             {
-                progress.Controls.Add(new Label { Left = 18, Top = 18, Width = 370, Height = 36,
-                    Text = "Updating the game controls reference. Please wait." });
-                worker.DoWork += delegate {
-                    var psi = new ProcessStartInfo(helper) { UseShellExecute = false, CreateNoWindow = true,
-                        WorkingDirectory = baseDir, RedirectStandardError = true,
-                        Arguments = "--game " + QuoteArgument(folder) + " --layout " + layout };
-                    using (var process = Process.Start(psi))
-                    {
-                        string error = process.StandardError.ReadToEnd();
-                        process.WaitForExit();
-                        if (process.ExitCode == 2)
-                            unsupported = String.IsNullOrWhiteSpace(error) ?
-                                "The selected game version is not supported by the font patch tool." : error.Trim();
-                        else if (process.ExitCode != 0)
-                            throw new InvalidOperationException(String.IsNullOrWhiteSpace(error) ?
-                                "The font patch tool exited with code " + process.ExitCode + "." : error.Trim());
-                    }
-                };
-                worker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e) {
-                    if (e.Error != null) failure = e.Error.Message;
-                    progress.Close();
-                };
-                progress.Shown += delegate { worker.RunWorkerAsync(); };
-                progress.ShowDialog(this);
-            }
-            if (failure != null) throw new InvalidOperationException("Could not update the controls reference. " + failure);
-            if (unsupported != null)
-            {
-                if (!promptFontHelperWarningShown)
+                var psi = new ProcessStartInfo(helper) { UseShellExecute = false, CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = baseDir, RedirectStandardError = true,
+                    Arguments = "--game " + QuoteArgument(folder) + " --layout " + layout };
+                Cursor = Cursors.WaitCursor;
+                using (var process = Process.Start(psi))
                 {
-                    MessageBox.Show(this, "The button artwork will use the selected layout, but the controls reference font was not updated. " + unsupported,
-                        "NHL24 PC", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    promptFontHelperWarningShown = true;
+                    error = process.StandardError.ReadToEnd();
+                    process.WaitForExit();
+                    exitCode = process.ExitCode;
                 }
-                promptFontCheckedLayout = layout;
-                promptFontCheckedFolder = folder;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                exitCode = -1;
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+            if (exitCode != 0)
+            {
+                ReportPromptFontProblem(String.IsNullOrWhiteSpace(error) ?
+                    (exitCode == 2 ? "this game version is not supported by the font patch tool" :
+                     "the font patch tool exited with code " + exitCode) : error.Trim());
                 return;
             }
             Launcher["prompt_font_layout"] = layout;
-            promptFontCheckedLayout = layout;
-            promptFontCheckedFolder = folder;
+            Launcher["prompt_font_stamp"] = PromptFontStamp(layout, folder, helper);
+        }
+
+        static string PromptFontStamp(string layout, string folder, string helper)
+        {
+            var toc = new FileInfo(Path.Combine(folder, "Data", "Gen4b", "globals.toc"));
+            var tool = new FileInfo(helper);
+            return String.Join("|", layout, folder.ToLowerInvariant(),
+                toc.Exists ? toc.Length + ":" + toc.LastWriteTimeUtc.Ticks : "-",
+                tool.Length + ":" + tool.LastWriteTimeUtc.Ticks);
+        }
+
+        void ReportPromptFontProblem(string reason)
+        {
+            string line = "Controls reference font not updated: " + reason;
+            if (statusLabel != null) statusLabel.Text = line;
+            try
+            {
+                string logDir = Path.Combine(baseDir, "user", "log");
+                Directory.CreateDirectory(logDir);
+                File.WriteAllText(Path.Combine(logDir, "launcher.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + line + Environment.NewLine);
+            }
+            catch (Exception) { }
         }
 
         static string QuoteArgument(string value)
