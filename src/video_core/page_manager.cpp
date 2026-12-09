@@ -102,6 +102,14 @@ struct PageManager::Impl {
     inline static Vulkan::Rasterizer* rasterizer;
     // nhlport (TR P1-C): NHLPORT_OPT_PROTECT_STATS=1 counts protection changes.
     inline static bool protect_stats = false;
+    // nhlport (CP60-15): NHLPORT_PROTECT_GAP_CAP=1 ends a protection range at a run of more than
+    // MaxProtectGapPages pages whose protection does not change ("ab" follows the A/B arm).
+    static constexpr u64 MaxProtectGapPages = 16;
+    inline static bool protect_gap_cap = false;
+    inline static bool protect_gap_cap_ab = false;
+    static bool CapProtectGaps() {
+        return protect_gap_cap_ab ? Diag::AbArmOn() : protect_gap_cap;
+    }
 
     enum class ProtectSource : u32 { Region = 0, Watchers = 1 };
     void ProtectCounted(ProtectSource source, VAddr address, size_t size,
@@ -218,6 +226,7 @@ struct PageManager::Impl {
         u64 range_begin = base_page + page_start;
         u64 range_pages = 0;
         u64 potential_pages = 0;
+        const bool cap_gaps = CapProtectGaps();
 
         const auto release_pending = [&] {
             if (range_pages > 0) {
@@ -258,6 +267,9 @@ struct PageManager::Impl {
             } else if (range_pages != 0) {
                 // If the protection did not change, extend the potential range
                 ++potential_pages;
+                if (cap_gaps && potential_pages - range_pages > MaxProtectGapPages) {
+                    release_pending();
+                }
             }
 
             // If the page must be (un)protected
@@ -651,6 +663,9 @@ PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
         Impl::protect_stats = true;
         LOG_INFO(Render, "Page protection statistics on (NHLPORT_OPT_PROTECT_STATS=1)");
     }
+    const auto gap_mode = Diag::ReadSwitch("NHLPORT_PROTECT_GAP_CAP", Diag::SwitchMode::Off);
+    Impl::protect_gap_cap = gap_mode == Diag::SwitchMode::On;
+    Impl::protect_gap_cap_ab = gap_mode == Diag::SwitchMode::Ab;
 #ifdef __linux__
     if (EmulatorSettings.IsUserfaultfdTracking()) {
         try {

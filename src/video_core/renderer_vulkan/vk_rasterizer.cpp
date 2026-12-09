@@ -111,6 +111,14 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             bind_thread_check = env_is("NHLPORT_BIND_THREAD_VERIFY", "1");
             bind_wait_all = env_is("NHLPORT_BIND_THREAD_WAITS", "all");
             bind_read_strict = env_is("NHLPORT_BIND_THREAD_READS", "strict");
+            const auto defer_mode = Diag::ReadSwitch("NHLPORT_BIND_DEFER_FAST_PATHS");
+            defer_fast_paths = defer_mode != Diag::SwitchMode::Off;
+            defer_fast_paths_ab = defer_mode == Diag::SwitchMode::Ab;
+            if (defer_fast_paths) {
+                LOG_INFO(Render_Vulkan, "CP60-16 fast-clear/resolve/depth copies deferred to the "
+                                        "bind thread (A/B arm {})",
+                         defer_fast_paths_ab ? "on" : "off");
+            }
             draw_packet_enabled = true;
             draw_packet_ab = false;
             draw_packet_verify = false;
@@ -366,6 +374,7 @@ bool Rasterizer::ClaimFaultOwnership() {
 
 void Rasterizer::BindThreadMain(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:GpuBind");
+    Diag::RegisterBindThread();
     bind_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
     Diag::bind_scope_depth = 1;
     while (BindItem* item = bind_queue->Front(stop)) {
@@ -521,19 +530,27 @@ bool Rasterizer::FilterDraw() {
     const auto& regs = liverpool->regs;
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear) {
         // Clears the render target if FCE is launched before any draws
-        RunDrained([this] { EliminateFastClear(); });
+        RunDrained([this, col_buf = regs.color_buffers[0], hint = liverpool->last_cb_extent[0]] {
+            EliminateFastClear(col_buf, hint);
+        });
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
         // TODO: check for a valid MRT1 to promote the draw to the resolve pass.
         LOG_TRACE(Render_Vulkan, "FMask decompression pass skipped");
         ScopedMarkerInsert("FmaskDecompress");
-        RunDrained([this] { EliminateFastClear(); });
+        RunDrained([this, col_buf = regs.color_buffers[0], hint = liverpool->last_cb_extent[0]] {
+            EliminateFastClear(col_buf, hint);
+        });
         return false;
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         LOG_TRACE(Render_Vulkan, "Resolve pass");
-        RunDrained([this] { Resolve(); });
+        RunDrained([this, mrt0 = regs.color_buffers[0], mrt1 = regs.color_buffers[1],
+                    mrt0_hint = liverpool->last_cb_extent[0],
+                    mrt1_hint = liverpool->last_cb_extent[1]] {
+            Resolve(mrt0, mrt1, mrt0_hint, mrt1_hint);
+        });
         return false;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
@@ -558,7 +575,12 @@ bool Rasterizer::FilterDraw() {
         // do a copy from one depth-stencil surface to another, without a pixel shader.
         // We need to detect this case and perform the copy, otherwise it will have no effect.
         LOG_TRACE(Render_Vulkan, "Performing depth-stencil override copy");
-        RunDrained([&] { DepthStencilCopy(depth_copy, stencil_copy); });
+        RunDrained([this, depth_buffer = regs.depth_buffer, depth_view = regs.depth_view,
+                    depth_control = regs.depth_control,
+                    htile_address = regs.depth_htile_data_base.GetAddress(),
+                    hint = liverpool->last_db_extent] {
+            DepthStencilCopy(depth_buffer, depth_view, depth_control, htile_address, hint);
+        });
         return false;
     }
 
@@ -941,12 +963,11 @@ void Rasterizer::PrepareRenderState(const DrawPacket& packet) {
     }
 }
 
-void Rasterizer::EliminateFastClear() {
-    auto& col_buf = liverpool->regs.color_buffers[0];
+void Rasterizer::EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint) {
     if (!col_buf || !col_buf.info.fast_clear) {
         return;
     }
-    VideoCore::TextureCache::ImageDesc desc(col_buf, liverpool->last_cb_extent[0]);
+    VideoCore::TextureCache::ImageDesc desc(col_buf, hint);
     const auto image_id = texture_cache.FindImage(desc);
     const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
     if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
@@ -2469,6 +2490,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
                 if (desc.is_written) {
+                    Diag::CountProfile(Diag::C::draw_profile.written_buffers, 1);
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     VideoCore::Perf::inval_source = "shader-buffer";
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
@@ -2807,43 +2829,38 @@ RenderState Rasterizer::BeginRendering(const DrawPacket& packet) {
     return state;
 }
 
-void Rasterizer::Resolve() {
-    const auto& mrt0_hint = liverpool->last_cb_extent[0];
-    const auto& mrt1_hint = liverpool->last_cb_extent[1];
-    VideoCore::TextureCache::ImageDesc mrt0_desc{liverpool->regs.color_buffers[0], mrt0_hint};
-    VideoCore::TextureCache::ImageDesc mrt1_desc{liverpool->regs.color_buffers[1], mrt1_hint};
+void Rasterizer::Resolve(const AmdGpu::ColorBuffer& mrt0, const AmdGpu::ColorBuffer& mrt1,
+                         AmdGpu::CbDbExtent mrt0_hint, AmdGpu::CbDbExtent mrt1_hint) {
+    VideoCore::TextureCache::ImageDesc mrt0_desc{mrt0, mrt0_hint};
+    VideoCore::TextureCache::ImageDesc mrt1_desc{mrt1, mrt1_hint};
     auto& mrt0_image = texture_cache.GetImage(texture_cache.FindImage(mrt0_desc, true));
     auto& mrt1_image = texture_cache.GetImage(texture_cache.FindImage(mrt1_desc, true));
 
-    ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
-                                 liverpool->regs.color_buffers[0].Address(),
-                                 liverpool->regs.color_buffers[1].Address()));
+    ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}", mrt0.Address(), mrt1.Address()));
     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
                          mrt1_desc.view_info.range);
     ScopeMarkerEnd();
 }
 
-void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
-    auto& regs = liverpool->regs;
-
-    auto read_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
-        regs.depth_htile_data_base.GetAddress(), liverpool->last_db_extent, false);
-    auto write_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
-        regs.depth_htile_data_base.GetAddress(), liverpool->last_db_extent, true);
+void Rasterizer::DepthStencilCopy(const AmdGpu::DepthBuffer& depth_buffer,
+                                  AmdGpu::DepthView depth_view, AmdGpu::DepthControl depth_control,
+                                  VAddr htile_address, AmdGpu::CbDbExtent hint) {
+    auto read_desc = VideoCore::TextureCache::ImageDesc(depth_buffer, depth_view, depth_control,
+                                                        htile_address, hint, false);
+    auto write_desc = VideoCore::TextureCache::ImageDesc(depth_buffer, depth_view, depth_control,
+                                                         htile_address, hint, true);
 
     auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
     auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
 
     VideoCore::SubresourceRange sub_range;
-    sub_range.base.layer = liverpool->regs.depth_view.slice_start;
-    sub_range.extent.layers = liverpool->regs.depth_view.NumSlices() - sub_range.base.layer;
+    sub_range.base.layer = depth_view.slice_start;
+    sub_range.extent.layers = depth_view.NumSlices() - sub_range.base.layer;
 
     ScopeMarkerBegin(fmt::format(
-        "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
-        regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
-        regs.depth_buffer.StencilWriteAddress()));
+        "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", depth_buffer.DepthAddress(),
+        depth_buffer.StencilAddress(), depth_buffer.DepthWriteAddress(),
+        depth_buffer.StencilWriteAddress()));
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
 

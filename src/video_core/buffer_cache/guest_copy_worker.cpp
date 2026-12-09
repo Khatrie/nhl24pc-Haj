@@ -35,6 +35,7 @@ void CpuRelax() {
 
 constexpr u32 SpinIterations = 4096;
 constexpr u32 IdleSpinIterations = 256;
+constexpr u32 LongIdleSpinIterations = 8192;
 
 thread_local GuestCopyWorker* batching_worker{};
 
@@ -42,6 +43,12 @@ thread_local GuestCopyWorker* batching_worker{};
 
 GuestCopyWorker::GuestCopyWorker(Core::MemoryManager* memory_, bool verify_, bool batch_)
     : memory{memory_}, verify{verify_}, batch{batch_}, report_start_ns{NowNs()} {
+    // nhlport (CP60-15): NHLPORT_COPY_IDLE_SPIN=1 keeps the idle worker spinning about 32 times
+    // longer before it sleeps, so a stream of draws does not pay a wake-up per copy ("ab" follows
+    // the A/B arm).
+    const auto spin_mode = Diag::ReadSwitch("NHLPORT_COPY_IDLE_SPIN", Diag::SwitchMode::Off);
+    long_idle_spin = spin_mode == Diag::SwitchMode::On;
+    long_idle_spin_ab = spin_mode == Diag::SwitchMode::Ab;
     if (verify) {
         snapshots.resize(Capacity);
     }
@@ -187,7 +194,10 @@ void GuestCopyWorker::Run(std::stop_token stop) {
     while (true) {
         const u64 begin = consumed.load(std::memory_order_relaxed);
         u64 end = published.load(std::memory_order_acquire);
-        for (u32 i = 0; end == begin && i < IdleSpinIterations; ++i) {
+        const u32 idle_spin = (long_idle_spin_ab ? Diag::AbArmOn() : long_idle_spin)
+                                  ? LongIdleSpinIterations
+                                  : IdleSpinIterations;
+        for (u32 i = 0; end == begin && i < idle_spin; ++i) {
             CpuRelax();
             end = published.load(std::memory_order_acquire);
         }

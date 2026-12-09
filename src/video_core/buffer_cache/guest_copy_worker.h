@@ -64,6 +64,8 @@ private:
     Core::MemoryManager* memory;
     const bool verify;
     const bool batch;
+    bool long_idle_spin{};
+    bool long_idle_spin_ab{};
     u64 pending_end{};
     u64 cached_consumed{};
 

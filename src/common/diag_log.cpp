@@ -141,7 +141,7 @@ struct Counters {
     std::array<u64, static_cast<size_t>(BindPhase::Count)> bind_phase_ns;
     u64 bound_buffers, bound_textures, stream_copy_bytes;
     std::array<u64, static_cast<size_t>(BufferStep::Count)> buffer_step_ns;
-    u64 stream_buffers, cached_buffers;
+    u64 stream_buffers, cached_buffers, written_buffers;
     u64 gpu_exec_ns, gpu_exec_submits, gpu_exec_missed;
 };
 
@@ -251,6 +251,7 @@ Counters Snapshot() {
         .buffer_step_ns = buffer_step_ns,
         .stream_buffers = ld(C::draw_profile.stream_buffers),
         .cached_buffers = ld(C::draw_profile.cached_buffers),
+        .written_buffers = ld(C::draw_profile.written_buffers),
         .gpu_exec_ns = ld(C::gpu_exec_ns),
         .gpu_exec_submits = ld(C::gpu_exec_submits),
         .gpu_exec_missed = ld(C::gpu_exec_missed),
@@ -536,7 +537,7 @@ constexpr const char* FramesHeader =
     "bind_buffers_cpu_ms,bind_texture_lookup_cpu_ms,bind_texture_views_cpu_ms,"
     "bind_samplers_cpu_ms,bound_buffers,bound_textures,stream_copy_kb,buf_special_cpu_ms,"
     "buf_sharp_cpu_ms,buf_obtain_stream_cpu_ms,buf_obtain_cached_cpu_ms,buf_gpu_inval_cpu_ms,"
-    "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,arm,cp_cyc_ms,rec_cyc_ms,"
+    "buf_access_check_cpu_ms,buf_stream_count,buf_cached_count,buf_written_count,arm,cp_cyc_ms,rec_cyc_ms,"
     "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms,bind_ops,bind_drains,bind_drains_blocked,"
     "bind_outside,bind_guest_writes,bt_items,bt_busy_ms,bt_drains,bt_drain_ms,bt_full_ms,"
     "bt_hazards,bt_drain_wait,bt_drain_submit,bt_drain_read,bt_fwd,bt_fwd_pending,bt_fwd_bad,"
@@ -1310,6 +1311,8 @@ struct ModuleInfo {
 };
 
 std::atomic<HANDLE> target{nullptr};
+std::atomic<u64> target_stack_low{0};
+std::atomic<u64> target_stack_high{0};
 std::atomic<bool> stop{false};
 std::thread thread;
 std::vector<ModuleInfo> modules; // sorted by base; written only by the sampler thread
@@ -1384,12 +1387,17 @@ const RUNTIME_FUNCTION* FindFunction(const ModuleInfo& m, u64 pc) {
 }
 
 /// Unwinds a suspended thread's context. Lock-free: only module tables and the stack are read.
-u32 Unwind(CONTEXT ctx, std::array<u64, MaxFrames>& pcs, bool& unknown_module) {
+u32 UnwindFrames(CONTEXT& ctx, u64* pcs, bool& unknown_module, u64 stack_low,
+                 u64 stack_high) {
     u32 n = 0;
     unknown_module = false;
     while (n < MaxFrames) {
         const u64 pc = ctx.Rip;
         if (pc == 0) {
+            break;
+        }
+        if (stack_high != 0 &&
+            (ctx.Rsp < stack_low || ctx.Rsp >= stack_high || (ctx.Rsp & 7) != 0)) {
             break;
         }
         pcs[n++] = pc;
@@ -1416,6 +1424,20 @@ u32 Unwind(CONTEXT ctx, std::array<u64, MaxFrames>& pcs, bool& unknown_module) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, m->base, pc, const_cast<RUNTIME_FUNCTION*>(f), &ctx,
                          &handler_data, &establisher, nullptr);
     }
+    return n;
+}
+
+u32 Unwind(CONTEXT ctx, std::array<u64, MaxFrames>& pcs, bool& unknown_module,
+           u64 stack_low = 0, u64 stack_high = 0) {
+    u32 n = 0;
+    stack_probe = true;
+    __try {
+        n = UnwindFrames(ctx, pcs.data(), unknown_module, stack_low, stack_high);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                   : EXCEPTION_CONTINUE_SEARCH) {
+        n = 0;
+    }
+    stack_probe = false;
     return n;
 }
 
@@ -1463,7 +1485,8 @@ void Run(u32 hz, std::filesystem::path out_path, std::string session_id, Clock::
         u32 n = 0;
         bool unknown_module = false;
         if (GetThreadContext(h, &ctx)) {
-            n = Unwind(ctx, pcs, unknown_module);
+            n = Unwind(ctx, pcs, unknown_module, target_stack_low.load(std::memory_order_relaxed),
+                       target_stack_high.load(std::memory_order_relaxed));
         }
         ResumeThread(h);
         suspended_us +=
@@ -1627,17 +1650,41 @@ void RemoveStallReporter(u32 id) {
     std::erase_if(s.stall_reporters, [id](const auto& r) { return r.first == id; });
 }
 
-void RegisterGpuCommandThread() {
-    bind_check_thread = true;
+namespace {
+bool SampleBindThread() {
+    const char* v = std::getenv("NHLPORT_CP_SAMPLE_THREAD");
+    return v && std::string_view{v} == "bind";
+}
+
+void SetSamplerTarget() {
 #ifdef _WIN32
+    ULONG_PTR low = 0;
+    ULONG_PTR high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                           FALSE, GetCurrentThreadId());
     if (h) {
-        if (HANDLE old = CpSampler::target.exchange(h)) {
+        CpSampler::target_stack_low.store(low, std::memory_order_relaxed);
+        CpSampler::target_stack_high.store(high, std::memory_order_relaxed);
+        if (HANDLE old = CpSampler::target.exchange(h, std::memory_order_acq_rel)) {
             CloseHandle(old);
         }
     }
 #endif
+}
+} // namespace
+
+void RegisterGpuCommandThread() {
+    bind_check_thread = true;
+    if (!SampleBindThread()) {
+        SetSamplerTarget();
+    }
+}
+
+void RegisterBindThread() {
+    if (SampleBindThread()) {
+        SetSamplerTarget();
+    }
 }
 
 void SetSessionInfo(std::string key, std::string value) {
@@ -1768,7 +1815,7 @@ void Init() {
         "NHLPORT_WRITEDATA_FAULT", "NHLPORT_VTX_KILL",   "NHLPORT_DIAG_FRAMES",
         "NHLPORT_DIAG_INTERVAL", "NHLPORT_WARM_UPLOAD_STAGING", "NHLPORT_DIAG_DRAW_PHASES",
         "NHLPORT_DIAG_APPEND", "NHLPORT_DIAG_STACK_MB", "NHLPORT_CP_SAMPLE",
-        "NHLPORT_CP_SAMPLE_HZ", "NHLPORT_OPT_STREAM_UNTRACKED", "NHLPORT_OPT_TEX_INFO_MEMO", "NHLPORT_ASYNC_READBACK",
+        "NHLPORT_CP_SAMPLE_HZ", "NHLPORT_CP_SAMPLE_THREAD", "NHLPORT_OPT_STREAM_UNTRACKED", "NHLPORT_OPT_TEX_INFO_MEMO", "NHLPORT_ASYNC_READBACK",
         "NHLPORT_READBACK_MERGE", "NHLPORT_OPT_SPEC_REUSE", "NHLPORT_OPT_PUSH_SKIP",
         "NHLPORT_T1_DRAIN_STATS", "NHLPORT_T1_TAIL_BINDS", "NHLPORT_T1_RECORDER",
         "NHLPORT_REDZONE_PARALLEL", "NHLPORT_REDZONE_DIGEST", "NHLPORT_REDZONE_CACHE",
@@ -1782,7 +1829,8 @@ void Init() {
         "NHLPORT_AB_PERIOD", "NHLPORT_PIN_THREADS", "NHLPORT_DRAW_PACKET",
         "NHLPORT_DRAW_PACKET_VERIFY", "NHLPORT_BIND_OPS", "NHLPORT_BIND_THREAD",
         "NHLPORT_BIND_THREAD_VERIFY", "NHLPORT_BIND_THREAD_WAITS", "NHLPORT_BIND_THREAD_READS",
-        "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES",
+        "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
+        "NHLPORT_BIND_DEFER_FAST_PATHS",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -2468,8 +2516,8 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
             fmt::format_to(std::back_inserter(row), ",{:.3f}",
                            double(cur.buffer_step_ns[i] - p.buffer_step_ns[i]) / 1e6);
         }
-        fmt::format_to(std::back_inserter(row), ",{},{}", d(&Counters::stream_buffers),
-                       d(&Counters::cached_buffers));
+        fmt::format_to(std::back_inserter(row), ",{},{},{}", d(&Counters::stream_buffers),
+                       d(&Counters::cached_buffers), d(&Counters::written_buffers));
         fmt::format_to(std::back_inserter(row), ",{}", arm);
         for (const KeySlot slot : CycleSlots) {
             fmt::format_to(std::back_inserter(row), ",{:.3f}", key_cycle_ms[slot]);

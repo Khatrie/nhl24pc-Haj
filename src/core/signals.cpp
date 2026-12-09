@@ -5,6 +5,7 @@
 #include "common/arch.h"
 #include "common/assert.h"
 #include "common/decoder.h"
+#include "common/diag_log.h"
 #include "common/signal_context.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
@@ -66,6 +67,9 @@ static void WriteCrashDump(EXCEPTION_POINTERS* pExp) noexcept {
 }
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
+    if (Diag::stack_probe) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     using namespace Libraries::Kernel;
     const auto* signals = Signals::Instance();
 

@@ -171,6 +171,7 @@ struct alignas(64) DrawProfile {
     std::array<std::atomic<u64>, static_cast<size_t>(BufferStep::Count)> buffer_step_ns{};
     std::atomic<u64> stream_buffers{0}; ///< buffers served by a stream buffer copy
     std::atomic<u64> cached_buffers{0}; ///< buffers served from the buffer cache arenas
+    std::atomic<u64> written_buffers{0}; ///< bound buffers the shader writes
 };
 inline DrawProfile draw_profile{};
 } // namespace C
@@ -310,6 +311,9 @@ inline bool AbArmOn() {
 /// location per call site is logged.
 inline thread_local u32 bind_scope_depth = 0;
 inline thread_local bool bind_check_thread = false;
+/// nhlport: set while the diag thread unwinds another thread's stack; a fault there is caught by
+/// the unwinder, so the vectored exception handler passes it on.
+inline thread_local bool stack_probe = false;
 
 enum class BindKind : u8 { Bind, Op };
 
@@ -380,6 +384,9 @@ void Init();
 /// Called on the GPU command processor thread: the target of the sampling profiler
 /// (NHLPORT_CP_SAMPLE=1, Windows).
 void RegisterGpuCommandThread();
+/// nhlport: with NHLPORT_CP_SAMPLE_THREAD=bind the sampler profiles the calling bind thread
+/// (shadPS4:GpuBind) instead of the command thread.
+void RegisterBindThread();
 
 /// Writes the final summary and closes the files. Safe to call several times / from any thread.
 void Shutdown(const char* reason);

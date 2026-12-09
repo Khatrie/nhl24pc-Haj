@@ -377,7 +377,9 @@ private:
     void DrainBind(BindDrain reason);
     template <typename F>
     void RunDrained(F&& f) {
-        if (OnBindPrepare()) {
+        if (OnBindPrepare() && DeferFastPaths()) {
+            DeferOp(std::forward<F>(f), 0, 0);
+        } else if (OnBindPrepare()) {
             DrainBind(BindDrain::FastPath);
             const Diag::BindScope scope;
             f();
@@ -430,9 +432,12 @@ private:
 
     void PrepareRenderState(const DrawPacket& packet);
     RenderState BeginRendering(const DrawPacket& packet);
-    void Resolve();
-    void DepthStencilCopy(bool is_depth, bool is_stencil);
-    void EliminateFastClear();
+    void Resolve(const AmdGpu::ColorBuffer& mrt0, const AmdGpu::ColorBuffer& mrt1,
+                 AmdGpu::CbDbExtent mrt0_hint, AmdGpu::CbDbExtent mrt1_hint);
+    void DepthStencilCopy(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::DepthView depth_view,
+                          AmdGpu::DepthControl depth_control, VAddr htile_address,
+                          AmdGpu::CbDbExtent hint);
+    void EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint);
     /// nhlport: fast-clear value of a colour buffer, with diagnostics for targets whose CMASK a
     /// shader reads (see TextureCache::MarkMetaShaderRead).
     vk::ClearValue ColorClearValue(const AmdGpu::ColorBuffer& col_buf) const;
@@ -581,6 +586,11 @@ private:
     bool bind_thread_check{};
     bool bind_wait_all{true};
     bool bind_read_strict{true};
+    bool defer_fast_paths{};
+    bool defer_fast_paths_ab{};
+    bool DeferFastPaths() const {
+        return defer_fast_paths && (!defer_fast_paths_ab || Diag::AbArmOn());
+    }
     std::atomic<bool> bind_live{false};
     std::thread::id prepare_thread{};
     std::atomic<std::thread::id> bind_thread_id{};
