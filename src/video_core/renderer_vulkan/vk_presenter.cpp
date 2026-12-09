@@ -878,6 +878,38 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     return frame;
 }
 
+void Presenter::DrawLoadingIndicator() {
+    constexpr int SpokeCount = 8;
+    constexpr float Pi = 3.14159265f;
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float scale = std::max(display.y / 1080.0f, 0.5f);
+    const float font_size = 30.0f * scale;
+    const float margin = 48.0f * scale;
+    const float radius = 13.0f * scale;
+    const float time = static_cast<float>(ImGui::GetTime());
+
+    ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    static constexpr const char* Label = "Loading...";
+    const ImVec2 label_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, Label);
+    const float baseline = display.y - margin;
+    const ImVec2 text_pos{display.x - margin - label_size.x, baseline - label_size.y};
+    const int visible_dots = static_cast<int>(time * 2.5f) % 4;
+    draw_list->AddText(font, font_size, text_pos, IM_COL32(235, 235, 235, 255), Label,
+                       Label + std::strlen(Label) - 3 + visible_dots);
+
+    const ImVec2 center{text_pos.x - radius * 2.2f, baseline - label_size.y * 0.5f};
+    const int head = static_cast<int>(time * SpokeCount * 1.25f) % SpokeCount;
+    for (int i = 0; i < SpokeCount; ++i) {
+        const float angle = 2.0f * Pi * i / SpokeCount - Pi / 2.0f;
+        const int age = (head - i + SpokeCount) % SpokeCount;
+        const auto alpha = static_cast<u32>(255 - age * 26);
+        draw_list->AddCircleFilled(
+            ImVec2{center.x + std::cos(angle) * radius, center.y + std::sin(angle) * radius},
+            2.6f * scale, IM_COL32(235, 235, 235, alpha));
+    }
+}
+
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     // Free the frame for reuse
     // nhlport: the frame that was just presented stays reserved (DrawLastFrame re-presents it
@@ -1031,6 +1063,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             ImGui::End();
             ImGui::PopStyleVar(3);
             ImGui::PopStyleColor();
+        }
+        if (!is_game_frame) {
+            DrawLoadingIndicator();
         }
         ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
 

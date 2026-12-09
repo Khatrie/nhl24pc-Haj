@@ -142,6 +142,8 @@ private:
     std::condition_variable free_cv;
     std::condition_variable_any frame_cv;
     std::optional<ImGui::RefCountedTexture> splash_img;
+
+    void DrawLoadingIndicator();
     std::vector<VAddr> vo_buffers_addr;
 };
 

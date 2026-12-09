@@ -253,6 +253,7 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 }
 
 void VideoOutDriver::Flip(const Request& req) {
+    guest_presented = true;
     // nhlport perf statistics: frame interval distribution of presented flips, every 5 s.
     if (Diag::Enabled()) {
         using Clock = std::chrono::steady_clock;
@@ -705,6 +706,8 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     const char* arrival_env = std::getenv("NHLPORT_FLIP_ON_ARRIVAL");
     const bool flip_on_arrival = !(arrival_env && arrival_env[0] == '0');
     LOG_INFO(Lib_VideoOut, "Flip on arrival {}", flip_on_arrival ? "on" : "off");
+    const bool loading_frames =
+        Diag::ReadSwitch("NHLPORT_LOADING_INDICATOR", Diag::SwitchMode::On) != Diag::SwitchMode::Off;
     constexpr auto arrival_poll = std::chrono::microseconds(500);
     constexpr auto spin_window = std::chrono::microseconds(200);
     constexpr auto flip_spacing_tolerance = std::chrono::milliseconds(2);
@@ -853,6 +856,19 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     Flip(request);
                     FRAME_END;
                 }
+            }
+        }
+
+        // nhlport: until the game presents its first frame, show a black frame with a loading
+        // indicator at half the vblank rate, so the window does not look frozen.
+        if (loading_frames && !guest_presented && vblank_status.count % 2 == 0) {
+            bool pending;
+            {
+                std::scoped_lock lk{mutex};
+                pending = !requests.empty();
+            }
+            if (!pending) {
+                DrawBlankFrame();
             }
         }
 

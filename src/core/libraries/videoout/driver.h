@@ -114,6 +114,7 @@ private:
     std::mutex mutex;
     VideoOutPort main_port{};
     std::jthread present_thread;
+    bool guest_presented = false;
     std::queue<Request> requests;
 };
 
