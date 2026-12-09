@@ -1046,6 +1046,12 @@ void WriteSummary(State& s, double interval) {
 
 void CheckStall(State& s);
 
+#ifdef _WIN32
+namespace CpSampler {
+void RetargetHot(State& s);
+}
+#endif
+
 void SamplerThread() {
     Common::SetCurrentThreadName("nhlport:Diag");
     State& s = S();
@@ -1065,6 +1071,9 @@ void SamplerThread() {
         ++tick;
         FlushFrames(s);
         SampleThreads(s);
+#ifdef _WIN32
+        CpSampler::RetargetHot(s);
+#endif
         CheckStall(s);
         if (s.threads) {
             const double t = Seconds(s);
@@ -1537,6 +1546,65 @@ void Run(u32 hz, std::filesystem::path out_path, std::string session_id, Clock::
                      static_cast<unsigned long long>(k & 0xffffff), c);
     }
     std::fclose(f);
+}
+
+/// NHLPORT_CP_SAMPLE_THREAD=hot: every second, point the sampler at the busiest thread that is
+/// not an emulator service thread and log its CPU and kernel time.
+void RetargetHot(State& s) {
+    static const bool hot = [] {
+        const char* v = std::getenv("NHLPORT_CP_SAMPLE_THREAD");
+        return v && std::string_view{v} == "hot";
+    }();
+    static u32 current_tid = 0;
+    static u64 last_kernel = 0;
+    static double last_t = 0;
+    if (!hot || !thread.joinable()) {
+        return;
+    }
+    const ThreadSample* best = nullptr;
+    for (const auto& t : s.thread_samples) {
+        if (!t.alive || t.name.starts_with("shadPS4:") || t.name.starts_with("nhlport:") ||
+            t.name.starts_with("SDL")) {
+            continue;
+        }
+        if (!best || t.pct > best->pct) {
+            best = &t;
+        }
+    }
+    if (!best || best->pct < 50.0) {
+        return;
+    }
+    const double now = Seconds(s);
+    FILETIME created, exited, kernel, user;
+    u64 kernel_100ns = 0;
+    if (GetThreadTimes(best->handle, &created, &exited, &kernel, &user)) {
+        kernel_100ns = (u64(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime;
+    }
+    if (best->tid != current_tid) {
+        const HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                        THREAD_QUERY_INFORMATION,
+                                    FALSE, best->tid);
+        if (!h) {
+            return;
+        }
+        target_stack_low.store(0, std::memory_order_relaxed);
+        target_stack_high.store(0, std::memory_order_relaxed);
+        target.store(h, std::memory_order_release);
+        current_tid = best->tid;
+        last_kernel = kernel_100ns;
+        last_t = now;
+        WriteStamped(s, "cp-sampler",
+                     fmt::format("hot thread tid {} {} ({:.0f}% cpu)", best->tid, best->name,
+                                 best->pct));
+        return;
+    }
+    const double kernel_pct =
+        now > last_t ? double(kernel_100ns - last_kernel) * 1e-5 / (now - last_t) : 0.0;
+    WriteStamped(s, "cp-sampler",
+                 fmt::format("hot thread tid {} {} {:.0f}% cpu, kernel {:.0f}%", best->tid,
+                             best->name, best->pct, kernel_pct));
+    last_kernel = kernel_100ns;
+    last_t = now;
 }
 
 } // namespace CpSampler
