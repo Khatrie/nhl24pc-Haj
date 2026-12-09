@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 
 #include "common/types.h"
@@ -50,6 +51,22 @@ public:
     template <class Clock, class Duration>
     bool try_lock_until(const std::chrono::time_point<Clock, Duration>& abs_time) {
 #ifdef _WIN64
+        if (fast_path) {
+            if (TryLockFast()) {
+                return true;
+            }
+            for (;;) {
+                if (state.exchange(Contended, std::memory_order_acquire) == Unlocked) {
+                    return true;
+                }
+                const auto now = Clock::now();
+                if (abs_time <= now) {
+                    return false;
+                }
+                const auto rel_ms = std::chrono::ceil<std::chrono::milliseconds>(abs_time - now);
+                WaitContended(static_cast<u32>(std::min<long long>(rel_ms.count(), 0xFFFFFFFE)));
+            }
+        }
         for (;;) {
             const auto now = Clock::now();
             if (abs_time <= now) {
@@ -71,6 +88,19 @@ public:
 
 private:
 #ifdef _WIN64
+    static constexpr u32 Unlocked = 0;
+    static constexpr u32 Locked = 1;
+    static constexpr u32 Contended = 2;
+    static const bool fast_path;
+
+    bool TryLockFast() {
+        u32 expected = Unlocked;
+        return state.compare_exchange_strong(expected, Locked, std::memory_order_acquire,
+                                             std::memory_order_relaxed);
+    }
+    void WaitContended(u32 timeout_ms);
+
+    std::atomic<u32> state{Unlocked};
     HANDLE mtx;
 #else
     std::timed_mutex mtx;
