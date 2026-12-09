@@ -36,6 +36,7 @@
 namespace Vulkan {
 
 static std::atomic<u64> g_pipelines_compiled{0};
+static std::atomic<PipelineCache*> active_warmup{nullptr};
 static std::atomic<u64> g_shaders_compiled{0};
 
 u64 NumPipelinesCompiled() {
@@ -403,15 +404,22 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                vk::to_string(created.result));
     pipeline_cache = std::move(created.value);
 
-    const auto warmup_start = std::chrono::steady_clock::now();
-    WarmUp();
-    LOG_INFO(Render_Vulkan, "Pipeline warm-up took {} ms (saved driver cache: {} KB)",
-             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
-                                                                   warmup_start)
-                 .count(),
-             driver_cache_loaded_size / 1024);
-    // Everything the warm-up compiled is in the driver cache now: keep it for the next start.
-    SaveDriverCacheFile();
+    // nhlport (CP60-18): unless NHLPORT_ASYNC_PIPELINE_WARMUP=0, load the saved pipelines on a worker
+    // while the game boots; every lookup waits until it is done.
+    if (Diag::ReadSwitch("NHLPORT_ASYNC_PIPELINE_WARMUP", Diag::SwitchMode::On) !=
+        Diag::SwitchMode::Off) {
+        warmup_done.store(false, std::memory_order_relaxed);
+        active_warmup.store(this, std::memory_order_release);
+        warmup_thread = std::jthread{[this] {
+            Common::SetCurrentThreadName("shadPS4:PipelineWarmUp");
+            RunWarmUp();
+            warmup_done.store(true, std::memory_order_release);
+            warmup_done.notify_all();
+        }};
+        LOG_INFO(Render_Vulkan, "CP60-18 pipeline warm-up runs in the background");
+    } else {
+        RunWarmUp();
+    }
     if (const char* v = std::getenv("NHLPORT_DRIVER_CACHE_AUTOSAVE"); v && v[0] == '0') {
         driver_cache_autosave = false;
     }
@@ -426,7 +434,44 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
 }
 
+void PipelineCache::RunWarmUp() {
+    const auto warmup_start = std::chrono::steady_clock::now();
+    WarmUp();
+    LOG_INFO(Render_Vulkan, "Pipeline warm-up took {} ms (saved driver cache: {} KB)",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                   warmup_start)
+                 .count(),
+             driver_cache_loaded_size / 1024);
+    // Everything the warm-up compiled is in the driver cache now: keep it for the next start.
+    SaveDriverCacheFile();
+}
+
+void PipelineCache::WaitWarmUpSlow() {
+    const auto start = std::chrono::steady_clock::now();
+    warmup_done.wait(false, std::memory_order_acquire);
+    LOG_INFO(Render_Vulkan, "CP60-18 waited {} ms for the background pipeline warm-up",
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - start)
+                 .count());
+}
+
+void PipelineCache::StopWarmUp() {
+    warmup_stop.store(true, std::memory_order_relaxed);
+    if (warmup_thread.joinable()) {
+        warmup_thread.join();
+    }
+}
+
+void StopPipelineWarmUp() {
+    if (auto* cache = active_warmup.exchange(nullptr, std::memory_order_acq_rel)) {
+        cache->StopWarmUp();
+    }
+}
+
 PipelineCache::~PipelineCache() {
+    PipelineCache* self = this;
+    active_warmup.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+    StopWarmUp();
     if (driver_cache_saver.joinable()) {
         driver_cache_saver.join();
     }
@@ -437,6 +482,9 @@ PipelineCache::~PipelineCache() {
 
 void PipelineCache::TickDriverCacheSave() {
     constexpr auto QuietPeriod = std::chrono::seconds{10};
+    if (!warmup_done.load(std::memory_order_acquire)) {
+        return;
+    }
     if (!driver_cache_autosave || num_new_pipelines == driver_cache_saved_pipelines) {
         return;
     }
@@ -806,6 +854,7 @@ void PipelineCache::ReportGraphicsReuse() {
 // NHLPORT_OPT_PIPE_REUSE_VERIFY=1 runs the full lookup on every reuse, counts differences and
 // returns the full result.
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
+    WaitWarmUp();
     if (!p2g_enabled) {
         return GetGraphicsPipelineFull(params);
     }
@@ -976,6 +1025,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineFull(const DrawIndirec
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    WaitWarmUp();
     if (!RefreshComputeKey()) {
         return nullptr;
     }
@@ -1371,6 +1421,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    WaitWarmUp();
     std::optional<vk::ShaderModule> new_module{};
     // nhlport (TR P2-G): pipelines are erased below; the GPU thread drops its memo.
     p2g_flush.store(true, std::memory_order_release);

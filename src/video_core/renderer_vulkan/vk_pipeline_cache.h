@@ -89,6 +89,9 @@ struct DrawIndirectParams {
     u32 instance_sgpr_offset;
 };
 
+/// Stops a background pipeline warm-up and waits for it (emulator shutdown).
+void StopPipelineWarmUp();
+
 class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
@@ -125,7 +128,17 @@ public:
     /// quiet for a while (NHLPORT_DRIVER_CACHE_AUTOSAVE=0 disables it).
     void TickDriverCacheSave();
 
+    void StopWarmUp();
+
 private:
+    void RunWarmUp();
+    void WaitWarmUp() {
+        if (!warmup_done.load(std::memory_order_acquire)) [[unlikely]] {
+            WaitWarmUpSlow();
+        }
+    }
+    void WaitWarmUpSlow();
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -168,6 +181,9 @@ private:
     std::chrono::steady_clock::time_point driver_cache_last_compile{};
     std::atomic<bool> driver_cache_saving{false};
     std::jthread driver_cache_saver;
+    std::atomic<bool> warmup_done{true};
+    std::atomic<bool> warmup_stop{false};
+    std::jthread warmup_thread;
     const Instance& instance;
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;

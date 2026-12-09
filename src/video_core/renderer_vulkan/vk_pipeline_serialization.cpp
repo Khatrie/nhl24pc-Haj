@@ -419,6 +419,9 @@ void PipelineCache::WarmUp() {
 
     Storage::DataBase::Instance().ForEachBlob(
         Storage::BlobType::PipelineKey, [&](std::vector<u8>&& data) {
+            if (warmup_stop.load(std::memory_order_relaxed)) {
+                return;
+            }
             ++num_total_pipelines;
 
             Serialization::Archive ar{std::move(data)};
