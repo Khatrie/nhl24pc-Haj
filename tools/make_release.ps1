@@ -23,9 +23,8 @@ foreach ($existing in 'game', 'user') {
         Write-Warning "Existing $existing remains in $Out. Use a new empty output directory for distribution."
     }
 }
-# binaries and launcher pictures
-Copy-Item -Force (Join-Path $Build 'nhl24.exe') $Out
-Copy-Item -Force (Join-Path $Build 'launcher.exe') $Out
+# binaries (the replaced ones become the single rollback copy in backup\) and launcher pictures
+& (Join-Path $PSScriptRoot 'stage_build.ps1') -Build $Build -Out $Out
 foreach ($pic in 'background.png', 'btn.png', 'ps4_pad.png') { Copy-Item -Force (Join-Path $repo "launcher\$pic") $Out }
 # Visual C++ runtime (the exe imports these; shipping them avoids the "VCRUNTIME140.dll missing" error)
 $redist = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT' -Directory -ErrorAction SilentlyContinue |

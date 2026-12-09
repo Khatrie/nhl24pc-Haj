@@ -138,6 +138,7 @@ namespace NhlPort
             { "press_key", new[] { "Stlač klávesu pre: {0}   (Esc = zrušiť)", "Press a key for: {0}   (Esc = cancel)" } },
             { "key_unusable", new[] { "Túto klávesu nie je možné použiť, skús inú.", "This key cannot be used, try another one." } },
             { "resolution", new[] { "Rozlíšenie okna / obrazovky:", "Window / screen resolution:" } },
+            { "loading_indicator", new[] { "Zobraziť „Načítava sa...“ počas spúšťania hry", "Show \"Loading...\" while the game starts" } },
             { "fps_cap", new[] { "Limit FPS:", "Frame rate cap (FPS):" } },
             { "fps_cap_desc", new[] { "Maximálna snímková frekvencia hry. 120 vyžaduje rýchly procesor; ak je hra nerovnomerná, skúste 60 alebo 90.", "Maximum frame rate of the game. 120 needs a fast CPU; if frames are uneven, try 60 or 90." } },
             { "fsr_group", new[] { "AMD FidelityFX Super Resolution (FSR)", "AMD FidelityFX Super Resolution (FSR)" } },
@@ -259,12 +260,12 @@ namespace NhlPort
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             var box = new Rectangle(4, 6, 22, 22);
-            using (var brush = new SolidBrush(Ok ? Theme.Accent : Color.FromArgb(80, 90, 100)))
+            using (var brush = new SolidBrush(Ok ? Theme.Accent : Color.FromArgb(70, 88, 118)))
             using (var path = GlassPanel.Rounded(box, 4))
                 e.Graphics.FillPath(brush, path);
             if (Ok)
             {
-                using (var pen = new Pen(Color.White, 2.5f))
+                using (var pen = new Pen(Theme.Canvas, 2.5f))
                     e.Graphics.DrawLines(pen, new[] { new Point(9, 17), new Point(13, 22), new Point(21, 11) });
             }
             else
@@ -402,10 +403,10 @@ namespace NhlPort
             FlatStyle = FlatStyle.Flat;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
             FlatAppearance.BorderSize = 1;
-            FlatAppearance.BorderColor = Color.FromArgb(120, 140, 160);
-            FlatAppearance.MouseOverBackColor = Color.FromArgb(50, 62, 80);
-            FlatAppearance.MouseDownBackColor = Color.FromArgb(30, 38, 50);
-            BackColor = Color.FromArgb(28, 36, 48);
+            FlatAppearance.BorderColor = Theme.Border;
+            FlatAppearance.MouseOverBackColor = Theme.ButtonHover;
+            FlatAppearance.MouseDownBackColor = Theme.ButtonDown;
+            BackColor = Theme.Button;
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 10f);
             Cursor = Cursors.Hand;
@@ -415,10 +416,10 @@ namespace NhlPort
         public void SetAccent(bool on)
         {
             Accent = on;
-            BackColor = on ? Theme.Accent : Color.FromArgb(28, 36, 48);
+            BackColor = on ? Theme.Accent : Theme.Button;
             FlatAppearance.BorderColor = on ? Theme.Accent : Theme.Border;
             ForeColor = on ? Theme.Canvas : Theme.FieldText;
-            FlatAppearance.MouseOverBackColor = on ? Color.FromArgb(144, 218, 248) : Color.FromArgb(50, 62, 80);
+            FlatAppearance.MouseOverBackColor = on ? Theme.AccentHover : Theme.ButtonHover;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -475,14 +476,20 @@ namespace NhlPort
 
     public static class Theme
     {
-        public static readonly Color Canvas = Color.FromArgb(17, 22, 30);
-        public static readonly Color Surface = Color.FromArgb(26, 33, 44);
-        public static readonly Color Border = Color.FromArgb(54, 66, 83);
-        public static readonly Color Accent = Color.FromArgb(107, 199, 238);
-        public static readonly Color Muted = Color.FromArgb(172, 186, 202);
+        public static readonly Color Canvas = Color.FromArgb(5, 20, 48);
+        public static readonly Color CanvasLow = Color.FromArgb(11, 37, 80);
+        public static readonly Color Surface = Color.FromArgb(12, 33, 72);
+        public static readonly Color Border = Color.FromArgb(46, 82, 138);
+        public static readonly Color Accent = Color.FromArgb(255, 184, 28);
+        public static readonly Color AccentHover = Color.FromArgb(255, 207, 102);
+        public static readonly Color Ice = Color.FromArgb(226, 236, 247);
+        public static readonly Color Button = Color.FromArgb(14, 40, 86);
+        public static readonly Color ButtonHover = Color.FromArgb(26, 60, 118);
+        public static readonly Color ButtonDown = Color.FromArgb(8, 27, 62);
+        public static readonly Color Muted = Color.FromArgb(190, 206, 228);
         public static readonly Font Section = new Font("Segoe UI Semibold", 15f);
         public static readonly Font Title = new Font("Segoe UI Semibold", 34f);
-        public static readonly Color Field = Color.FromArgb(22, 29, 40);
+        public static readonly Color Field = Color.FromArgb(7, 25, 58);
         public static readonly Color FieldText = Color.White;
         public static readonly Font Body = new Font("Segoe UI", 10.5f);
         public static readonly Font Small = new Font("Segoe UI", 9f);
@@ -581,6 +588,7 @@ namespace NhlPort
         CheckBox vsyncBox;
         CheckBox neoBox;
         CheckBox fpsOverlayBox;
+        CheckBox loadingIndicatorBox;
         CheckBox diagMarkerOnlyBox;
         CheckBox diagRecordOnPlayBox;
         Process diagnosticGame;
@@ -646,6 +654,32 @@ namespace NhlPort
             if (startAdvanced) ShowAdvanced(); else ShowSimple();
             RefreshReadyCheck();
             RefreshBindList();
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var sky = new LinearGradientBrush(ClientRectangle, Theme.Canvas, Theme.CanvasLow, LinearGradientMode.Vertical))
+                g.FillRectangle(sky, ClientRectangle);
+            using (var circle = new Pen(Color.FromArgb(34, Theme.Ice), 3f))
+            {
+                g.DrawEllipse(circle, 700, -150, 380, 380);
+                g.DrawEllipse(circle, 862, 12, 56, 56);
+            }
+            using (var hash = new Pen(Color.FromArgb(28, Theme.Ice), 3f))
+            {
+                g.DrawLine(hash, 862, 212, 862, 236);
+                g.DrawLine(hash, 918, 212, 918, 236);
+            }
+            using (var dot = new SolidBrush(Color.FromArgb(70, Theme.Accent)))
+                g.FillEllipse(dot, 881, 31, 18, 18);
+            using (var blueLine = new SolidBrush(Color.FromArgb(150, 0, 48, 135)))
+                g.FillRectangle(blueLine, 0, 196, ClientSize.Width, 10);
+            using (var gold = new SolidBrush(Theme.Accent))
+                g.FillRectangle(gold, 0, 208, ClientSize.Width, 4);
+            using (var white = new SolidBrush(Color.FromArgb(200, Theme.Ice)))
+                g.FillRectangle(white, 0, 214, ClientSize.Width, 2);
         }
 
         Image LoadImage(string name)
@@ -1107,6 +1141,7 @@ namespace NhlPort
                 Launcher["prompt_layout"] = promptLayoutBox.SelectedIndex == 1 ? "xbox" :
                     promptLayoutBox.SelectedIndex == 2 ? "nintendo" : "playstation";
             Launcher["show_fps"] = fpsOverlayBox != null && fpsOverlayBox.Checked;
+            Launcher["show_loading_indicator"] = loadingIndicatorBox == null || loadingIndicatorBox.Checked;
             Launcher["diag_marker_only"] = diagMarkerOnlyBox.Checked;
             Launcher["diag_record_on_play"] = diagRecordOnPlayBox.Checked;
             // Sharpening source: 0 = built-in RCAS pass (ReShade disabled for the game), 1 = ReShade
@@ -1532,7 +1567,7 @@ namespace NhlPort
             fsrBox = new CheckBox { Left = 15, Top = 25, Width = 470, ForeColor = Color.White, Text = Loc.T("fsr_box"), Checked = Convert.ToBoolean(GpuValue("fsr_enabled", false)) };
             rcasBox = new CheckBox { Left = 15, Top = 55, Width = 470, ForeColor = Color.White, Text = Loc.T("rcas_box"), Checked = Convert.ToBoolean(GpuValue("rcas_enabled", true)) };
             rcasBox.Enabled = fsrBox.Checked;
-            sharpnessBar = new TrackBar { Left = 15, Top = 90, Width = 330, Minimum = 0, Maximum = 1000, TickFrequency = 100, Value = Math.Max(0, Math.Min(1000, Convert.ToInt32(GpuValue("rcas_attenuation", 250)))), BackColor = Color.FromArgb(24, 31, 42) };
+            sharpnessBar = new TrackBar { Left = 15, Top = 90, Width = 330, Minimum = 0, Maximum = 1000, TickFrequency = 100, Value = Math.Max(0, Math.Min(1000, Convert.ToInt32(GpuValue("rcas_attenuation", 250)))), BackColor = Theme.Surface };
             sharpnessBar.Enabled = fsrBox.Checked && rcasBox.Checked;
             sharpnessLabel = new Label { Left = 355, Top = 95, Width = 140, ForeColor = Color.White };
             sharpnessBar.ValueChanged += delegate { sharpnessLabel.Text = Loc.T("sharpness") + ": " + sharpnessBar.Value; };
@@ -1563,7 +1598,7 @@ namespace NhlPort
             dlssQualityBox.SelectedIndex = qBoxIdx;
             dlssQualityBox.Enabled = dlssBox.Checked;
 
-            dlssSharpnessBar = new TrackBar { Left = 15, Top = 128, Width = 330, Minimum = 0, Maximum = 1000, TickFrequency = 100, Value = Math.Max(0, Math.Min(1000, Convert.ToInt32(LauncherValue("builtin_sharpness", GpuValue("dlss_sharpness", 300))))), BackColor = Color.FromArgb(24, 31, 42) };
+            dlssSharpnessBar = new TrackBar { Left = 15, Top = 128, Width = 330, Minimum = 0, Maximum = 1000, TickFrequency = 100, Value = Math.Max(0, Math.Min(1000, Convert.ToInt32(LauncherValue("builtin_sharpness", GpuValue("dlss_sharpness", 300))))), BackColor = Theme.Surface };
             savedBuiltinSharpness = dlssSharpnessBar.Value;
             dlssSharpnessBar.Enabled = dlssBox.Checked;
             dlssSharpnessLabel = new Label { Left = 355, Top = 133, Width = 150, ForeColor = Color.White };
@@ -1826,7 +1861,7 @@ namespace NhlPort
 
         void BuildBottomBar()
         {
-            var bar = new GlassPanel { Left = 0, Top = 770, Width = 1180, Height = 115, Radius = 1, Fill = Color.FromArgb(215, 6, 10, 18), Border = Color.FromArgb(80, 255, 255, 255) };
+            var bar = new GlassPanel { Left = 0, Top = 770, Width = 1180, Height = 115, Radius = 1, Fill = Color.FromArgb(235, 3, 14, 36), Border = Color.FromArgb(150, Theme.Accent) };
             Controls.Add(bar);
             summaryLabel = new TransparentLabel { Left = 46, Top = 40, Width = 640, Height = 26, Font = new Font("Segoe UI", 11f, FontStyle.Bold), ForeColor = Color.FromArgb(230, 235, 245) };
             bar.Controls.Add(summaryLabel);
@@ -1844,7 +1879,7 @@ namespace NhlPort
 
         void BuildProgressPanel()
         {
-            progressPanel = new GlassPanel { Left = 290, Top = 330, Width = 600, Height = 230, Visible = false, Fill = Color.FromArgb(240, 8, 12, 20), Border = Theme.Accent };
+            progressPanel = new GlassPanel { Left = 290, Top = 330, Width = 600, Height = 230, Visible = false, Fill = Color.FromArgb(245, 4, 18, 44), Border = Theme.Accent };
             Controls.Add(progressPanel);
             progressPanel.BringToFront();
             progressPanel.Controls.Add(new SectionTitle { Left = 16, Top = 14, Width = 560, Text = Loc.T("pkg_title") });
@@ -2383,8 +2418,11 @@ namespace NhlPort
             diagRecordOnPlayBox = new CheckBox { Left = 24, Top = 245, Width = 760, Height = 28,
                 Font = Theme.Body, ForeColor = Color.White, Text = Loc.T("diag_record_on_play"),
                 Checked = ToBool(LauncherValue("diag_record_on_play", false), false) };
+            loadingIndicatorBox = new CheckBox { Left = 24, Top = 278, Width = 760, Height = 28,
+                Font = Theme.Body, ForeColor = Color.White, Text = Loc.T("loading_indicator"),
+                Checked = ToBool(LauncherValue("show_loading_indicator", true), true) };
             page.Controls.AddRange(new Control[] { title, description, fpsOverlayBox, diagMarkerOnlyBox,
-                play, logs, captures, diagRecordOnPlayBox });
+                play, logs, captures, diagRecordOnPlayBox, loadingIndicatorBox });
             return page;
         }
 
@@ -2439,6 +2477,8 @@ namespace NhlPort
             }
             if (fpsOverlayBox != null && fpsOverlayBox.Checked)
                 psi.Arguments += " --show-fps";
+            if (loadingIndicatorBox != null && !loadingIndicatorBox.Checked)
+                psi.EnvironmentVariables["NHLPORT_LOADING_INDICATOR"] = "0";
             // Built-in sharpening: switch off the ReShade Vulkan layer for the game only (the layer's own
             // disable_environment switch), so ReShade and the built-in pass never run together.
             if (sharpenModeBox == null || sharpenModeBox.SelectedIndex == 0)

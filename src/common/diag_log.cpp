@@ -1611,8 +1611,8 @@ void RetargetHot(State& s) {
 
 void DumpStall(State& s, double stalled_s) {
     const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
-                      fmt::format("nhl24_stall-{}.txt", s.session_id);
-    std::FILE* f = _wfopen(path.c_str(), L"ab");
+                      "nhl24_stall.txt";
+    std::FILE* f = _wfopen(path.c_str(), s.stall_dumps == 1 ? L"wb" : L"ab");
     if (!f) {
         return;
     }
@@ -1791,10 +1791,10 @@ void Init() {
         s.interval_s = std::clamp(std::atof(v), 1.0, 600.0);
     }
     const auto dir = Common::FS::GetUserPath(Common::FS::PathType::LogDir);
-    // nhlport: logs stack across runs (every CSV row starts with this run's session id, and the
-    // diag log gets a "# ===== session <id> =====" line). NHLPORT_DIAG_APPEND=0 starts fresh
-    // files every run; NHLPORT_DIAG_STACK_MB caps each file before it is moved aside.
-    const bool append = env_on("NHLPORT_DIAG_APPEND", true);
+    // nhlport: every run starts fresh files. NHLPORT_DIAG_APPEND=1 stacks runs instead (every CSV
+    // row starts with this run's session id, and the diag log gets a "# ===== session <id> ====="
+    // line); NHLPORT_DIAG_STACK_MB caps each file before it is moved aside.
+    const bool append = env_on("NHLPORT_DIAG_APPEND", false);
     u64 stack_mb = 1024;
     if (const char* v = std::getenv("NHLPORT_DIAG_STACK_MB"); v && *v) {
         stack_mb = std::clamp<u64>(std::strtoull(v, nullptr, 10), 16, 16384);

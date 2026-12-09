@@ -16,7 +16,6 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
-#include <chrono>
 #include "common/path_util.h"
 static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 static constexpr DWORD MS_CPP_EXCEPTION = 0xE06D7363;
@@ -43,11 +42,7 @@ static void WriteCrashDump(EXCEPTION_POINTERS* pExp) noexcept {
     if (!write_dump) {
         return;
     }
-    const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
-                           std::chrono::system_clock::now().time_since_epoch())
-                           .count();
-    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
-                      fmt::format("crash_{}.dmp", stamp);
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "crash.dmp";
     const HANDLE file = CreateFileW(path.wstring().c_str(), GENERIC_WRITE, 0, nullptr,
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {

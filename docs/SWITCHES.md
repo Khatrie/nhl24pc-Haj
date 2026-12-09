@@ -61,3 +61,15 @@ The other default-on features with a switch (`OPT_TEX_MEMO`, `OPT_SPEC_REUSE`,
 The remaining switches are default-off experiments or tuning values (`OPT_STREAM_COPY`,
 `OPT_STREAM_REUSE`, `OPT_FETCH_MEMO`, `COPY_IDLE_SPIN`, `PROTECT_GAP_CAP` and others). Their
 off path is the default path, so they cost nothing when unset.
+
+## Logs
+
+Each launch overwrites the previous session's files in `user\log`: `shad_log.txt`,
+`nhl24_diag.log`, `nhl24_frames.csv`, `nhl24_threads.csv`, `nhl24_stall.txt` and `crash.dmp`.
+`NHLPORT_DIAG_APPEND=1` stacks sessions in the diag files instead.
+
+## Release folder
+
+`tools\stage_build.ps1` (also run by `tools\make_release.ps1` and `tools\build_and_stage.cmd`)
+copies `nhl24.exe` and `launcher.exe` into `release\` and keeps exactly one rollback copy of
+each in `release\backup\`, removing older ones.
