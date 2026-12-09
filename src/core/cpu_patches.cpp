@@ -2105,9 +2105,31 @@ AnalysisDigest HashAnalysisBytes(const void* data, size_t size) {
     return digest;
 }
 
+AnalysisDigest HashFunctionAnalysisBytes(uintptr_t start, size_t size, uintptr_t table_start,
+                                         size_t table_size) {
+    if (table_size == 0) {
+        return HashAnalysisBytes(reinterpret_cast<const void*>(start), size);
+    }
+    thread_local std::vector<u8> bytes;
+    bytes.resize(size + table_size);
+    std::memcpy(bytes.data(), reinterpret_cast<const void*>(start), size);
+    std::memcpy(bytes.data() + size, reinterpret_cast<const void*>(table_start), table_size);
+    return HashAnalysisBytes(bytes.data(), bytes.size());
+}
+
+bool RedZoneTableCacheEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_REDZONE_PATCH_CACHE");
+        return !v || std::string_view{v} != "0";
+    }();
+    return enabled;
+}
+
 struct CachedFunctionAnalysis {
     AnalysisDigest code{};
     u64 instruction_count_plus_one{};
+    u64 table_offset{};
+    u64 table_size{};
 };
 
 struct AnalysisCacheHeader {
@@ -2118,22 +2140,32 @@ struct AnalysisCacheHeader {
     AnalysisDigest payload{};
 };
 
-static_assert(sizeof(CachedFunctionAnalysis) == SHA256_DIGEST_LENGTH + sizeof(u64));
+static_assert(sizeof(CachedFunctionAnalysis) == SHA256_DIGEST_LENGTH + 3 * sizeof(u64));
 static_assert(sizeof(AnalysisCacheHeader) == 8 + 4 * SHA256_DIGEST_LENGTH);
 
 class RedZoneAnalysisCache {
 public:
     RedZoneAnalysisCache(const std::filesystem::path& path, uintptr_t segment_addr,
-                         size_t segment_size, std::span<const uintptr_t> starts)
+                         size_t segment_size, std::span<const uintptr_t> starts,
+                         RedZoneDecodePool& pool)
         : path{path} {
         if (starts.empty() || starts.size() > 1'000'000) {
             return;
         }
 
         records.resize(starts.size());
+        segment_limit = segment_size;
+        header.schema[5] = RedZoneTableCacheEnabled() ? 5 : 4;
         header.revision =
             HashAnalysisBytes(Common::g_scm_rev, std::strlen(Common::g_scm_rev));
-        header.segment = HashAnalysisBytes(reinterpret_cast<const void*>(segment_addr), segment_size);
+        constexpr size_t ChunkSize = 4 * 1024 * 1024;
+        std::vector<AnalysisDigest> chunks((segment_size + ChunkSize - 1) / ChunkSize);
+        pool.Run(chunks.size(), [&](size_t i) {
+            const size_t offset = i * ChunkSize;
+            chunks[i] = HashAnalysisBytes(reinterpret_cast<const void*>(segment_addr + offset),
+                                          std::min(ChunkSize, segment_size - offset));
+        });
+        header.segment = HashAnalysisBytes(chunks.data(), chunks.size() * sizeof(AnalysisDigest));
         std::vector<u64> offsets;
         offsets.reserve(starts.size());
         for (const auto start : starts) {
@@ -2157,9 +2189,10 @@ public:
         return &records[index];
     }
 
-    void Record(size_t index, std::span<const u8> bytes, size_t instruction_count) {
+    void Record(size_t index, const AnalysisDigest& code, size_t instruction_count,
+                u64 table_offset, u64 table_size) {
         if (!hit && !records.empty()) {
-            records[index] = {HashAnalysisBytes(bytes.data(), bytes.size()), instruction_count + 1};
+            records[index] = {code, instruction_count + 1, table_offset, table_size};
         }
     }
 
@@ -2221,7 +2254,9 @@ private:
 
         for (size_t i = 0; i < starts.size(); ++i) {
             const auto end = i + 1 < starts.size() ? starts[i + 1] : segment_end;
-            if (records[i].instruction_count_plus_one > end - starts[i] + 1) {
+            if (records[i].instruction_count_plus_one > end - starts[i] + 1 ||
+                records[i].table_offset > segment_limit ||
+                records[i].table_size > segment_limit - records[i].table_offset) {
                 return false;
             }
         }
@@ -2231,6 +2266,7 @@ private:
     const std::filesystem::path& path;
     AnalysisCacheHeader header;
     std::vector<CachedFunctionAnalysis> records;
+    u64 segment_limit{};
     bool hit{};
 };
 
@@ -2270,17 +2306,24 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
         std::vector<u8> original_code;
         size_t instruction_count{};
         bool compact{};
+        bool recordable{};
+        AnalysisDigest digest{};
         const CachedFunctionAnalysis* cached{};
     };
+    std::unique_ptr<RedZoneDecodePool> pool;
+    if (parallel) {
+        pool = std::make_unique<RedZoneDecodePool>(GetRedZonePatchThreadCount(true));
+    }
     std::optional<RedZoneAnalysisCache> analysis_cache;
+    const auto cache_start = std::chrono::steady_clock::now();
     if (parallel && red_zone_protection && covered_ranges == nullptr && !analysis_cache_path.empty()) {
         try {
-            analysis_cache.emplace(analysis_cache_path, segment_addr, segment_size, starts);
+            analysis_cache.emplace(analysis_cache_path, segment_addr, segment_size, starts, *pool);
         } catch (const std::exception&) {
             LOG_WARNING(Core_Linker, "red-zone analysis cache: could not initialize");
         }
     }
-    std::unique_ptr<RedZoneDecodePool> pool;
+    const auto cache_time = std::chrono::steady_clock::now() - cache_start;
     std::vector<DecodeSlot> batch;
     size_t batch_start = 0;
     size_t batch_end = 0;
@@ -2291,9 +2334,6 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     std::chrono::steady_clock::duration decode_time{};
     std::chrono::steady_clock::duration apply_time{};
     std::chrono::steady_clock::time_point apply_start{};
-    if (parallel) {
-        pool = std::make_unique<RedZoneDecodePool>(GetRedZonePatchThreadCount(true));
-    }
     for (size_t function_index = 0; function_index < starts.size(); ++function_index) {
         if (parallel && function_index == batch_end) {
             const auto decode_start = std::chrono::steady_clock::now();
@@ -2321,10 +2361,22 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                 try {
                     auto& slot = batch[index];
                     if (analysis_cache) {
-                        slot.cached = analysis_cache->Find(current);
-                        if (slot.cached != nullptr) {
+                        const auto* cached = analysis_cache->Find(current);
+                        if (cached != nullptr &&
+                            HashFunctionAnalysisBytes(starts[current], end - starts[current],
+                                                      segment_addr + cached->table_offset,
+                                                      cached->table_size) == cached->code) {
+                            const auto* code = reinterpret_cast<const u8*>(starts[current]);
+                            slot.original_code.assign(code, code + (end - starts[current]));
+                            slot.cached = cached;
                             slot.compact = true;
-                            slot.instruction_count = slot.cached->instruction_count_plus_one - 1;
+                            slot.instruction_count = cached->instruction_count_plus_one - 1;
+                            if (cached->table_size != 0) {
+                                slot.function.first_table_read =
+                                    segment_addr + cached->table_offset;
+                                slot.function.last_table_read =
+                                    slot.function.first_table_read + cached->table_size;
+                            }
                             return;
                         }
                     }
@@ -2351,11 +2403,18 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                         slot.compact = true;
                         slot.function.first_table_read = function.first_table_read;
                         slot.function.last_table_read = function.last_table_read;
-                        if (analysis_cache && !function.has_indirect_branch &&
-                            function.indirect_branch_targets.empty() &&
-                            function.first_table_read == UINTPTR_MAX) {
-                            analysis_cache->Record(current, slot.original_code,
-                                                   slot.instruction_count);
+                        slot.recordable =
+                            analysis_cache &&
+                            (RedZoneTableCacheEnabled() ||
+                             (!function.has_indirect_branch &&
+                              function.indirect_branch_targets.empty() &&
+                              function.first_table_read == UINTPTR_MAX));
+                        if (slot.recordable) {
+                            const bool has_table = function.first_table_read != UINTPTR_MAX;
+                            slot.digest = HashFunctionAnalysisBytes(
+                                starts[current], end - starts[current], function.first_table_read,
+                                has_table ? function.last_table_read - function.first_table_read
+                                          : 0);
                         }
                     } else {
                         slot.function = std::move(function);
@@ -2391,15 +2450,20 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
                                        function.last_table_read > starts[batch_start];
             const auto* current_code = reinterpret_cast<const u8*>(function_start);
             const bool code_changed =
-                slot.cached ? HashAnalysisBytes(current_code, function_end - function_start) !=
-                                  slot.cached->code
-                            : slot.compact && std::memcmp(slot.original_code.data(), current_code,
-                                                          slot.original_code.size()) != 0;
+                slot.compact && std::memcmp(slot.original_code.data(), current_code,
+                                            slot.original_code.size()) != 0;
             if (table_changed || code_changed) {
                 ++redecoded_count;
                 function = DecodeFunction(function_start, function_end, segment_addr, segment_end);
                 AnalyzeRedZoneLiveness(function);
             } else if (slot.compact) {
+                if (slot.recordable) {
+                    const bool has_table = function.first_table_read != UINTPTR_MAX;
+                    analysis_cache->Record(
+                        function_index, slot.digest, slot.instruction_count,
+                        has_table ? function.first_table_read - segment_addr : 0,
+                        has_table ? function.last_table_read - function.first_table_read : 0);
+                }
                 cached_count += slot.cached != nullptr;
                 ++compacted_count;
                 result.instruction_count += slot.instruction_count;
@@ -2944,9 +3008,10 @@ static RedZonePatchResult PatchSegmentStatically(u64 segment_addr, u64 segment_s
     if (parallel && batch_count != 0) {
         apply_time += std::chrono::steady_clock::now() - apply_start;
         LOG_INFO(Core_Linker,
-                 "red-zone phases: segment {:#x}, decode {} ms, apply {} ms, {} batches, "
-                 "{} serial re-decodes, {} compact functions ({} cached)",
+                 "red-zone phases: segment {:#x}, cache {} ms, decode {} ms, apply {} ms, "
+                 "{} batches, {} serial re-decodes, {} compact functions ({} cached)",
                  segment_addr,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(cache_time).count(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(decode_time).count(),
                  std::chrono::duration_cast<std::chrono::milliseconds>(apply_time).count(),
                  batch_count, redecoded_count, compacted_count, cached_count);
