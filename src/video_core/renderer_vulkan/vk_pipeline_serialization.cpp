@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+
+#include "common/diag_log.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -157,6 +160,22 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
         return false;
     }
 
+    if (defer_creates) {
+        const auto [it, is_new] = pending_compute.try_emplace(compute_key);
+        ASSERT(is_new);
+        auto pending = std::make_unique<PendingCompute>();
+        pending->key = compute_key;
+        pending->info = infos[0];
+        pending->build_info = SnapshotInfo(infos[0]);
+        pending->module = modules[0];
+        pending->sdata = std::move(sdata);
+        pending_compute_order.push_back(pending.get());
+        it.value() = std::move(pending);
+        infos.fill(nullptr);
+        modules.fill(nullptr);
+        return true;
+    }
+
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
     ASSERT(is_new);
 
@@ -293,6 +312,29 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         }
     }
 
+    if (defer_creates) {
+        const auto [it, is_new] = pending_graphics.try_emplace(graphics_key);
+        ASSERT(is_new);
+        auto pending = std::make_unique<PendingGraphics>();
+        pending->key = graphics_key;
+        for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
+            pending->infos[stage_idx] = infos[stage_idx];
+            pending->build_infos[stage_idx] = SnapshotInfo(infos[stage_idx]);
+        }
+        pending->runtime_infos = runtime_infos;
+        if (fetch_shader) {
+            pending->fetch_shader = *fetch_shader;
+        }
+        pending->modules = modules;
+        pending->sdata = std::move(sdata);
+        pending_graphics_order.push_back(pending.get());
+        it.value() = std::move(pending);
+        infos.fill(nullptr);
+        modules.fill(nullptr);
+        fetch_shader = nullptr;
+        return true;
+    }
+
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     ASSERT(is_new);
 
@@ -307,6 +349,18 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     return true;
 }
 
+static u64 preload_module_ns{};
+static u64 preload_spv_load_ns{};
+
+static vk::ShaderModule PreloadCompileSPV(std::span<const u32> spv, vk::Device device) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto module = CompileSPV(spv, device);
+    preload_module_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    return module;
+}
+
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
     auto program = std::make_unique<Program>();
     Shader::StageSpecialization spec{};
@@ -317,9 +371,13 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     }
 
     std::vector<u32> spv{};
+    const auto spv_start = std::chrono::steady_clock::now();
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
                                        fmt::format("{:#018x}_{}", program->info.pgm_hash, perm_idx),
                                        spv);
+    preload_spv_load_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - spv_start)
+                               .count();
     if (spv.empty()) {
         return false;
     }
@@ -331,7 +389,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = PreloadCompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -360,7 +418,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
                             perm_idx, program->info.hw_stage, program->info.pgm_hash);
                 return false;
             }
-            module = CompileSPV(spv, instance.GetDevice());
+            module = PreloadCompileSPV(spv, instance.GetDevice());
         }
     }
     preload_starts[stage] = spec.start;
@@ -388,6 +446,15 @@ void PipelineCache::WarmUp() {
     }
 
     Storage::DataBase::Instance().Open();
+    if (Diag::ReadSwitch("NHLPORT_PIPELINE_CACHE_PREFETCH", Diag::SwitchMode::On) !=
+        Diag::SwitchMode::Off) {
+        const auto prefetch_start = std::chrono::steady_clock::now();
+        Storage::DataBase::Instance().Prefetch();
+        LOG_INFO(Render, "Pipeline cache files read ahead in {} ms",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - prefetch_start)
+                     .count());
+    }
 
     // Check if cache is compatible
     std::vector<u8> profile_data{};
@@ -448,7 +515,8 @@ void PipelineCache::WarmUp() {
             }
         });
 
-    LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+    LOG_INFO(Render, "Preloaded {} pipelines (shader modules {} ms, SPIR-V reads {} ms)",
+             num_pipelines, preload_module_ns / 1'000'000, preload_spv_load_ns / 1'000'000);
     if (preload_binding_mismatches) {
         LOG_WARNING(Render, "{} cached pipelines skipped (stages don't match)",
                     preload_binding_mismatches);

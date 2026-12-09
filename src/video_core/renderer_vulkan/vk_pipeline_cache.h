@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -139,6 +140,43 @@ private:
     }
     void WaitWarmUpSlow();
 
+    // nhlport (CP60-19): with a background warm-up, lookups wait for the preload (keys, shader
+    // modules) only; each cached pipeline is then created once, by a warm-up worker or by the
+    // first lookup that needs it, and other users of that key wait for it alone.
+    struct PendingGraphics {
+        GraphicsPipelineKey key;
+        std::array<const Shader::Info*, MaxShaderStages> infos{};
+        std::array<const Shader::Info*, MaxShaderStages> build_infos{};
+        std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+        std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        GraphicsPipeline::SerializationSupport sdata;
+        std::unique_ptr<GraphicsPipeline> pipeline;
+        std::atomic<u8> state{};
+    };
+    struct PendingCompute {
+        ComputePipelineKey key;
+        const Shader::Info* info{};
+        const Shader::Info* build_info{};
+        vk::ShaderModule module{};
+        ComputePipeline::SerializationSupport sdata;
+        std::unique_ptr<ComputePipeline> pipeline;
+        std::atomic<u8> state{};
+    };
+    void WaitPipelines() {
+        if (!pending_merged) [[unlikely]] {
+            WaitPipelinesSlow();
+        }
+    }
+    void WaitPipelinesSlow();
+    const Shader::Info* SnapshotInfo(const Shader::Info* info);
+    bool ClaimAndBuild(PendingGraphics& pending, bool on_demand);
+    bool ClaimAndBuild(PendingCompute& pending, bool on_demand);
+    template <typename Pending>
+    bool TakePending(Pending& pending);
+    void BuildPendingPipelines();
+    void MergePendingPipelines();
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -184,6 +222,18 @@ private:
     std::atomic<bool> warmup_done{true};
     std::atomic<bool> warmup_stop{false};
     std::jthread warmup_thread;
+    bool defer_creates{};
+    bool pending_merged{true};
+    std::atomic<bool> preload_done{true};
+    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<PendingGraphics>> pending_graphics;
+    tsl::robin_map<ComputePipelineKey, std::unique_ptr<PendingCompute>> pending_compute;
+    std::vector<PendingGraphics*> pending_graphics_order;
+    std::vector<PendingCompute*> pending_compute_order;
+    tsl::robin_map<const Shader::Info*, std::unique_ptr<Shader::Info>> info_snapshots;
+    std::atomic<u32> pending_built_by_warmup{};
+    std::atomic<u32> pending_built_on_demand{};
+    std::atomic<u32> pending_waits{};
+    std::atomic<u64> pending_wait_ns{};
     const Instance& instance;
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;

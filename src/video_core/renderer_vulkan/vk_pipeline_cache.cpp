@@ -408,6 +408,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     // while the game boots; every lookup waits until it is done.
     if (Diag::ReadSwitch("NHLPORT_ASYNC_PIPELINE_WARMUP", Diag::SwitchMode::On) !=
         Diag::SwitchMode::Off) {
+        defer_creates = Diag::ReadSwitch("NHLPORT_PIPELINE_PER_KEY_WAIT", Diag::SwitchMode::On) !=
+                        Diag::SwitchMode::Off;
+        pending_merged = false;
+        preload_done.store(false, std::memory_order_relaxed);
         warmup_done.store(false, std::memory_order_relaxed);
         active_warmup.store(this, std::memory_order_release);
         warmup_thread = std::jthread{[this] {
@@ -416,7 +420,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             warmup_done.store(true, std::memory_order_release);
             warmup_done.notify_all();
         }};
-        LOG_INFO(Render_Vulkan, "CP60-18 pipeline warm-up runs in the background");
+        LOG_INFO(Render_Vulkan, "CP60-18 pipeline warm-up runs in the background{}",
+                 defer_creates ? " (CP60-19: lookups wait per pipeline)" : "");
     } else {
         RunWarmUp();
     }
@@ -437,6 +442,21 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 void PipelineCache::RunWarmUp() {
     const auto warmup_start = std::chrono::steady_clock::now();
     WarmUp();
+    if (defer_creates) {
+        LOG_INFO(Render_Vulkan,
+                 "CP60-19 pipeline preload took {} ms: {} graphics and {} compute pipelines to "
+                 "create, {} stage infos copied",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - warmup_start)
+                     .count(),
+                 pending_graphics_order.size(), pending_compute_order.size(),
+                 info_snapshots.size());
+    }
+    preload_done.store(true, std::memory_order_release);
+    preload_done.notify_all();
+    if (defer_creates) {
+        BuildPendingPipelines();
+    }
     LOG_INFO(Render_Vulkan, "Pipeline warm-up took {} ms (saved driver cache: {} KB)",
              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                                    warmup_start)
@@ -453,6 +473,186 @@ void PipelineCache::WaitWarmUpSlow() {
              std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::steady_clock::now() - start)
                  .count());
+}
+
+void PipelineCache::WaitPipelinesSlow() {
+    if (!defer_creates) {
+        WaitWarmUp();
+        pending_merged = true;
+        return;
+    }
+    if (!preload_done.load(std::memory_order_acquire)) {
+        const auto start = std::chrono::steady_clock::now();
+        preload_done.wait(false, std::memory_order_acquire);
+        LOG_INFO(Render_Vulkan, "CP60-19 waited {} ms for the pipeline preload",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count());
+    }
+    if (warmup_done.load(std::memory_order_acquire)) {
+        MergePendingPipelines();
+    }
+}
+
+const Shader::Info* PipelineCache::SnapshotInfo(const Shader::Info* info) {
+    // Building a pipeline reads image sharps from the stage info, which the GPU thread rewrites on
+    // every lookup of that program: deferred builds read a copy taken during the preload.
+    if (!info || info->images.empty()) {
+        return info;
+    }
+    const auto [it, is_new] = info_snapshots.try_emplace(info);
+    if (is_new) {
+        it.value() = std::make_unique<Shader::Info>(*info);
+    }
+    return it->second.get();
+}
+
+bool PipelineCache::ClaimAndBuild(PendingGraphics& pending, bool on_demand) {
+    u8 expected = 0;
+    if (!pending.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+        return false;
+    }
+    pending.pipeline = std::make_unique<GraphicsPipeline>(
+        instance, scheduler, desc_heap, profile, pending.key, *pipeline_cache, pending.build_infos,
+        pending.runtime_infos, pending.fetch_shader ? &*pending.fetch_shader : nullptr,
+        pending.modules, pending.sdata, true);
+    for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
+        pending.pipeline->SetStageInfo(stage, pending.infos[stage]);
+    }
+    (on_demand ? pending_built_on_demand : pending_built_by_warmup)
+        .fetch_add(1, std::memory_order_relaxed);
+    pending.state.store(2, std::memory_order_release);
+    pending.state.notify_all();
+    return true;
+}
+
+bool PipelineCache::ClaimAndBuild(PendingCompute& pending, bool on_demand) {
+    u8 expected = 0;
+    if (!pending.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+        return false;
+    }
+    pending.pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
+                                                         *pipeline_cache, pending.key,
+                                                         *pending.build_info, pending.module,
+                                                         pending.sdata, true);
+    pending.pipeline->SetStageInfo(static_cast<u32>(Shader::SwStage::Compute), pending.info);
+    (on_demand ? pending_built_on_demand : pending_built_by_warmup)
+        .fetch_add(1, std::memory_order_relaxed);
+    pending.state.store(2, std::memory_order_release);
+    pending.state.notify_all();
+    return true;
+}
+
+template <typename Pending>
+bool PipelineCache::TakePending(Pending& pending) {
+    if (!ClaimAndBuild(pending, true) && pending.state.load(std::memory_order_acquire) != 2) {
+        const auto start = std::chrono::steady_clock::now();
+        for (u8 state = pending.state.load(std::memory_order_acquire); state != 2;
+             state = pending.state.load(std::memory_order_acquire)) {
+            pending.state.wait(state, std::memory_order_acquire);
+        }
+        pending_waits.fetch_add(1, std::memory_order_relaxed);
+        pending_wait_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count(),
+                                  std::memory_order_relaxed);
+    }
+    return pending.pipeline != nullptr;
+}
+
+void PipelineCache::BuildPendingPipelines() {
+    const size_t num_graphics = pending_graphics_order.size();
+    const size_t total = num_graphics + pending_compute_order.size();
+    if (total == 0) {
+        return;
+    }
+    const auto env_u32 = [](const char* name, u32 fallback) {
+        const char* v = std::getenv(name);
+        return v && *v ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : fallback;
+    };
+    const u32 throttle_ms = env_u32("NHLPORT_PIPELINE_WARMUP_THROTTLE_MS", 0);
+    const u32 threads =
+        throttle_ms != 0
+            ? 1
+            : std::clamp(env_u32("NHLPORT_PIPELINE_WARMUP_THREADS",
+                                 std::thread::hardware_concurrency() / 4),
+                         1u, 8u);
+    const auto start = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        while (!warmup_stop.load(std::memory_order_relaxed)) {
+            const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= total) {
+                return;
+            }
+            const bool built =
+                index < num_graphics
+                    ? ClaimAndBuild(*pending_graphics_order[index], false)
+                    : ClaimAndBuild(*pending_compute_order[index - num_graphics], false);
+            if (built && throttle_ms != 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(throttle_ms));
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> helpers;
+        for (u32 i = 1; i < threads; ++i) {
+            helpers.emplace_back([&work] {
+                Common::SetCurrentThreadName("shadPS4:PipelineWarmUp");
+                work();
+            });
+        }
+        work();
+    }
+    u32 not_built = 0;
+    const auto settle = [&not_built](auto& pending) {
+        for (u8 state = pending.state.load(std::memory_order_acquire); state == 1;
+             state = pending.state.load(std::memory_order_acquire)) {
+            pending.state.wait(state, std::memory_order_acquire);
+        }
+        not_built += pending.state.load(std::memory_order_acquire) == 0;
+    };
+    for (auto* pending : pending_graphics_order) {
+        settle(*pending);
+    }
+    for (auto* pending : pending_compute_order) {
+        settle(*pending);
+    }
+    const u32 by_warmup = pending_built_by_warmup.load(std::memory_order_relaxed);
+    const u32 on_demand = pending_built_on_demand.load(std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan,
+             "CP60-19 per-pipeline warm-up: {} pipelines in {} ms, {} created by {} warm-up "
+             "threads, {} by lookups, {} not created; lookups waited {} times ({:.1f} ms); "
+             "creates {} keys",
+             total,
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - start)
+                 .count(),
+             by_warmup, threads, on_demand, not_built,
+             pending_waits.load(std::memory_order_relaxed),
+             pending_wait_ns.load(std::memory_order_relaxed) / 1e6,
+             by_warmup + on_demand + not_built == total ? "match" : "DO NOT MATCH");
+}
+
+void PipelineCache::MergePendingPipelines() {
+    for (const auto& [key, pending] : pending_graphics) {
+        if (pending->pipeline) {
+            graphics_pipelines.try_emplace(key, std::move(pending->pipeline));
+        }
+    }
+    for (const auto& [key, pending] : pending_compute) {
+        if (pending->pipeline) {
+            compute_pipelines.try_emplace(key, std::move(pending->pipeline));
+        }
+    }
+    pending_graphics_order.clear();
+    pending_compute_order.clear();
+    pending_graphics.clear();
+    pending_compute.clear();
+    info_snapshots.clear();
+    pending_merged = true;
 }
 
 void PipelineCache::StopWarmUp() {
@@ -854,7 +1054,7 @@ void PipelineCache::ReportGraphicsReuse() {
 // NHLPORT_OPT_PIPE_REUSE_VERIFY=1 runs the full lookup on every reuse, counts differences and
 // returns the full result.
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
-    WaitWarmUp();
+    WaitPipelines();
     if (!p2g_enabled) {
         return GetGraphicsPipelineFull(params);
     }
@@ -989,6 +1189,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineFull(const DrawIndirec
         return nullptr;
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    if (is_new && !pending_merged) {
+        if (const auto pending = pending_graphics.find(graphics_key);
+            pending != pending_graphics.end() && TakePending(*pending->second)) {
+            it.value() = std::move(pending->second->pipeline);
+            return it->second.get();
+        }
+    }
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
@@ -1025,11 +1232,18 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineFull(const DrawIndirec
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
-    WaitWarmUp();
+    WaitPipelines();
     if (!RefreshComputeKey()) {
         return nullptr;
     }
     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
+    if (is_new && !pending_merged) {
+        if (const auto pending = pending_compute.find(compute_key);
+            pending != pending_compute.end() && TakePending(*pending->second)) {
+            it.value() = std::move(pending->second->pipeline);
+            return it->second.get();
+        }
+    }
     if (is_new) {
         const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
         LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);

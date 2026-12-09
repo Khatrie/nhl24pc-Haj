@@ -34,6 +34,10 @@ public:
     }
     void FinishPreload();
 
+    /// Reads every file of a loose (not archived) cache on worker threads, so the first opens
+    /// (and the virus scan of freshly copied files) overlap instead of running one at a time.
+    void Prefetch();
+
     bool Save(BlobType type, const std::string& name, std::vector<u8>&& data);
     bool Save(BlobType type, const std::string& name, std::vector<u32>&& data);
 

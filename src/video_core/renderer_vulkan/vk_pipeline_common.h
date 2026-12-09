@@ -64,6 +64,10 @@ public:
     void BindResources(Cmd& cmdbuf, DescriptorWrites& set_writes,
                        const Shader::PushData& push_data) const;
 
+    void SetStageInfo(u32 index, const Shader::Info* info) {
+        stages[index] = info;
+    }
+
 protected:
     [[nodiscard]] std::string GetDebugString() const;
     void BuildDescriptorTemplateEntries(std::span<const vk::DescriptorSetLayoutBinding> bindings);

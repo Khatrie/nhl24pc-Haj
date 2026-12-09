@@ -19,6 +19,8 @@
 #include <future>
 #include <mutex>
 #include <queue>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -276,6 +278,36 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                 }
             }
         }
+    }
+}
+
+void DataBase::Prefetch() {
+    if (EmulatorSettings.IsPipelineCacheArchived()) {
+        return;
+    }
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator{cache_path, ec}) {
+        files.push_back(entry.path());
+    }
+    std::atomic<size_t> next{0};
+    const auto work = [&] {
+        std::vector<u8> data;
+        for (size_t index = next.fetch_add(1); index < files.size(); index = next.fetch_add(1)) {
+            using namespace Common::FS;
+            const auto file = IOFile{files[index], FileAccessMode::Read};
+            if (file.IsOpen()) {
+                data.resize(file.GetSize());
+                file.Read(data);
+            }
+        }
+    };
+    std::vector<std::jthread> threads;
+    for (u32 i = 0; i < 8; ++i) {
+        threads.emplace_back([&work] {
+            Common::SetCurrentThreadName("shadPS4:CachePrefetch");
+            work();
+        });
     }
 }
 
