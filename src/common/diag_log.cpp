@@ -1130,6 +1130,21 @@ constexpr std::array Fields{
     Field{"TemporalAAPostSharpeningAmount", 0x3E8, Kind::F32},
     Field{"MotionBlurQuality", 0x1C4, Kind::U32},
     Field{"HalfResEnable", 0x22B, Kind::Bool},
+    Field{"TransparencyShadowmapsEnable", 0x1EA, Kind::Bool},
+    Field{"TransparencyShadowmapsHalfRes", 0x250, Kind::Bool},
+    Field{"DistortionHalfResEnable", 0x207, Kind::Bool},
+    Field{"HalfResLensFlaresEnable", 0x23D, Kind::Bool},
+    Field{"PlanarShadowmapResolutionScale", 0x410, Kind::F32},
+    Field{"PlanarShadowmapBlurResolutionX", 0x5D4, Kind::U32},
+    Field{"PlanarShadowmapBlurResolutionY", 0x4A8, Kind::U32},
+    Field{"LocalIBLResolution", 0x430, Kind::U32},
+    Field{"SkyEnvmapResolution", 0x1A8, Kind::U32},
+    Field{"DynamicEnvmapShadowmapResolution", 0xF4, Kind::U32},
+    Field{"DistantShadowCacheResolution", 0x1CC, Kind::U32},
+    Field{"ExponentialShadowMapEnable", 0x254, Kind::Bool},
+    Field{"DxShadowmap16BitEnable", 0x259, Kind::Bool},
+    Field{"CascadedShadowmapViewsScale", 0x8C, Kind::F32},
+    Field{"MultisampleQuality", 0x78, Kind::U32},
 };
 
 bool Readable(u64 addr, u64 size) {
