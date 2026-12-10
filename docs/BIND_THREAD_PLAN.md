@@ -112,3 +112,29 @@ Both steps were sized with diagnostic counters in one match each. Neither was bu
   - Two in-run A/B matches: bind µs per draw at 2,000–2,500 draws was −17.6% [−32.5, −2.8] with 7 pairs, then +0.5% [−3.0, +4.0] with 17 pairs. Frame time flat.
   - The profile's `FindImage` self time was not the memo compare. Reverted.
 - **`MaxContinuousLocalReflectionUpdate=1` held from boot.** The game sits on "Setting up game" forever: twice, at 60 fps with no errors. Loading appears to wait for reflection updates. It cannot ship as a patch.
+
+## What a restructure could realistically deliver (research, no launches)
+
+Model built from 36,738 measured frames: three pinned CPU-vs-CPU matches with per-frame stage times for the command processor, recorder, bind thread and GPU busy. A frame counts as "slow" when any stage is 16 ms or more. The bind thread is scaled down while every other stage is left as measured:
+
+| Draws per frame | Share of frames | Slow now | Bind −15% | Bind −30% | Bind free |
+|---|---|---|---|---|---|
+| under 1,500 | 87% | 0.9% | 0.8% | 0.8% | 0.7% |
+| 1,500–2,000 | 6% | 4.0% | 3.3% | 2.9% | 2.5% |
+| 2,000–2,500 | 5% | 7.1% | 4.3% | 3.5% | 3.4% |
+| 2,500–3,000 | 1.6% | 29.4% | 9.4% | 9.4% | 9.4% |
+| 3,000+ | 0.6% | 66.3% | 26.8% | 25.4% | 25.4% |
+
+- A bind-thread cut of about 15% captures almost everything a bind-only restructure can give. Slow frames in 2,000+ draw scenes would roughly halve, from about 17% to about 7%. Going past 15% buys nothing more.
+- The remainder is set by the command processor (about 14.3 ms) and recorder (about 14.6 ms) at 3,000 or more draws. Removing it means cutting per-draw cost in all three CPU stages: a renderer-wide rewrite measured in weeks, not days.
+- Risk: no single bind lever measured today reached 5%. The costs are spread out and latency-bound, so a 15% bind cut is itself uncertain.
+
+## Game-side settings still untested (no image change expected)
+
+| Setting | Live value | Notes |
+|---|---|---|
+| `MeshCullTreeEnabled` (0x6AB) | 0 | Hierarchical CPU culling. Could remove draws in wide arena shots, but culling already leaves almost no dead draws. |
+| `MeshCullGPUEnabled` (0x5FF) | 0 | GPU cluster culling. Cuts GPU triangles, not draw count. Not useful here. |
+| `BatchedDispatchesEnabled` | unknown | Class and offset not yet found. Batches compute dispatches (about 170 per heavy frame). |
+| `ShaderInstancingMethod` | in use | Instancing is already active (G-buffer averages 11–38 instances per draw). No setting merges more. |
+| `MeshDrawCountLimit` | unknown | A cap. It would drop geometry, so it's ruled out. |
