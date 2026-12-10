@@ -105,7 +105,8 @@ bool IsVop3BEncoding(Opcode opcode) {
            opcode == Opcode::V_SUB_I32 || opcode == Opcode::V_SUBB_U32 ||
            opcode == Opcode::V_SUBREV_I32 || opcode == Opcode::V_SUBBREV_U32 ||
            opcode == Opcode::V_DIV_SCALE_F32 || opcode == Opcode::V_DIV_SCALE_F64 ||
-           opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32;
+           opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32 ||
+           opcode == Opcode::V_SUB_CO_U32;
 }
 
 GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
