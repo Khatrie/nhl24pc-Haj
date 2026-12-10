@@ -84,3 +84,22 @@ Both steps were sized with diagnostic counters in one match each. Neither was bu
 **Conclusion.** No single lever left on the bind thread is worth more than about 3–5%. The remaining options are:
 - Step 3, parallel texture and buffer resolution: high risk, an estimated 10–13%.
 - Fewer draws in the heaviest scenes, which changes visuals. Rink-glass reflections are about 300 of the roughly 2,800 draws in a cinematic frame (the 768x432 pass).
+
+## Game-side passes and whole-draw caching (December 10, 2026)
+
+**Whole-draw or command-buffer caching is ruled out.** Across consecutive captured frames, under 1% of draws reuse the same constant, vertex and index buffer addresses, because the game ring-allocates them every frame. Caching recorded draws or command buffers would almost never hit.
+
+**Planar reflections are the largest remaining game-side cost.** Live values are `MaxLocalPlanarReflectionCount=5`, `MaxContinuousLocalReflectionUpdate=unlimited`, `LocalPlanarReflectionSupersampleEnable=1`, and `PlanarShadowmapResolution` 800x450 (the 800x450 R8G8 pass, about 45 draws). In-run rotating A/B, period 40 frames, 240 s CPU-vs-CPU match, steady frames only:
+
+| Scenes (baseline draws) | Setting | Draws | Bind thread ms | Frames over 17.5 ms |
+|---|---|---|---|---|
+| 2,000 or more (11 cycles) | game values | 2,258 | 12.65 | 8.2% |
+| | `MaxContinuousLocalReflectionUpdate=1` | 2,133 | 12.15 | 4.0% |
+| | `LocalPlanarReflectionEnable=0` | 1,658 | 10.11 | 1.1% |
+| Under 1,400 (gameplay) | game values | 877 | 6.25 | 0.7% |
+| | `LocalPlanarReflectionEnable=0` | 731 | 5.46 | 0.9% |
+
+- `PlanarShadowsEnable=0` removes only about 45 draws.
+- `LocalPlanarReflectionLodScale=0.1` changes nothing.
+- Turning planar reflections off removes about 600 draws (27%) in heavy scenes, which is the 960x540 and 768x432 scene views. It is a visual change.
+- The open question is whether a lower `MaxLocalPlanarReflectionCount` keeps the main ice/glass reflection and drops the rest. Testing it needs screenshots.
