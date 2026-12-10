@@ -1313,6 +1313,82 @@ void Apply(State& s, u64 frame_no) {
     }
 }
 
+std::array<std::atomic<u64>, 32> g_writer_rip{};
+std::array<std::atomic<u32>, 32> g_writer_hits{};
+std::array<u32, 32> g_writer_logged{};
+
+LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP ||
+        (info->ContextRecord->Dr6 & 3) == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const u64 rip = (info->ContextRecord->Dr6 & 2 ? 1ull << 63 : 0) | info->ContextRecord->Rip;
+    for (size_t i = 0; i < g_writer_rip.size(); ++i) {
+        u64 expected = 0;
+        if (g_writer_rip[i].load(std::memory_order_relaxed) == rip ||
+            g_writer_rip[i].compare_exchange_strong(expected, rip)) {
+            g_writer_hits[i].fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    info->ContextRecord->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void ArmWatch(u64 first, u64 second) {
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    THREADENTRY32 te{.dwSize = sizeof(te)};
+    const DWORD pid = GetCurrentProcessId();
+    const DWORD self = GetCurrentThreadId();
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) {
+            continue;
+        }
+        const HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
+                                         THREAD_SUSPEND_RESUME,
+                                     FALSE, te.th32ThreadID);
+        if (!th) {
+            continue;
+        }
+        if (SuspendThread(th) != DWORD(-1)) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(th, &ctx)) {
+                ctx.Dr0 = first;
+                ctx.Dr1 = second;
+                ctx.Dr7 = (1ull << 0) | (1ull << 2) | (1ull << 16) | (1ull << 20);
+                SetThreadContext(th, &ctx);
+            }
+            ResumeThread(th);
+        }
+        CloseHandle(th);
+    }
+    CloseHandle(snap);
+}
+
+void LogWriters(State& s, u64 base) {
+    std::string line;
+    for (size_t i = 0; i < g_writer_rip.size(); ++i) {
+        const u64 tagged = g_writer_rip[i].load(std::memory_order_relaxed);
+        const u32 hits = g_writer_hits[i].load(std::memory_order_relaxed);
+        if (tagged == 0 || hits == g_writer_logged[i]) {
+            continue;
+        }
+        const u64 rip = tagged & ~(1ull << 63);
+        const char* field = tagged >> 63 ? "LocalLightShadowCacheEnable" : "ZPassEnable";
+        const bool in_eboot = rip >= base && rip < base + 0x10000000;
+        line += fmt::format(" {} by {}{:#x} +{}", field, in_eboot ? "eboot+" : "host ",
+                            in_eboot ? rip - base : rip, hits - g_writer_logged[i]);
+        g_writer_logged[i] = hits;
+    }
+    if (!line.empty()) {
+        WriteStamped(s, "game-settings", "writers (rip after store):" + line);
+    }
+}
+
 void Poll(State& s) {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_DIAG_GAME_SETTINGS");
@@ -1345,6 +1421,20 @@ void Poll(State& s) {
         return;
     }
     g_object.store(object, std::memory_order_release);
+    static const bool watch = [] {
+        const char* v = std::getenv("NHLPORT_DIAG_SETTINGS_WATCH");
+        return v && v[0] == '1';
+    }();
+    if (watch) {
+        static u32 polls = 0;
+        if (polls++ % 5 == 0) {
+            static const bool installed = AddVectoredExceptionHandler(1, WatchHandler) != nullptr;
+            if (installed) {
+                ArmWatch(object + 0x268, object + 0x609);
+            }
+        }
+        LogWriters(s, base);
+    }
     std::string line = Describe(object);
     if (line != last) {
         last = line;
@@ -2205,7 +2295,7 @@ void Init() {
         "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
         "NHLPORT_DIAG_GAME_SETTINGS", "NHLPORT_GAME_SETTINGS_SET", "NHLPORT_GAME_SETTINGS_AB",
-        "NHLPORT_GAME_SETTINGS_FIXED",
+        "NHLPORT_GAME_SETTINGS_FIXED", "NHLPORT_DIAG_SETTINGS_WATCH",
     };
     std::string env_line;
     for (const char* name : env_names) {
