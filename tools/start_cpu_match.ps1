@@ -10,7 +10,8 @@ param(
     [switch]$Reseed,
     [string]$GamePath,
     [switch]$FrameDiagnostics,
-    [int]$MatchSeconds = 0
+    [int]$MatchSeconds = 0,
+    [switch]$CpSample
 )
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $Roots $Name
@@ -22,6 +23,7 @@ $env:NHLPORT_PROMPT_LAYOUT = 'xbox'; $env:NHLPORT_FORCE_ANISO = '16'; $env:NHLPO
 $env:DISABLE_VK_LAYER_reshade_1 = '1'
 Remove-Item Env:NHLPORT_DIAG, Env:NHLPORT_DIAG_FRAMES, Env:NHLPORT_DIAG_MARKER_ONLY, Env:NHLPORT_CP_SAMPLE -ErrorAction SilentlyContinue
 if ($FrameDiagnostics) { $env:NHLPORT_DIAG = '1'; $env:NHLPORT_DIAG_FRAMES = '1' }
+if ($CpSample) { $env:NHLPORT_DIAG = '1'; $env:NHLPORT_CP_SAMPLE = '1' }
 # Launch fully detached (ShellExecute) so closing this console window can never take the game down with it.
 $trace = Join-Path $Roots "start_cpu_match_$Name.log"
 function T($m) { $l = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Write-Host $l; Add-Content $trace $l }

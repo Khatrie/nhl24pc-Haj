@@ -302,11 +302,6 @@ inline SwitchMode ReadSwitch(const char* env, SwitchMode unset = SwitchMode::Off
     return v[0] == '1' ? SwitchMode::On : SwitchMode::Off;
 }
 
-inline bool Watched(u64 addr, u64 size) {
-    const u64 w = C::watch_addr.load(std::memory_order_relaxed);
-    return w != 0 && w >= addr && w < addr + size;
-}
-
 inline bool AbArmOn() {
     return C::ab_arm.load(std::memory_order_relaxed) != 0;
 }
