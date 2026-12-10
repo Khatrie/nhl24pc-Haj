@@ -11,6 +11,7 @@ Usage:
   python tools/perf_report.py LOG_DIR --list-sessions
   python tools/perf_report.py LOG_DIR --trend [--session SEL] [--out trend.md]
   python tools/perf_report.py LOG_DIR --session SEL --transitions [--transitions-csv windows.csv]
+  python tools/perf_report.py LOG_DIR --scene opening [--compare CONTROL_LOG_DIR]
 
 The game stacks every run into the same log files (see tools/diag_sessions.py). A report covers
 the latest run unless --session selects others (latest, all, last:N, or IDs or any unique part of
@@ -29,6 +30,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 from collections import defaultdict
 
@@ -38,6 +40,10 @@ import diag_sessions  # noqa: E402
 SLOW_THRESHOLDS = (55.0, 45.0, 30.0)
 NATIVE30_LO, NATIVE30_HI = 31.0, 36.0
 CP_THREAD = "shadPS4:GpuCommandProcessor"
+SCENE_MARKER = re.compile(
+    r"^\[\s*\d+\.\d+\] marker: #\d+ at frame (\d+) \(gpu frame \d+\): "
+    r"scene ([a-z0-9_-]+) (start|end)$"
+)
 
 TIME_COLUMNS = [
     ("pipe_ms", "pipeline compile"),
@@ -555,6 +561,70 @@ def diag_log_for(frames_path):
     return log if os.path.exists(log) else None
 
 
+def scene_report(path, threads_override, session_spec, scenes, label):
+    frames_path, threads_path = resolve_paths(path, threads_override)
+    sessions = pick_sessions(frames_path, session_spec)
+    required = {"frame", "t_s", "dt_ms", "draws", "dispatches"}
+    if missing := required.difference(diag_sessions.fieldnames(frames_path)):
+        raise SystemExit(f"{label}: missing frame columns: {', '.join(sorted(missing))}")
+    log = diag_log_for(frames_path)
+    if log is None:
+        raise SystemExit(f"{label}: missing nhl24_diag.log beside {frames_path}")
+    meta = diag_sessions.log_info(log)
+    results = []
+    for sid in sessions:
+        markers = defaultdict(list)
+        for line in diag_sessions.log_lines(log, [sid]):
+            match = SCENE_MARKER.match(line)
+            if match:
+                frame, scene, edge = match.groups()
+                markers[scene].append((edge, int(frame)))
+        frames = load_frames(frames_path, [sid])
+        samples = load_thread_samples(threads_path, sid).get(CP_THREAD, [])
+        for scene in scenes:
+            edges = markers[scene]
+            if [edge for edge, _ in edges] != ["start", "end"]:
+                raise SystemExit(f"{label} {sid}: expected one ordered start/end pair for scene {scene}")
+            first, last = (frame for _, frame in edges)
+            rows = [row for row in frames if first <= row["frame"] <= last]
+            if len(rows) < 2 or any(row["frame"] != first + i for i, row in enumerate(rows)) or (
+                rows[-1]["frame"] != last or rows[-1]["t_s"] <= rows[0]["t_s"]
+            ):
+                raise SystemExit(f"{label} {sid}: incomplete frame interval for scene {scene} ({first}-{last})")
+            start, end = rows[0]["t_s"], rows[-1]["t_s"]
+            rows = rows[1:]
+            times = sorted(row["dt_ms"] for row in rows)
+            work = sum(row["draws"] + row["dispatches"] for row in rows)
+            coverage = sum(max(0, min(end, b) - max(start, a)) for a, b, _ in samples)
+            results.append({
+                "label": label, "session": sid, "scene": scene, "start_frame": first,
+                "end_frame": last, "seconds": end - start, "frames": len(rows),
+                "fps": len(rows) / (end - start), "p95_ms": percentile(times, 95),
+                "p99_ms": percentile(times, 99), "slow_25_pct": 100 * sum(t >= 25 for t in times) / len(times),
+                "draws_dispatches_per_frame": work / len(rows),
+                "cp_us_per_draw_dispatch": 1e6 * busy_seconds(samples, start, end) / work
+                if work and coverage >= end - start - 0.001 else None,
+                "build": meta.get(sid, {}).get("build"), "config": meta.get(sid, {}).get("config"),
+                "environment": meta.get(sid, {}).get("env"),
+            })
+    return results
+
+
+def format_scenes(results):
+    lines = ["## Visually marked scenes\n",
+             "Frame intervals run from the recorded start frame to the recorded end frame."
+             " The start frame's duration is excluded. CP cost requires thread samples covering the interval.\n",
+             "| Run | Session | Scene | Frame boundaries | Seconds | FPS | P95 ms | P99 ms | ≥25 ms | Draws+dispatches/frame | CP µs/draw+dispatch |",
+             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in results:
+        cp = r["cp_us_per_draw_dispatch"]
+        cp_text = f"{cp:.2f}" if cp is not None else "-"
+        lines.append("| {label} | {session} | {scene} | {start_frame}–{end_frame} | {seconds:.2f} |"
+                     " {fps:.1f} | {p95_ms:.2f} | {p99_ms:.2f} | {slow_25_pct:.1f}% |"
+                     " {draws_dispatches_per_frame:.0f} | {cp_text} |".format(**r, cp_text=cp_text))
+    return "\n".join(lines)
+
+
 def pick_sessions(frames_path, spec):
     ids = [sid for sid, _, _ in diag_sessions.scan(frames_path)]
     if not ids:
@@ -920,16 +990,26 @@ def main():
     ap.add_argument("--transitions", action="store_true",
                     help="append the camera-transition window section for each selected run")
     ap.add_argument("--transitions-csv", metavar="CSV", help="write one row per transition window (implies --transitions)")
+    ap.add_argument("--scene", action="append", metavar="NAME",
+                    help="report from 'scene NAME start' to 'scene NAME end'; repeat for multiple scenes")
     a = ap.parse_args()
+    if a.scene and (a.trend or a.list_sessions or a.transitions or a.transitions_csv):
+        ap.error("--scene cannot be combined with --trend, --list-sessions, or --transitions")
     if a.list_sessions:
         frames_path, _ = resolve_paths(a.target, None)
         print(diag_sessions.list_text(frames_path, diag_log_for(frames_path)))
         return
-    if a.trend:
+    if a.scene:
+        results = []
+        if a.compare:
+            results.extend(scene_report(a.compare, None, a.compare_session, a.scene, "Control"))
+        results.extend(scene_report(a.target, a.threads, a.session or "latest", a.scene, "Target"))
+        text, summary = format_scenes(results), {"scenes": results}
+    elif a.trend:
         text, summary = trend(a.target, a.session or "all", a.top)
     else:
         text, summary = analyze(a.target, a.threads, a.top, a.session or "latest")
-    if a.compare and not a.trend:
+    if a.compare and not a.trend and not a.scene:
         _, base = analyze(a.compare, None, a.top, a.compare_session)
         text += "\n" + compare(base, summary)
     if (a.transitions or a.transitions_csv) and not a.trend:
