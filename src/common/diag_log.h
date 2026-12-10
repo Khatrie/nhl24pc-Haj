@@ -423,6 +423,9 @@ bool CaptureMatchesDispatch(u64 pgm_hash);
 /// True once per marker: the present thread then requests a game screenshot for correlation.
 bool ConsumeMarkerScreenshot();
 
+/// Present thread, diagnostics off: applies NHLPORT_GRAPHICS_HIGH and NHLPORT_GAME_SETTINGS_FIXED.
+void ApplyGameSettingsOverrides();
+
 /// Present thread: one presented frame. dt_ms < 0 for the first frame.
 void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pending,
                       u64 flip_count);
