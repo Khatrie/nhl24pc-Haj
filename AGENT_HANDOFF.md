@@ -5,10 +5,12 @@ Updated December 2, 2026. This is the current performance-work handoff. Earlier 
 ## Release build (December 10, 2026)
 
 - **Branch:** `claude/project-thread-725did`. The working state is pushed as one release snapshot.
-- **Staged `release\nhl24.exe`:** SHA-256 prefix `6f1208e2`, built from this branch's source. Rollback: `release\backup\nhl24_6792dd21.exe`.
+- **Staged `release\nhl24.exe`:** SHA-256 prefix `42e17e5b`, the build that was merged to main. Rollback: `release\backup\nhl24_6f1208e2.exe`.
+- **Thread pinning is now on by default** (`Common::PinCurrentThreadToCore`, physical cores 1-4, only on CPUs with 6 or more cores; `NHLPORT_PIN_THREADS=0` turns it off). Same-build runs, pinned against unpinned: bind thread 8.12 to 6.83 µs per item at 1,000-1,500 items, and 7.39 to 5.81 at 2,000-2,500, where frames over 17.5 ms fell from 26.6% to 5.8%.
+- **Cleanup:** the experiment launchers were removed and the old handoffs moved to `docs/history/`.
 - **Launcher:** `e7ea35d2`.
 - **Game patch:** `release\user\patches\nhl24.xml` adds "Depth prepass off, spotlight shadow cache on" (01.00). It removes about 25% of draws in heavy scenes. Rollback: `release\backup\nhl24_patches_0cfa4d05.xml`. Details are in `docs/GAME_RENDERER_DEEP_DIVE.md`, under "Result (Dec 10)".
-- **Bind thread is the bottleneck:** the remaining heavy-scene slow frames are bind-thread bound (about 7-8 µs per draw above about 2,200 draws). The cheap per-draw memos were already measured neutral. The next step is planning a split of the bind work.
+- **Bind thread is the bottleneck:** the remaining heavy-scene slow frames are bind-thread bound (about 7-8 µs per draw above about 2,200 draws). The cheap per-draw memos were already measured neutral. With pinning, frames at 2,500 draws or more still reach a bind-thread time of about 17 ms at about 2,800 draws. The next step is planning a split of the bind work.
 
 ## 0. Current state (December 5, 2026, CP60)
 
