@@ -253,7 +253,7 @@ private:
     std::condition_variable done_cv;
     u64 published = 0;
     u64 consumed = 0;
-    u64 packets_published = 0;
+    u64 recorder_busy_ns = 0;
     u64 packets_consumed = 0;
     vk::CommandBuffer target{};
     bool recorder_sleeping = false;
@@ -261,7 +261,6 @@ private:
 
     // Wake-up hint for the recorder's spin; not a handover.
     std::atomic<u64> published_hint{0};
-    std::atomic<u64> recorder_busy_ns{0};
 
     // Metrics, producer side.
     struct Metrics {

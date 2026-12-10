@@ -208,7 +208,6 @@ void CommandStream::Publish() {
         std::scoped_lock lk{mutex};
         packets_consumed += RecordBatch(target, consumed, write_pos);
         published = consumed = write_pos;
-        packets_published = packets_written;
         published_local = consumed_cache = write_pos;
         return;
     }
@@ -216,7 +215,6 @@ void CommandStream::Publish() {
     {
         std::scoped_lock lk{mutex};
         published = write_pos;
-        packets_published = packets_written;
         wake = recorder_sleeping;
         metrics.peak_bytes = std::max(metrics.peak_bytes, write_pos - consumed);
         metrics.peak_packets = std::max(metrics.peak_packets, packets_written - packets_consumed);
@@ -266,44 +264,37 @@ void CommandStream::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuRecorder");
 
     u64 pos = 0;
+    std::unique_lock lk{mutex};
     while (true) {
-        // Wake-up heuristic only; the batch is taken under the mutex below.
-        if (published_hint.load(std::memory_order_relaxed) == pos) {
+        if (published == pos) {
+            lk.unlock();
             const auto spin_end = Clock::now() + RecorderSpin;
             while (published_hint.load(std::memory_order_relaxed) == pos &&
                    !stoken.stop_requested() && Clock::now() < spin_end) {
                 std::this_thread::yield();
             }
+            lk.lock();
         }
-
-        u64 end;
-        vk::CommandBuffer cmdbuf;
-        {
-            std::unique_lock lk{mutex};
-            if (published == consumed) {
-                recorder_sleeping = true;
-                const bool has_work =
-                    work_cv.wait(lk, stoken, [&] { return published != consumed; });
-                recorder_sleeping = false;
-                if (!has_work) {
-                    break;
-                }
+        if (published == pos) {
+            recorder_sleeping = true;
+            const bool has_work = work_cv.wait(lk, stoken, [&] { return published != pos; });
+            recorder_sleeping = false;
+            if (!has_work) {
+                break;
             }
-            end = published;
-            cmdbuf = target;
         }
-
+        const u64 end = published;
+        const vk::CommandBuffer cmdbuf = target;
+        lk.unlock();
         const auto start = Clock::now();
         const u64 num_packets = RecordBatch(cmdbuf, pos, end);
-        recorder_busy_ns.fetch_add(ElapsedNs(start), std::memory_order_relaxed);
-
-        {
-            std::scoped_lock lk{mutex};
-            consumed = end;
-            packets_consumed += num_packets;
-            if (producer_waiting) {
-                done_cv.notify_one();
-            }
+        const u64 busy_ns = ElapsedNs(start);
+        lk.lock();
+        recorder_busy_ns += busy_ns;
+        consumed = end;
+        packets_consumed += num_packets;
+        if (producer_waiting) {
+            done_cv.notify_one();
         }
         pos = end;
     }
@@ -350,7 +341,10 @@ u64 CommandStream::RecordBatch(vk::CommandBuffer cmdbuf, u64 begin, u64 end) {
 void CommandStream::ReportMetrics() {
     const auto now = Clock::now();
     const double secs = std::max(std::chrono::duration<double>(now - metrics.start).count(), 1e-9);
-    const u64 busy_ns = recorder_busy_ns.load(std::memory_order_relaxed);
+    const u64 busy_ns = [&] {
+        std::scoped_lock lk{mutex};
+        return recorder_busy_ns;
+    }();
     const u64 bytes = write_pos - metrics.bytes_start;
     const u64 packets = packets_written - metrics.packets_start;
     std::string drains;
