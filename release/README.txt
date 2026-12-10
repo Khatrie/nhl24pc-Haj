@@ -8,17 +8,16 @@
 3. Press PLAY. Settings (resolution, fullscreen, vsync, sharpening, controls) are in the launcher.
    Saves, profile and the shader cache are created under user\ on first run; the first minutes of
    play stutter while shaders compile, it gets smooth afterwards.
-4. If the game crashes while a match loads (right after team selection, error 0xc0000005), turn on
-   "Red zone protection (Windows)" in the launcher's quick settings and start the game again.
+4. Red zone protection is enabled automatically on Windows.
 
 Requirements: Windows 10/11 x64, a Vulkan 1.3 GPU with current drivers (NVIDIA GTX 10xx+/RTX, AMD RDNA),
 8 GB RAM (16 GB recommended), ~40 GB disk for the extracted game. A gamepad (Xbox/DualShock/DualSense)
 works out of the box; keyboard mapping is in user\input_config\default.ini.
+If a Visual C++ runtime DLL is missing, install the Microsoft Visual C++ 2015-2022 x64 Redistributable.
 
 Source, documentation and issues: https://github.com/HajDEO/nhl24pc
 
 Slovensky: spustite launcher.exe, cez "Install PKG" vyberte PKG základnej hry NHL 24 v01.00 (update
 neinštalujte: port potrebuje verziu hry 1.00, s update 1.6 hra zamrzne pri prvom vhadzovaní), hra sa
 rozbalí do game\ vedľa launchera; potom PLAY. Uložené pozície a profil
-vznikajú v user\ pri prvom spustení. Ak hra padá pri načítaní zápasu (hneď po výbere tímov), zapnite
-v launcheri "Ochrana red zone (Windows)" a spustite hru znova.
+vznikajú v user\ pri prvom spustení. Ochrana red zone je v systéme Windows zapnutá automaticky.

@@ -86,5 +86,33 @@
       <Line Type="byte" Address="0x05E71A68" Value="0x44"/>
     </PatchList>
   </Metadata>
+  <!--
+    Cheaper heavy scenes (01.00). The render loop copies the live WorldRenderSettings into its
+    per-frame copy field by field; these two loads are patched to constants.
+    1) eboot+0x72f99f4  mov al,[rsi+268h]  (ZPassEnable)                -> mov al,0 ; nop4
+       The G-buffer pass already writes depth with GEQUAL, so the depth prepass only repeats
+       geometry (200-500 extra draws in intros, anthem and replays).
+    2) eboot+0x72f87dc  mov al,[r14+609h]  (LocalLightShadowCacheEnable) -> mov al,1 ; nop5
+       Reuses spotlight shadow maps for static casters instead of redrawing them every frame.
+    Measured in automated CPU-vs-CPU matches (in-run A/B, heavy scenes): about 25% fewer draws,
+    median frame 18.8 -> 17.0 ms. Address = 0x400000 + eboot image offset.
+  -->
+  <Metadata Name="Depth prepass off, spotlight shadow cache on (fewer draws in heavy scenes)" isEnabled="true" AppVer="01.00" AppElf="eboot.bin" Author="nhlport">
+    <PatchList>
+      <Line Type="byte" Address="0x076F99F4" Value="0xB0"/>
+      <Line Type="byte" Address="0x076F99F5" Value="0x00"/>
+      <Line Type="byte" Address="0x076F99F6" Value="0x0F"/>
+      <Line Type="byte" Address="0x076F99F7" Value="0x1F"/>
+      <Line Type="byte" Address="0x076F99F8" Value="0x40"/>
+      <Line Type="byte" Address="0x076F99F9" Value="0x00"/>
+      <Line Type="byte" Address="0x076F87DC" Value="0xB0"/>
+      <Line Type="byte" Address="0x076F87DD" Value="0x01"/>
+      <Line Type="byte" Address="0x076F87DE" Value="0x0F"/>
+      <Line Type="byte" Address="0x076F87DF" Value="0x1F"/>
+      <Line Type="byte" Address="0x076F87E0" Value="0x44"/>
+      <Line Type="byte" Address="0x076F87E1" Value="0x00"/>
+      <Line Type="byte" Address="0x076F87E2" Value="0x00"/>
+    </PatchList>
+  </Metadata>
 
 </Patch>
