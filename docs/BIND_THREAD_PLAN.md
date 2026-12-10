@@ -103,3 +103,12 @@ Both steps were sized with diagnostic counters in one match each. Neither was bu
 - `LocalPlanarReflectionLodScale=0.1` changes nothing.
 - Turning planar reflections off removes about 600 draws (27%) in heavy scenes, which is the 960x540 and 768x432 scene views. It is a visual change.
 - The open question is whether a lower `MaxLocalPlanarReflectionCount` keeps the main ice/glass reflection and drops the rest. Testing it needs screenshots.
+
+## Rejected Dec 10 (later the same day)
+
+- **Texture-lookup prefetch thread (`NHLPORT_BIND_PREFETCH`).** A helper thread resolved texture bindings through the lookup memo for queued draws, using a sequence lock per memo entry and the image-set generation check on use.
+  - Verify: 0 mismatches. 1.6% of prefetches went stale.
+  - The helper served 23M lookups, about all of the on-arm hits.
+  - Two in-run A/B matches: bind µs per draw at 2,000–2,500 draws was −17.6% [−32.5, −2.8] with 7 pairs, then +0.5% [−3.0, +4.0] with 17 pairs. Frame time flat.
+  - The profile's `FindImage` self time was not the memo compare. Reverted.
+- **`MaxContinuousLocalReflectionUpdate=1` held from boot.** The game sits on "Setting up game" forever: twice, at 60 fps with no errors. Loading appears to wait for reflection updates. It cannot ship as a patch.
