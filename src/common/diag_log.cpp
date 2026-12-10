@@ -1113,6 +1113,23 @@ constexpr std::array Fields{
     Field{"DynamicEnvmapEnable", 0x235, Kind::Bool},
     Field{"SetupJobEnable", 0x200, Kind::Bool},
     Field{"PrepareDispatchListJobEnable", 0x264, Kind::Bool},
+    Field{"ShadowmapResolution", 0x144, Kind::U32},
+    Field{"ShadowmapQuality", 0x50, Kind::U32},
+    Field{"ShadowmapSliceCount", 0xC4, Kind::U32},
+    Field{"ShadowmapViewDistance", 0x194, Kind::F32},
+    Field{"ShadowmapPoissonFilterScale", 0x134, Kind::F32},
+    Field{"DistantShadowCacheEnable", 0x260, Kind::Bool},
+    Field{"LocalLightShadowAtlasSlotResolution", 0x47C, Kind::U32},
+    Field{"LocalLightShadowFilterQuality", 0x45C, Kind::U32},
+    Field{"ScreenSpaceContactShadowsEnable", 0x602, Kind::Bool},
+    Field{"SubSurfaceScatteringEnable", 0x650, Kind::Bool},
+    Field{"SubSurfaceScatteringSampleCount", 0x3C8, Kind::U32},
+    Field{"PostProcessAntialiasingMode", 0x480, Kind::U32},
+    Field{"TemporalAAQuality", 0x428, Kind::U32},
+    Field{"TemporalAAJitterCount", 0x554, Kind::U32},
+    Field{"TemporalAAPostSharpeningAmount", 0x3E8, Kind::F32},
+    Field{"MotionBlurQuality", 0x1C4, Kind::U32},
+    Field{"HalfResEnable", 0x22B, Kind::Bool},
 };
 
 bool Readable(u64 addr, u64 size) {
