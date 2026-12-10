@@ -149,3 +149,22 @@ startup (red-zone analysis, pipeline warm-up) and texture creation, both already
    cache (`LocalLightShadowCacheEnable`) only helps static casters.
 4. Treat lower-quality settings (crowd NIS LOD, shadow resolution, reflections) as an owner choice. They would
    cut draws but change the image.
+
+## Result (Dec 10): depth prepass off, spotlight shadow cache on
+
+- **Live values** (`NHLPORT_DIAG_GAME_SETTINGS=1`): `ZPassEnable=1`, `LocalLightShadowCacheEnable=0`, `ShadowOcclusionCullingEnable=0`, `FrustumSilhouetteCullingEnable=0`. Cinematic cuts turn spotlight shadows on and raise the rink-glass reflection scale from 0.5 to 1.0. That is where the 2,500-3,800-draw frames come from.
+- **Per-draw emulator cost does not change between runs** (bind thread about 6.3-7.3 µs per draw, GPU about 4-5 µs per draw), so frame time follows draw count.
+- **In-run A/B** (`NHLPORT_GAME_SETTINGS_SET/_FIXED/_AB`, settings rewritten live every 20 frames, steady frames only):
+  - Shadow-occlusion and silhouette culling: 0-5% fewer draws. Not worth shipping.
+  - Shadow cache: about 12% fewer draws in heavy scenes.
+  - Prepass off, with the cache held on: heavy scenes went from 2,571 to 1,917 draws (−25%). Median frame went from 18.8 to 16.95 ms and p90 from 24.7 to 20.1 ms. The share of frames over 17.5 ms fell from 66% to 40%. Gameplay frames did not change.
+  - Flipping either setting mid-run costs a hitch of about 10 frames. That is why it ships as a fixed patch.
+- **Where the game reads the settings** (hardware read-watch, `NHLPORT_DIAG_SETTINGS_WATCH=2`): every frame, the render loop copies the live settings field by field into its own copy.
+  - ZPassEnable is read at `eboot+0x72f99f4` (`mov al,[rsi+268h]`).
+  - The shadow cache flag is read at `eboot+0x72f87dc` (`mov al,[r14+609h]`).
+  - No game code writes either value after start-up.
+- **Patch:** `game_patches/nhl24.xml` "Depth prepass off, spotlight shadow cache on" (01.00 only) turns those two loads into constants.
+  - A draw log from a patched run shows no prepass pass (16 depth-only draws, against 200-500 before).
+  - The match ended cleanly and the screenshots look normal.
+  - A 01.60 entry still needs the 1.60 eboot.
+- **Known diag issue:** a draw-log capture (`captures/frametrace`) with the bind thread on crashes in `GpuBind`. Capture with `NHLPORT_BIND_THREAD=0`.

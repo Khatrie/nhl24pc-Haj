@@ -1296,6 +1296,14 @@ void Apply(State& s, u64 frame_no) {
         const u64 addr = object + ov.field->offset;
         const u32 size = Size(ov.field->kind);
         if (!Writable(addr, size)) {
+            static u32 skipped = 0;
+            if (skipped++ % 600 == 0) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi));
+                WriteStamped(s, "game-settings",
+                             fmt::format("override {} skipped {} times: page protect {:#x}",
+                                         ov.field->name, skipped, mbi.Protect));
+            }
             continue;
         }
         u32 current = 0;
@@ -1308,6 +1316,12 @@ void Apply(State& s, u64 frame_no) {
         const u32 target = on ? ov.bits : ov.game_bits;
         if (current != target) {
             std::memcpy(reinterpret_cast<void*>(addr), &target, size);
+            static u32 rewrites = 0;
+            if (ov.known && rewrites++ < 32) {
+                WriteStamped(s, "game-settings",
+                             fmt::format("override {} found {:#x}, wrote {:#x} (frame {})",
+                                         ov.field->name, current, target, frame_no));
+            }
         }
         ov.written_bits = target;
     }
@@ -1335,7 +1349,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-void ArmWatch(u64 first, u64 second) {
+void ArmWatch(u64 first, u64 second, bool reads) {
     const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return;
@@ -1359,7 +1373,8 @@ void ArmWatch(u64 first, u64 second) {
             if (GetThreadContext(th, &ctx)) {
                 ctx.Dr0 = first;
                 ctx.Dr1 = second;
-                ctx.Dr7 = (1ull << 0) | (1ull << 2) | (1ull << 16) | (1ull << 20);
+                const u64 rw = reads ? 3 : 1;
+                ctx.Dr7 = (1ull << 0) | (1ull << 2) | (rw << 16) | (rw << 20);
                 SetThreadContext(th, &ctx);
             }
             ResumeThread(th);
@@ -1385,7 +1400,7 @@ void LogWriters(State& s, u64 base) {
         g_writer_logged[i] = hits;
     }
     if (!line.empty()) {
-        WriteStamped(s, "game-settings", "writers (rip after store):" + line);
+        WriteStamped(s, "game-settings", "accesses (rip after access):" + line);
     }
 }
 
@@ -1421,16 +1436,24 @@ void Poll(State& s) {
         return;
     }
     g_object.store(object, std::memory_order_release);
-    static const bool watch = [] {
+    static const bool watch_byte = [&] {
         const char* v = std::getenv("NHLPORT_DIAG_SETTINGS_WATCH");
-        return v && v[0] == '1';
+        if (v && (v[0] == '1' || v[0] == '2')) {
+            C::watch_addr.store(object + 0x268, std::memory_order_relaxed);
+        }
+        return true;
     }();
+    static const char watch_mode = [] {
+        const char* v = std::getenv("NHLPORT_DIAG_SETTINGS_WATCH");
+        return v ? v[0] : '0';
+    }();
+    const bool watch = watch_mode == '1' || watch_mode == '2';
     if (watch) {
         static u32 polls = 0;
         if (polls++ % 5 == 0) {
             static const bool installed = AddVectoredExceptionHandler(1, WatchHandler) != nullptr;
             if (installed) {
-                ArmWatch(object + 0x268, object + 0x609);
+                ArmWatch(object + 0x268, object + 0x609, watch_mode == '2');
             }
         }
         LogWriters(s, base);

@@ -70,6 +70,7 @@ enum class BindPhase : u32 {
 namespace C {
 inline std::atomic<bool> enabled{false};
 inline std::atomic<u32> ab_arm{0}; ///< CP60-10 M1: in-run A/B arm, see NHLPORT_AB_PERIOD
+inline std::atomic<u64> watch_addr{0}; ///< NHLPORT_DIAG_SETTINGS_WATCH: guest byte to trace
 inline std::atomic<u64> packet_resolve_tsc{0}; ///< CP60-10 step 1: TSC ticks resolving draw packets
 inline std::atomic<u64> packet_draw_tsc{0};    ///< CP60-10 step 1: TSC ticks in packet-mode draws
 inline std::atomic<bool> bind_ops_check{false}; ///< CP60-10 step 3: NHLPORT_BIND_OPS=1
@@ -299,6 +300,11 @@ inline SwitchMode ReadSwitch(const char* env, SwitchMode unset = SwitchMode::Off
         return SwitchMode::Ab;
     }
     return v[0] == '1' ? SwitchMode::On : SwitchMode::Off;
+}
+
+inline bool Watched(u64 addr, u64 size) {
+    const u64 w = C::watch_addr.load(std::memory_order_relaxed);
+    return w != 0 && w >= addr && w < addr + size;
 }
 
 inline bool AbArmOn() {

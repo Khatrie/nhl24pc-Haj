@@ -385,6 +385,13 @@ bool BufferCache::InlineData(VAddr address, const void* data, u32 num_bytes) {
 }
 
 void BufferCache::NoteGpuWrite(VAddr device_addr, u64 size) {
+    if (Diag::Watched(device_addr, size)) [[unlikely]] {
+        static std::atomic<u32> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+            LOG_WARNING(Render, "watch: GPU write range {:#x}+{:#x} covers watched byte",
+                        device_addr, size);
+        }
+    }
     const u64 tick = scheduler.CurrentTick();
     const u64 first = device_addr >> WRITE_TICK_WINDOW_BITS;
     const u64 last = (device_addr + size - 1) >> WRITE_TICK_WINDOW_BITS;
