@@ -1,5 +1,7 @@
 # NHL24 PC performance task registry
 
+> Historical task registry: task states, assignments, approvals, estimates and next steps below may be stale. For the current priorities and evidence, use `AGENT_HANDOFF.md` (updated December 2, 2026).
+
 Persistent task list for the threading and optimization work. The owner authorized T0, T1, T2 and follow-up work on November 27, 2026 (see `AGENT_HANDOFF.md`). States: READY, RUNNING, REVIEW, BUILDING, GAMEPLAY_REQUIRED, VERIFIED, REJECTED, BLOCKED.
 
 Contracts and ownership rules are in `RENDERER_ARCHITECTURE.md`. Evidence is in `PERFORMANCE_FINDINGS.md`.

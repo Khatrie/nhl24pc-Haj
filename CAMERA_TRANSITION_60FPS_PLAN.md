@@ -1,5 +1,7 @@
 # Camera-transition 60 FPS plan
 
+> Historical plan: earlier tasks, assignments, gates and next steps may be superseded. Use `AGENT_HANDOFF.md` for current priorities and results.
+
 Written November 29, 2026. Self-contained mandate for a lead agent (Claude Code, Codex or similar) running worker agents plus an independent QA agent. Read `AGENT_HANDOFF.md` §0, `PERFORMANCE_TASKS.md`, `RENDERER_ARCHITECTURE.md` §T1/§T1-03, `T1_03_HANDOFF.md` §3 (environment rules) and `AGENTS.md` / `CONTRIBUTING.md` before starting.
 
 ## 1. Goal

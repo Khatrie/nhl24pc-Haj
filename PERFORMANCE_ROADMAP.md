@@ -1,5 +1,7 @@
 # NHL24 PC performance roadmap
 
+> Historical roadmap: task order and recommendations may be superseded. Use `AGENT_HANDOFF.md` for current priorities and results.
+
 Integration branch: `performance/cinematic-renderer-overhaul`, from `d2d799b7`. Evidence is in `PERFORMANCE_FINDINGS.md`; operations and the test protocol are in `AGENT_HANDOFF.md`.
 
 **Goal:** cinematics at a steady 55–60 FPS without changing rendering.
