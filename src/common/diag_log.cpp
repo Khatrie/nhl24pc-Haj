@@ -29,6 +29,7 @@
 
 #include "common/diag_log.h"
 #include "common/logging/log.h"
+#include "common/memory_patcher.h"
 #include "common/path_util.h"
 #include "common/thread.h"
 #include "video_core/perf_counters.h"
@@ -1050,6 +1051,189 @@ void CheckStall(State& s);
 namespace CpSampler {
 void RetargetHot(State& s);
 }
+
+// nhlport: NHLPORT_DIAG_GAME_SETTINGS=1 logs the live Frostbite WorldRenderSettings of the
+// NHL 24 v1.00 eboot whenever they change. Read-only: nothing in guest memory is written.
+namespace GameSettings {
+
+constexpr u64 SnapshotFnLoad = 0x704C5D0;   // mov rbx, [rip + manager]
+constexpr u64 SnapshotFnKey = 0x704C5F2;    // lea rcx, [rip + WorldRenderSettings type]
+constexpr u64 ManagerPtr = 0xBBDB0D0;
+constexpr u64 WorldRenderType = 0xA9A11A8;
+
+enum class Kind : u8 { Bool, U32, F32 };
+struct Field {
+    const char* name;
+    u32 offset;
+    Kind kind;
+};
+
+constexpr std::array Fields{
+    Field{"Enable", 0x226, Kind::Bool},
+    Field{"ZPassEnable", 0x268, Kind::Bool},
+    Field{"MainOpaqueZPassEnable", 0x68D, Kind::Bool},
+    Field{"ForegroundZPassEnable", 0x25B, Kind::Bool},
+    Field{"OccluderMeshZPrepassEnable", 0x220, Kind::Bool},
+    Field{"OccluderMeshZPrepassDrawEnable", 0x237, Kind::Bool},
+    Field{"OcclusionCullingEnable", 0x634, Kind::Bool},
+    Field{"OcclusionCullingWidth", 0x44C, Kind::U32},
+    Field{"OcclusionCullingHeight", 0x56C, Kind::U32},
+    Field{"OcclusionTriangleCount", 0x394, Kind::U32},
+    Field{"ShadowOcclusionCullingEnable", 0x69F, Kind::Bool},
+    Field{"ShadowOcclusionCullingWidth", 0x43C, Kind::U32},
+    Field{"ShadowOcclusionCullingHeight", 0x568, Kind::U32},
+    Field{"ShadowOcclusionTriangleCount", 0x3B4, Kind::U32},
+    Field{"FrustumSilhouetteCullingEnable", 0x657, Kind::Bool},
+    Field{"MeshCullTreeEnabled", 0x6AB, Kind::Bool},
+    Field{"MeshCullGPUEnabled", 0x5FF, Kind::Bool},
+    Field{"LightCullEnable", 0x682, Kind::Bool},
+    Field{"LocalLightShadowEnable", 0x630, Kind::Bool},
+    Field{"LocalLightShadow16BitEnable", 0x67F, Kind::Bool},
+    Field{"LocalLightShadowCacheEnable", 0x609, Kind::Bool},
+    Field{"LocalLightSmartShadowCache", 0x645, Kind::Bool},
+    Field{"LocalLightShadowAtlasSlotCount", 0x504, Kind::U32},
+    Field{"LocalLightShadowResolutionLow", 0x460, Kind::U32},
+    Field{"LocalLightShadowResolutionMedium", 0x420, Kind::U32},
+    Field{"LocalLightShadowResolutionHigh", 0x414, Kind::U32},
+    Field{"LocalLightShadowResolutionUltra", 0x364, Kind::U32},
+    Field{"MaxShadowCount", 0x374, Kind::U32},
+    Field{"PunctualLightShadowEnable", 0x6B4, Kind::Bool},
+    Field{"SpotLightsEnable", 0x6C4, Kind::Bool},
+    Field{"PlanarShadowsEnable", 0x60D, Kind::Bool},
+    Field{"LocalPlanarReflectionEnable", 0x69E, Kind::Bool},
+    Field{"LocalPlanarReflectionViewScale", 0x5A0, Kind::F32},
+    Field{"LocalPlanarReflectionLodScale", 0x58C, Kind::F32},
+    Field{"RinkGlassReflectionsViewScale", 0x454, Kind::F32},
+    Field{"DynamicEnvmapEnable", 0x235, Kind::Bool},
+    Field{"SetupJobEnable", 0x200, Kind::Bool},
+    Field{"PrepareDispatchListJobEnable", 0x264, Kind::Bool},
+};
+
+bool Readable(u64 addr, u64 size) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (addr == 0 || VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const u64 region_end = reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize;
+    return mbi.State == MEM_COMMIT && (mbi.Protect & readable) && !(mbi.Protect & PAGE_GUARD) &&
+           addr + size <= region_end;
+}
+
+template <typename T>
+bool Read(u64 addr, T& out) {
+    if (!Readable(addr, sizeof(T))) {
+        return false;
+    }
+    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+}
+
+bool RipTargetIs(u64 base, u64 insn, const u8 (&opcode)[3], u64 target) {
+    u8 bytes[7];
+    if (!Read(base + insn, bytes) || std::memcmp(bytes, opcode, 3) != 0) {
+        return false;
+    }
+    s32 disp;
+    std::memcpy(&disp, bytes + 3, 4);
+    return insn + 7 + disp == target;
+}
+
+u64 FindSettings(u64 manager, u64 type_key) {
+    u64 buckets = 0;
+    u32 count = 0;
+    if (!Read(manager + 0xC8, buckets) || !Read(manager + 0xD0, count) || count == 0) {
+        return 0;
+    }
+    u64 end_node = 0;
+    Read(buckets + u64{count} * 8, end_node);
+    u64 node = 0;
+    if (!Read(buckets + (type_key % count) * 8, node)) {
+        return 0;
+    }
+    for (u32 guard = 0; node != 0 && guard < 1024; ++guard) {
+        u64 key = 0;
+        if (!Read(node, key)) {
+            return 0;
+        }
+        if (key == type_key) {
+            u64 object = 0;
+            return node != end_node && Read(node + 8, object) ? object : 0;
+        }
+        if (!Read(node + 0x10, node)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+std::string Describe(u64 object) {
+    std::string out;
+    for (const Field& f : Fields) {
+        const u64 addr = object + f.offset;
+        std::string value = "?";
+        if (f.kind == Kind::Bool) {
+            u8 v;
+            if (Read(addr, v)) {
+                value = fmt::format("{}", v);
+            }
+        } else if (f.kind == Kind::U32) {
+            u32 v;
+            if (Read(addr, v)) {
+                value = fmt::format("{}", v);
+            }
+        } else {
+            float v;
+            if (Read(addr, v)) {
+                value = fmt::format("{:.3f}", v);
+            }
+        }
+        out += fmt::format("{}{}={}", out.empty() ? "" : " ", f.name, value);
+    }
+    return out;
+}
+
+void Poll(State& s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_DIAG_GAME_SETTINGS");
+        return v && v[0] == '1';
+    }();
+    static bool verified = false;
+    static bool rejected = false;
+    static std::string last;
+    const u64 base = MemoryPatcher::g_eboot_address;
+    if (!enabled || rejected || base == 0) {
+        return;
+    }
+    if (!verified) {
+        constexpr u8 mov_rbx[3] = {0x48, 0x8B, 0x1D};
+        constexpr u8 lea_rcx[3] = {0x48, 0x8D, 0x0D};
+        if (!RipTargetIs(base, SnapshotFnLoad, mov_rbx, ManagerPtr) ||
+            !RipTargetIs(base, SnapshotFnKey, lea_rcx, WorldRenderType)) {
+            rejected = true;
+            WriteStamped(s, "game-settings", "eboot does not match NHL 24 v1.00 layout; probe off");
+            return;
+        }
+        verified = true;
+    }
+    u64 manager = 0;
+    if (!Read(base + ManagerPtr, manager) || manager == 0) {
+        return;
+    }
+    const u64 object = FindSettings(manager, base + WorldRenderType);
+    if (object == 0) {
+        return;
+    }
+    std::string line = Describe(object);
+    if (line != last) {
+        last = line;
+        WriteStamped(s, "game-settings",
+                     fmt::format("WorldRenderSettings @ {:#x}: {}", object, line));
+    }
+}
+
+} // namespace GameSettings
 #endif
 
 void SamplerThread() {
@@ -1073,6 +1257,7 @@ void SamplerThread() {
         SampleThreads(s);
 #ifdef _WIN32
         CpSampler::RetargetHot(s);
+        GameSettings::Poll(s);
 #endif
         CheckStall(s);
         if (s.threads) {
@@ -1899,6 +2084,7 @@ void Init() {
         "NHLPORT_BIND_THREAD_VERIFY", "NHLPORT_BIND_THREAD_WAITS", "NHLPORT_BIND_THREAD_READS",
         "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
+        "NHLPORT_DIAG_GAME_SETTINGS",
     };
     std::string env_line;
     for (const char* name : env_names) {
