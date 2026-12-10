@@ -1194,6 +1194,112 @@ std::string Describe(u64 object) {
     return out;
 }
 
+std::atomic<u64> g_object{0};
+
+struct Override {
+    const Field* field;
+    u32 bits;
+    u32 game_bits = 0;
+    u32 written_bits = 0;
+    bool known = false;
+};
+
+u32 Size(Kind k) {
+    return k == Kind::Bool ? 1 : 4;
+}
+
+bool Writable(u64 addr, u64 size) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!Readable(addr, size) ||
+        VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+    constexpr DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+                               PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & writable) != 0;
+}
+
+struct Overrides {
+    std::vector<Override> list;
+    u32 period = 0;
+};
+
+Overrides& Parsed(State& s) {
+    static Overrides o = [&] {
+        Overrides r;
+        const char* spec = std::getenv("NHLPORT_GAME_SETTINGS_SET");
+        if (!spec || !*spec) {
+            return r;
+        }
+        if (const char* v = std::getenv("NHLPORT_GAME_SETTINGS_AB"); v && *v) {
+            r.period = u32(std::clamp<u64>(std::strtoull(v, nullptr, 10), 0, 100000));
+        }
+        std::string all{spec};
+        size_t pos = 0;
+        while (pos < all.size()) {
+            const size_t comma = std::min(all.find(',', pos), all.size());
+            const std::string item = all.substr(pos, comma - pos);
+            pos = comma + 1;
+            const size_t eq = item.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+            const std::string name = item.substr(0, eq);
+            const auto it = std::find_if(Fields.begin(), Fields.end(),
+                                         [&](const Field& f) { return name == f.name; });
+            if (it == Fields.end()) {
+                WriteStamped(s, "game-settings", fmt::format("unknown setting {}", name));
+                continue;
+            }
+            const char* value = item.c_str() + eq + 1;
+            u32 bits = 0;
+            if (it->kind == Kind::F32) {
+                const float f = float(std::atof(value));
+                std::memcpy(&bits, &f, 4);
+            } else {
+                bits = u32(std::strtoul(value, nullptr, 10));
+            }
+            r.list.push_back(Override{&*it, bits});
+        }
+        WriteStamped(s, "game-settings",
+                     fmt::format("{} override(s), phase period {} frames: phase 0 = game values, "
+                                 "phase i = override i alone, phase {} = all",
+                                 r.list.size(), r.period, r.list.size() + 1));
+        return r;
+    }();
+    return o;
+}
+
+void Apply(State& s, u64 frame_no) {
+    Overrides& o = Parsed(s);
+    const u64 object = g_object.load(std::memory_order_acquire);
+    if (o.list.empty() || object == 0) {
+        return;
+    }
+    const u64 phases = o.list.size() + 2;
+    const u64 phase = o.period == 0 ? phases - 1 : (frame_no / o.period) % phases;
+    for (size_t i = 0; i < o.list.size(); ++i) {
+        Override& ov = o.list[i];
+        const u64 addr = object + ov.field->offset;
+        const u32 size = Size(ov.field->kind);
+        if (!Writable(addr, size)) {
+            continue;
+        }
+        u32 current = 0;
+        std::memcpy(&current, reinterpret_cast<const void*>(addr), size);
+        if (!ov.known || current != ov.written_bits) {
+            ov.game_bits = current;
+            ov.known = true;
+        }
+        const bool on = phase == i + 1 || phase == phases - 1;
+        const u32 target = on ? ov.bits : ov.game_bits;
+        if (current != target) {
+            std::memcpy(reinterpret_cast<void*>(addr), &target, size);
+        }
+        ov.written_bits = target;
+    }
+}
+
 void Poll(State& s) {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_DIAG_GAME_SETTINGS");
@@ -1225,6 +1331,7 @@ void Poll(State& s) {
     if (object == 0) {
         return;
     }
+    g_object.store(object, std::memory_order_release);
     std::string line = Describe(object);
     if (line != last) {
         last = line;
@@ -2084,7 +2191,7 @@ void Init() {
         "NHLPORT_BIND_THREAD_VERIFY", "NHLPORT_BIND_THREAD_WAITS", "NHLPORT_BIND_THREAD_READS",
         "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
-        "NHLPORT_DIAG_GAME_SETTINGS",
+        "NHLPORT_DIAG_GAME_SETTINGS", "NHLPORT_GAME_SETTINGS_SET", "NHLPORT_GAME_SETTINGS_AB",
     };
     std::string env_line;
     for (const char* name : env_names) {
@@ -2814,6 +2921,9 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
     if (s.ab_period != 0 && frame_no % s.ab_period == 0) {
         C::ab_arm.store(arm ^ 1u, std::memory_order_relaxed);
     }
+#ifdef _WIN32
+    GameSettings::Apply(s, frame_no);
+#endif
 
     // Worst-frame list and stutter events.
     FrameRec rec{};
