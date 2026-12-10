@@ -12,7 +12,8 @@ Usage:
                              [--folded out.txt] [--out report.md]
 
   --session   which samples file (latest by default; any unique part of the session id)
-  --folded    also write folded stacks (flamegraph.pl / speedscope input) for the slow seconds
+  --folded    also write folded stacks (flamegraph.pl / speedscope input), by default for the slow
+              seconds; --folded-group busy|all picks another group
 
 Self time is where the thread was executing; inclusive time counts a function once per sample if
 it is anywhere on the stack. Frames outside nhl24.exe are shown as module+offset; "[guest/jit]"
@@ -218,6 +219,7 @@ def main():
     ap.add_argument("--map", default=None)
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--folded")
+    ap.add_argument("--folded-group", default="slow", choices=["slow", "busy", "all"])
     ap.add_argument("--out")
     a = ap.parse_args()
 
@@ -269,7 +271,7 @@ def main():
             mod_c[ntpath.basename(modules[i][2]) if i >= 0 and leaf_pc < modules[i][1] else GUEST] += n
             if len(names) > 1:
                 callers[names[0]][names[1]] += n
-            if gname == "slow" and a.folded:
+            if gname == a.folded_group and a.folded:
                 folded[";".join(reversed(names))] += n
         L.append(f"## {gdesc}: {total:,} samples\n")
         if not total:

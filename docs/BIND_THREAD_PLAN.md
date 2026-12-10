@@ -1,0 +1,86 @@
+# Bind-thread cost plan (December 10, 2026)
+
+## Where things stand
+
+The patch release (depth prepass off, spotlight shadow cache on) and thread pinning are on main.
+
+In CPU-vs-CPU matches, 1–2% of all frames are over 17.5 ms. The remaining slow frames are the heaviest ones, at about 2,800 draws. There `shadPS4:GpuBind` (B) needs about 17 ms per frame, at 5.4–5.8 µs per draw, while P, the recorder and the GPU stay under 16.7 ms. To hold 60 FPS at 2,800 draws, B has to fall to about 5.0 µs per draw, which is a 10–15% cut.
+
+## Where B's time goes
+
+Sampled on build `42e17e5b`, session `20261210-143849`, `NHLPORT_CP_SAMPLE_THREAD=bind`. The figures cover seconds with 40k or more draws per second; B was idle 44% of that time. Shares are of B's busy time:
+
+| Path | Share | Main parts |
+|---|---|---|
+| `BindBuffers` → `ObtainBuffer` | 28.7% | Page re-protection after uploads, 13.1% (`UpdatePageWatchersForRegion` 9.5%, page mutexes 3.6%). Copy-worker enqueue and wake, 5.6%. `EnsureResident`, 1.9%. Copies, 1.9%. |
+| `BindTextures` | 22.7% | `FindImage` 8.1%, self 4.6%, `FindView` 2.4%, `RefreshImage`/`UpdateImage`/portrait 2.9%, `GetBarriers` 0.9% |
+| Command writer | 8.7% | `DescriptorHeap::Commit` 2.5%, driver 2.1% |
+| Ordered ops (labels, readbacks, inline data) | about 15% | — |
+| `BeginRendering`, `ResetBindings`, `PrepareRenderState` | about 9% | — |
+
+Per heavy frame: about 500 guest write faults, about 1,200 pages (5 MB) uploaded, about 50 protect calls covering about 7,000 pages, and about 0.7 ms inside `VirtualProtect`.
+
+## Already measured and rejected
+
+The cheap levers do not move frame time:
+
+| Lever | Result |
+|---|---|
+| Obtain memo (CP60-09a) | No gain |
+| Copy batching (CP60-09b) | No gain |
+| Protect batching (M04) | No gain |
+| Pipeline/stream/fetch reuse | No gain |
+| Protect gap cap, re-tested Dec 10 with pinning | 2 matches, in-run A/B at period 60: bind µs per draw +1 to +7%, frame time flat. Rejected again. |
+
+## Plan
+
+Every step sits behind its own `NHLPORT_*` switch with `ab` support and a verify mode. Each is judged by an in-run A/B on pinned CPU-vs-CPU matches: two runs, paired windows, at 2,000 draws or more.
+
+### Step 1: stop re-protecting hot write-every-frame pages (target: the 13% share)
+
+Pages that fault again soon after they were uploaded stay unprotected and CPU-dirty ("sticky").
+
+- **What it saves:** the fault, the unprotect, the re-protect and the page-lock work.
+- **What it costs:** to keep today's semantics, where data is read at the time the CP processes the draw, a sticky page is re-uploaded on every obtain.
+- **What has to be measured first:** obtains per sticky page per frame, and the extra upload bytes and copy commands. Extra copies can break render passes, so this decides the design.
+- **Design A**, if each page is obtained only a few times per frame: always upload.
+- **Design B:** hash the page and upload only when it changed.
+- **Rules:**
+  - Only pages without GPU-written data become sticky.
+  - A GPU write ends stickiness.
+  - Stickiness decays every few hundred frames.
+- **Verify:** sticky uploads are compared against the protected path's result. 0 mismatches over a full match is required.
+
+### Step 2: repeat-binding fast path in `BindTextures` (target: about 12% of the 23%)
+
+When a slot binds the same image and view as the previous draw, and nothing invalidated it, skip `FindImage`/`FindTexture`/`FindView`. That means the same image-set generation, the image not dirty, and no rebind pending. `Transit` and the usage flags still run.
+
+- **Measure first:** the per-slot repeat rate, using a counter added to the same build as step 1.
+- **Verify:** run the full path as well and compare the image ID and view.
+
+### Step 3: only if steps 1 and 2 fall short
+
+Run the per-draw texture and buffer resolution in parallel on two bind threads. The texture and buffer caches interact (`ObtainBufferForImage`, texel buffers, image invalidation from buffer writes), so this carries the highest correctness risk. It is planned only with numbers from steps 1 and 2.
+
+## Gameplay checks
+
+None needed until a step is a candidate for default-on. After that, one full CPU-vs-CPU match per candidate checks screenshots for missing or stale geometry, which is what sticky pages would get wrong.
+
+## Results (December 10, 2026)
+
+Both steps were sized with diagnostic counters in one match each. Neither was built.
+
+**Step 1 is rejected.**
+- Per heavy frame, about 400 pages are uploaded, and only about 40 of them are hot, meaning uploaded again within two frames.
+- Hot pages sit inside large buffers that are obtained about 80,000 page-times per frame.
+- Always uploading them, or hashing them, would cost far more than the re-protection it saves.
+- The re-protect time is the `VirtualProtect` syscall itself, about 78% of `UpdatePageWatchersForRegion`. It comes mostly from pages written once, which have to be re-armed to catch their next write.
+
+**Step 2 is rejected.**
+- 47% of texture bindings repeat the previous draw's image view in the same slot.
+- The texture memo already serves 90% of `FindImage` lookups, though, and a repeat still has to touch the image (LRU), check its dirty state and find its view.
+- What a fast path could skip is about 3% of bind-thread time. That is not worth a second cache with its own invalidation rules.
+
+**Conclusion.** No single lever left on the bind thread is worth more than about 3–5%. The remaining options are:
+- Step 3, parallel texture and buffer resolution: high risk, an estimated 10–13%.
+- Fewer draws in the heaviest scenes, which changes visuals. Rink-glass reflections are about 300 of the roughly 2,800 draws in a cinematic frame (the 768x432 pass).
