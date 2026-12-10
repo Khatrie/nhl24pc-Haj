@@ -1199,6 +1199,7 @@ std::atomic<u64> g_object{0};
 struct Override {
     const Field* field;
     u32 bits;
+    bool fixed = false;
     u32 game_bits = 0;
     u32 written_bits = 0;
     bool known = false;
@@ -1222,49 +1223,60 @@ bool Writable(u64 addr, u64 size) {
 struct Overrides {
     std::vector<Override> list;
     u32 period = 0;
+    u32 rotating = 0;
 };
+
+void ParseList(State& s, const char* spec, bool fixed, Overrides& r) {
+    if (!spec || !*spec) {
+        return;
+    }
+    std::string all{spec};
+    size_t pos = 0;
+    while (pos < all.size()) {
+        const size_t comma = std::min(all.find(',', pos), all.size());
+        const std::string item = all.substr(pos, comma - pos);
+        pos = comma + 1;
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string name = item.substr(0, eq);
+        const auto it = std::find_if(Fields.begin(), Fields.end(),
+                                     [&](const Field& f) { return name == f.name; });
+        if (it == Fields.end()) {
+            WriteStamped(s, "game-settings", fmt::format("unknown setting {}", name));
+            continue;
+        }
+        const char* value = item.c_str() + eq + 1;
+        u32 bits = 0;
+        if (it->kind == Kind::F32) {
+            const float f = float(std::atof(value));
+            std::memcpy(&bits, &f, 4);
+        } else {
+            bits = u32(std::strtoul(value, nullptr, 10));
+        }
+        r.list.push_back(Override{&*it, bits, fixed});
+        r.rotating += fixed ? 0 : 1;
+    }
+}
 
 Overrides& Parsed(State& s) {
     static Overrides o = [&] {
         Overrides r;
-        const char* spec = std::getenv("NHLPORT_GAME_SETTINGS_SET");
-        if (!spec || !*spec) {
-            return r;
-        }
         if (const char* v = std::getenv("NHLPORT_GAME_SETTINGS_AB"); v && *v) {
             r.period = u32(std::clamp<u64>(std::strtoull(v, nullptr, 10), 0, 100000));
         }
-        std::string all{spec};
-        size_t pos = 0;
-        while (pos < all.size()) {
-            const size_t comma = std::min(all.find(',', pos), all.size());
-            const std::string item = all.substr(pos, comma - pos);
-            pos = comma + 1;
-            const size_t eq = item.find('=');
-            if (eq == std::string::npos) {
-                continue;
-            }
-            const std::string name = item.substr(0, eq);
-            const auto it = std::find_if(Fields.begin(), Fields.end(),
-                                         [&](const Field& f) { return name == f.name; });
-            if (it == Fields.end()) {
-                WriteStamped(s, "game-settings", fmt::format("unknown setting {}", name));
-                continue;
-            }
-            const char* value = item.c_str() + eq + 1;
-            u32 bits = 0;
-            if (it->kind == Kind::F32) {
-                const float f = float(std::atof(value));
-                std::memcpy(&bits, &f, 4);
-            } else {
-                bits = u32(std::strtoul(value, nullptr, 10));
-            }
-            r.list.push_back(Override{&*it, bits});
+        ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_FIXED"), true, r);
+        ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_SET"), false, r);
+        if (r.list.empty()) {
+            return r;
         }
         WriteStamped(s, "game-settings",
-                     fmt::format("{} override(s), phase period {} frames: phase 0 = game values, "
-                                 "phase i = override i alone, phase {} = all",
-                                 r.list.size(), r.period, r.list.size() + 1));
+                     fmt::format("{} fixed and {} rotating override(s), phase period {} frames: "
+                                 "phase 0 = game values, phase i = rotating override i alone, "
+                                 "phase {} = all",
+                                 r.list.size() - r.rotating, r.rotating, r.period,
+                                 r.rotating + 1));
         return r;
     }();
     return o;
@@ -1276,10 +1288,11 @@ void Apply(State& s, u64 frame_no) {
     if (o.list.empty() || object == 0) {
         return;
     }
-    const u64 phases = o.list.size() + 2;
+    const u64 phases = o.rotating + 2;
     const u64 phase = o.period == 0 ? phases - 1 : (frame_no / o.period) % phases;
-    for (size_t i = 0; i < o.list.size(); ++i) {
-        Override& ov = o.list[i];
+    u64 rotating_index = 0;
+    for (Override& ov : o.list) {
+        const u64 i = ov.fixed ? 0 : rotating_index++;
         const u64 addr = object + ov.field->offset;
         const u32 size = Size(ov.field->kind);
         if (!Writable(addr, size)) {
@@ -1291,7 +1304,7 @@ void Apply(State& s, u64 frame_no) {
             ov.game_bits = current;
             ov.known = true;
         }
-        const bool on = phase == i + 1 || phase == phases - 1;
+        const bool on = ov.fixed || phase == i + 1 || phase == phases - 1;
         const u32 target = on ? ov.bits : ov.game_bits;
         if (current != target) {
             std::memcpy(reinterpret_cast<void*>(addr), &target, size);
@@ -2192,6 +2205,7 @@ void Init() {
         "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
         "NHLPORT_DIAG_GAME_SETTINGS", "NHLPORT_GAME_SETTINGS_SET", "NHLPORT_GAME_SETTINGS_AB",
+        "NHLPORT_GAME_SETTINGS_FIXED",
     };
     std::string env_line;
     for (const char* name : env_names) {
