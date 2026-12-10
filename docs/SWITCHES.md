@@ -44,6 +44,7 @@ Kept so a player on other hardware or drivers can turn one feature off without a
 | `NHLPORT_PIPELINE_CACHE_PREFETCH=0` | parallel read-ahead of the shader cache |
 | `NHLPORT_LOADING_INDICATOR=0` | loading spinner before the first game frame |
 | `NHLPORT_REDZONE_PATCH_CACHE=0` | red-zone analysis cache |
+| `NHLPORT_PIN_THREADS=0` | pinning the command, recorder, copy and bind threads to physical cores 1-4 (only with 6 or more cores; `c,r,w,b` picks logical CPUs instead, with diagnostics on) |
 
 The other default-on features with a switch (`OPT_TEX_MEMO`, `OPT_SPEC_REUSE`,
 `T1_TAIL_BINDS`, `T1_STREAM_OPS`, `T1_STREAM_COPIES`, `VTX_KILL`, `DRIVER_CACHE_AUTOSAVE`,
@@ -51,7 +52,7 @@ The other default-on features with a switch (`OPT_TEX_MEMO`, `OPT_SPEC_REUSE`,
 
 ## Diagnostics
 
-`DIAG`, `DIAG_*`, `CP_SAMPLE*`, `AB_PERIOD`, `PIN_THREADS`, `STALL_WATCHDOG`, `BIND_OPS`,
+`DIAG`, `DIAG_*`, `CP_SAMPLE*`, `AB_PERIOD`, `STALL_WATCHDOG`, `BIND_OPS`,
 `T1_DRAIN_STATS`, `OPT_*_STATS`, every `*_VERIFY`, `DUMP_*`, `LOG_BIND`, `CLEAR_DEBUG`,
 `ARRAY_LOG`, `PKG_TRACE`, `TS_IDS`, `PORTRAIT_*`, `SILHOUETTE_HASH`,
 `PIPELINE_WARMUP_THROTTLE_MS`, `PIPELINE_WARMUP_THREADS`.

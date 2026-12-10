@@ -374,6 +374,7 @@ bool Rasterizer::ClaimFaultOwnership() {
 
 void Rasterizer::BindThreadMain(std::stop_token stop) {
     Common::SetCurrentThreadName("shadPS4:GpuBind");
+    Common::PinCurrentThreadToCore(3);
     Diag::RegisterBindThread();
     bind_thread_id.store(std::this_thread::get_id(), std::memory_order_relaxed);
     Diag::bind_scope_depth = 1;

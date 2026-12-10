@@ -262,6 +262,7 @@ void CommandStream::DrainSlow(DrainReason reason) {
 
 void CommandStream::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuRecorder");
+    Common::PinCurrentThreadToCore(1);
 
     u64 pos = 0;
     std::unique_lock lk{mutex};

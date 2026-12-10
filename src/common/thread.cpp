@@ -5,7 +5,11 @@
 
 #include <ctime>
 #include <string>
+#include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <thread>
+#include <vector>
 #include <fmt/format.h>
 
 #include "core/libraries/fiber/fiber.h"
@@ -280,6 +284,40 @@ void AccurateTimer::End() {
     auto now = std::chrono::high_resolution_clock::now();
     total_wait +=
         target_interval - std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time);
+}
+
+void PinCurrentThreadToCore(u32 core_index) {
+#ifdef _WIN32
+    static const std::vector<KAFFINITY> core_masks = [] {
+        std::vector<KAFFINITY> masks;
+        if (const char* v = std::getenv("NHLPORT_PIN_THREADS"); v && std::string_view{v} != "1") {
+            return masks;
+        }
+        DWORD size = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size);
+        std::vector<u8> buffer(size);
+        auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+        if (size == 0 || !GetLogicalProcessorInformationEx(RelationProcessorCore, info, &size) ||
+            GetActiveProcessorGroupCount() != 1) {
+            return masks;
+        }
+        for (DWORD offset = 0; offset < size;) {
+            const auto* entry =
+                reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+            const KAFFINITY mask = entry->Processor.GroupMask[0].Mask;
+            masks.push_back(mask & (~mask + 1));
+            offset += entry->Size;
+        }
+        std::sort(masks.begin(), masks.end());
+        if (masks.size() < 6) {
+            masks.clear();
+        }
+        return masks;
+    }();
+    if (core_index + 1 < core_masks.size()) {
+        SetThreadAffinityMask(GetCurrentThread(), core_masks[core_index + 1]);
+    }
+#endif
 }
 
 std::string GetCurrentThreadName() {
