@@ -15,7 +15,7 @@ original repository for those.
 | | |
 |---|---|
 | Original port | [HajDEO/nhl24pc](https://github.com/HajDEO/nhl24pc) – video: [NHL 24 running on PC](https://youtu.be/eGo1-W3FaYw) |
-| Ready-to-run package | [`release/`](release): `launcher.exe`, `nhl24.exe`, runtime DLLs, clean `user\` template |
+| Ready-to-run package | [Releases](https://github.com/Khatrie/nhl24pc-Haj/releases/latest): a zip with `launcher.exe`, `nhl24.exe`, runtime DLLs and a clean `user\` template |
 | Needs | your own NHL 24 PKG – US (CUSA37933) or EU (CUSA37934), base v01.00 – and a Vulkan 1.3 GPU |
 | License | GPL-2.0-or-later (same as shadPS4) |
 
@@ -73,7 +73,7 @@ CPU directly, at native speed. What the emulator provides is everything around i
 
 ## Playing
 
-1. Copy the [`release/`](release) folder somewhere you can write to (not Program Files).
+1. Download the zip from [Releases](https://github.com/Khatrie/nhl24pc-Haj/releases/latest) and extract it somewhere you can write to (not Program Files).
 2. Start `launcher.exe`. Click **Install PKG** and pick your NHL 24 **base game** package (v01.00).
    The launcher checks the title ID and the kind of package and extracts into `game\` next to the
    launcher. The 1.60 update has patch entries but limited testing.
@@ -92,7 +92,6 @@ may warn about the unsigned exe (More info → Run anyway).
 ## Repository layout
 
 ```
-release/        ready-to-run package (binaries + clean user template), rebuilt by tools\make_release.ps1
 launcher/       launcher sources (Launcher.cs), pictures, prompt packs, build script
 src/            emulator sources (shadPS4 fork; NHL-specific changes are marked "nhlport")
 externals/      third-party libraries as git submodules (clone with --recursive)
@@ -104,7 +103,7 @@ documents/      shadPS4's own documentation and README
 
 ## Building
 
-Only needed to change the emulator or launcher; players use `release/`.
+Only needed to change the emulator or launcher; players use the zip from [Releases](https://github.com/Khatrie/nhl24pc-Haj/releases/latest). `tools\make_release.ps1` assembles that package.
 
 - Windows 10/11, [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
   (MSVC v143 + Windows SDK), [LLVM](https://github.com/llvm/llvm-project/releases) (clang-cl, lld),
