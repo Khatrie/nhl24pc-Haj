@@ -2378,9 +2378,10 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
     if (cs_info) {
         for (const auto& desc : cs_info->images) {
             const auto sharp = desc.GetSharp(*cs_info);
-            line += fmt::format(" t=[{:#x} {}x{} p{} f{}{}]", sharp.Address(), +sharp.width + 1,
-                                +sharp.height + 1, +sharp.pitch + 1, u32(sharp.GetDataFmt()),
-                                desc.is_written ? " w" : "");
+            line += fmt::format(" t=[{:#x} {}x{} p{} f{} n{} t{}{}]", sharp.Address(),
+                                +sharp.width + 1, +sharp.height + 1, +sharp.pitch + 1,
+                                u32(sharp.GetDataFmt()), u32(sharp.GetNumberFmt()),
+                                u32(sharp.GetType()), desc.is_written ? " w" : "");
         }
     }
     for (const auto image_id : bound_images) {

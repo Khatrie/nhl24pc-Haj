@@ -365,6 +365,9 @@ public:
     void IMAGE_GET_LOD(const GcnInst& inst);
 
 private:
+    [[nodiscard]] IR::U32 ApplySdwaSrc(const InstOperand& operand, const IR::U32& value);
+    [[nodiscard]] IR::U32 ApplySdwaDst(const InstOperand& operand, const IR::U32& value,
+                                       const IR::U32& prev);
     template <typename T = IR::U32>
     [[nodiscard]] T GetSrc(const InstOperand& operand);
     template <typename T = IR::U32, bool is_signed = false>

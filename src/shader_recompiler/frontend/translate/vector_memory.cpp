@@ -430,6 +430,15 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
 // Image Memory
 // MIMG
 
+static void SetPackedD16Result(IR::IREmitter& ir, std::span<const IR::F32> comps,
+                               IR::VectorReg dest_reg) {
+    for (size_t i = 0; i < comps.size(); i += 2) {
+        const IR::F32 hi = i + 1 < comps.size() ? comps[i + 1] : ir.Imm32(0.f);
+        ir.SetVectorReg(dest_reg++, ir.Pack2x16(AmdGpu::NumberFormat::Float,
+                                                ir.CompositeConstruct(comps[i], hi)));
+    }
+}
+
 void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const auto& mimg = inst.control.mimg;
     IR::VectorReg addr_reg{inst.src[0].code};
@@ -456,11 +465,18 @@ void Translator::IMAGE_LOAD(bool has_mip, const GcnInst& inst) {
     const IR::Value texel =
         ir.ImageRead(ir.ImageHandle(tsharp_low, tsharp_high), body, {}, {}, info);
 
+    boost::container::static_vector<IR::F32, 4> comps;
     for (u32 i = 0; i < 4; i++) {
         if (((mimg.dmask >> i) & 1) == 0) {
             continue;
         }
-        IR::F32 value = IR::F32{ir.CompositeExtract(texel, i)};
+        comps.push_back(IR::F32{ir.CompositeExtract(texel, i)});
+    }
+    if (mimg.d16) {
+        SetPackedD16Result(ir, comps, dest_reg);
+        return;
+    }
+    for (const IR::F32& value : comps) {
         ir.SetVectorReg(dest_reg++, value);
     }
 }
@@ -489,13 +505,23 @@ void Translator::IMAGE_STORE(bool has_mip, const GcnInst& inst) {
     info.is_array.Assign(mimg.da);
     info.is_r128.Assign(mimg.r128);
 
+    boost::container::static_vector<IR::F32, 4> data;
+    if (mimg.d16) {
+        for (u32 i = 0; i < std::popcount(u32(mimg.dmask)); i += 2) {
+            const IR::Value halves = ir.Unpack2x16(AmdGpu::NumberFormat::Float,
+                                                   ir.GetVectorReg<IR::U32>(data_reg++));
+            data.push_back(IR::F32{ir.CompositeExtract(halves, 0)});
+            data.push_back(IR::F32{ir.CompositeExtract(halves, 1)});
+        }
+    }
     boost::container::static_vector<IR::F32, 4> comps;
+    u32 next_data = 0;
     for (u32 i = 0; i < 4; i++) {
         if (((mimg.dmask >> i) & 1) == 0) {
             comps.push_back(ir.Imm32(0.f));
             continue;
         }
-        comps.push_back(ir.GetVectorReg<IR::F32>(data_reg++));
+        comps.push_back(mimg.d16 ? data[next_data++] : ir.GetVectorReg<IR::F32>(data_reg++));
     }
     const IR::Value value = ir.CompositeConstruct(comps[0], comps[1], comps[2], comps[3]);
     ir.ImageWrite(ir.ImageHandle(tsharp_low, tsharp_high), body, {}, {}, value, info);
@@ -698,16 +724,22 @@ void Translator::IMAGE_SAMPLE(const GcnInst& inst) {
     const auto flags = MimgModifierFlags(mimg.mod);
 
     const IR::Value texel = EmitImageSample(ir, inst, tsharp_reg, sampler_reg, addr_reg, false, pc);
+    boost::container::static_vector<IR::F32, 4> comps;
     for (u32 i = 0; i < 4; i++) {
         if (((mimg.dmask >> i) & 1) == 0) {
             continue;
         }
-        IR::F32 value;
         if (flags.test(MimgModifier::Pcf)) {
-            value = i < 3 ? IR::F32{texel} : ir.Imm32(1.0f);
+            comps.push_back(i < 3 ? IR::F32{texel} : ir.Imm32(1.0f));
         } else {
-            value = IR::F32{ir.CompositeExtract(texel, i)};
+            comps.push_back(IR::F32{ir.CompositeExtract(texel, i)});
         }
+    }
+    if (mimg.d16) {
+        SetPackedD16Result(ir, comps, dest_reg);
+        return;
+    }
+    for (const IR::F32& value : comps) {
         ir.SetVectorReg(dest_reg++, value);
     }
 }
