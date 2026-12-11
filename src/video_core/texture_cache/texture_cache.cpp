@@ -1819,6 +1819,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
             VideoCore::Perf::tc_depth_skip.fetch_add(1, std::memory_order_relaxed);
         }
 
+        if (new_image.info.guest_address == cache_image.info.guest_address &&
+            new_image.info.guest_size == cache_image.info.guest_size) {
+            std::scoped_lock lk{new_image.mutex, cache_image.mutex};
+            if (new_image.IsUntracked()) {
+                new_image.track_addr = std::exchange(cache_image.track_addr, 0);
+                new_image.track_addr_end = std::exchange(cache_image.track_addr_end, 0);
+            }
+        }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeDepthRecreate);
         ParkAlias(cache_image_id);
         return new_image_id;
@@ -1829,9 +1837,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
 }
 
 static bool SameImageLayout(const ImageInfo& a, const ImageInfo& b) {
-    return a.guest_address == b.guest_address && a.guest_size == b.guest_size &&
-           a.pixel_format == b.pixel_format && a.type == b.type && a.resources == b.resources &&
-           a.size == b.size && a.num_bits == b.num_bits && a.num_samples == b.num_samples &&
+    return a.guest_address == b.guest_address && a.pixel_format == b.pixel_format &&
+           a.type == b.type && a.resources == b.resources && a.size == b.size && a.num_bits == b.num_bits && a.num_samples == b.num_samples &&
            a.pitch == b.pitch && a.tile_mode == b.tile_mode && a.array_mode == b.array_mode &&
            a.alt_tile == b.alt_tile && a.props.is_depth == b.props.is_depth &&
            a.props.has_stencil == b.props.has_stencil && a.props.is_block == b.props.is_block &&
@@ -3388,19 +3395,36 @@ void TextureCache::GarbageCollectImages() {
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
     };
+    static u64 gcd_calls, gcd_seen, gcd_skip_tiled, gcd_skip_tiled_bytes, gcd_skip_dl, gcd_freed,
+        gcd_freed_bytes;
+    ++gcd_calls;
+    if (gcd_calls % 500 == 0) {
+        LOG_INFO(Render, "GCDIAG tick {} used {} MB crit {} MB: seen {} skip_tiled {} ({} MB) skip_dl {} freed {} ({} MB)",
+                 gc_tick, total_used_memory >> 20, critical_gc_memory >> 20, gcd_seen,
+                 gcd_skip_tiled, gcd_skip_tiled_bytes >> 20, gcd_skip_dl, gcd_freed,
+                 gcd_freed_bytes >> 20);
+        gcd_seen = gcd_skip_tiled = gcd_skip_tiled_bytes = gcd_skip_dl = gcd_freed =
+            gcd_freed_bytes = 0;
+    }
     const auto clean_up = [&](Image& image) {
         if (num_deletions == 0) {
             return true;
         }
+        ++gcd_seen;
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         if (tiled && download) {
+            ++gcd_skip_tiled;
+            gcd_skip_tiled_bytes += image.info.guest_size;
             // This is a workaround for now. We can't handle non-linear image downloads.
             return false;
         }
         if (download && !pressured) {
+            ++gcd_skip_dl;
             return false;
         }
+        ++gcd_freed;
+        gcd_freed_bytes += image.info.guest_size;
         // nhlport (HajDEO/nhl24pc): only actual deletions count, so images the GC skips at the
         // head of the LRU no longer use up the budget and stall it.
         --num_deletions;
