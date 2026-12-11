@@ -27,6 +27,12 @@ Goal: replace the game's own TAA with NVIDIA DLAA (DLSS at 1:1), for a sharper, 
   - Its small entries (for example dw22) change sign from frame to frame at about 1/1920. That fits jitter folded into the matrix, but this is not confirmed.
   - The draw log cuts off before dw50, so a full 96-dword dump is still needed.
 
+- **Jitter, found:** captured from 4 gameplay frames, with the full 96 dwords logged and `NHLPORT_BIND_THREAD=0`. The draw trace crashes with the bind thread on.
+  - TAA constants dw68-76 are the per-frame 3x3 reconstruction weights, row-major from dy=-1 and dx=-1, and they sum to 1.
+  - They match a radial Mitchell-Netravali filter (B = C = 1/3) evaluated at `|neighbour - p|`, within 0.004. Fitted `p` per frame: (+0.36,-0.28), (-0.14,+0.05), (+0.11,+0.38), (-0.39,-0.17) px.
+  - Jitter can therefore be recovered exactly each frame by fitting `p` to those nine weights, with no projection-matrix access needed. The sign for DLSS (jitter = p or -p) still has to be confirmed with an A/B on a moving scene.
+- **dw83-92 are constant tuning values:** 2.5, 1, 50, 0.5, 0, 0, 0, 0.01, 1, 100.
+
 ## Required work
 1. Find the TAA resolve pass in the post chain. It reads scene-resolution HDR color, history, velocity and depth, and writes the resolved color.
 2. At that pass, run DLSS evaluate on the same inputs and write into the pass's output image. Then skip the game's resolve, or let it run and overwrite its result.

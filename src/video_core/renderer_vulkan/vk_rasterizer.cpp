@@ -1962,7 +1962,7 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
                     line += fmt::format(" cb=[{:#x} {} {}", addr, size, desc.is_written ? "w" : "r");
                     if (!desc.is_written && size <= 1024 && addr != 0 &&
                         memory->IsValidMapping(addr, size)) {
-                        const u32 n = std::min<u32>(size / 4, 48);
+                        const u32 n = std::min<u32>(size / 4, 96);
                         const u32* dw = std::bit_cast<const u32*>(addr);
                         line += ":";
                         for (u32 i = 0; i < n; ++i) {
