@@ -44,6 +44,33 @@ Test root: `C:\github\nhl24pc-test-roots\q4k` (`neo_mode true`, `internal_screen
 | 4K, cold cache (compiling) | 19.22 | 72.17 | 180.13 | 0 |
 | 4K, warm cache | 16.67 | 20.84 | 37.51 | 0 |
 
+## Spike reduction (replays, stoppages, scene changes)
+
+Slow 4K frames were bursts on the GpuBind thread, not GPU load (median GPU execution about 9 ms).
+Profiled causes and changes:
+
+- Mip-chain expansion: `ExpandImage` grows a 4K target one level at a time and re-uploaded the
+  whole image (up to 87 MB) at every step. When the GPU copy already fills the leading levels,
+  `RefreshImage` now uploads only the remaining levels (`ImageCopyCoveredLevels`).
+- Image deletes: `vmaDestroyImage` / dedicated frees ran on the bind thread (13% of slow seconds).
+  `DeleteImage` hands the `UniqueImage` to the `GpuImageReaper` thread. Image views stay on the
+  bind thread; destroying them elsewhere slowed the bind thread (driver lock contention).
+- Recreation: the game recreates the same render targets every frame (depth/colour alias at one
+  address). Freed images go to a pool (128 MB, 2 s) and an identical create reuses one. The pool
+  is emptied when VRAM use reaches the critical GC level, and on allocation failure.
+- Large texture uploads: `ObtainBufferForImage` splits guest copies of 2 MB or more across three
+  `GpuCopyHelper` threads in 1 MB parts.
+
+200 s CPU-vs-CPU, 130 s window from puck drop, 4K:
+
+| Build | p99 ms | frames > 30 ms | > 100 ms | crashes (VRAM) |
+|---|---|---|---|---|
+| v2026.12.11b | 45.6 to 357 | 297 (completed run) | 19 | 2 of 3 |
+| this change | 43.6 to 70.5 | 221 to 312 | 26 to 40 | 0 of 3 |
+
+Run-to-run spread at 4K is large; the 8 GB RTX 4060 runs near its VRAM limit, and the released
+build ran out of device memory in two of three matches. 1080p is unchanged (median 16.67 ms).
+
 ## Diagnostics
 
 - `user\captures\capture` + `NHLPORT_DIAG_F1_CS=<hash,...>` dumps every image bound to those dispatches.

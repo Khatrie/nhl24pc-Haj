@@ -121,7 +121,9 @@ public:
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size,
-                                                                     ImageBufferTiming* timing);
+                                                                     ImageBufferTiming* timing,
+                                                                     u32 copy_offset = 0,
+                                                                     u32 copy_size = 0);
 
     /// Return true when a region is modified from the CPU
     [[nodiscard]] bool IsRegionCpuModified(VAddr addr, size_t size);
@@ -236,6 +238,7 @@ private:
     Vulkan::StagingBufferPool& staging_pool;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
+    ParallelGuestCopy parallel_copy;
     TextureCache& texture_cache;
     std::unique_ptr<MemoryTracker> memory_tracker;
 

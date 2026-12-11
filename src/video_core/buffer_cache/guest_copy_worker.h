@@ -99,4 +99,36 @@ private:
     std::jthread thread;
 };
 
+// Splits one large guest-to-host copy across helper threads; Copy returns once all of it landed.
+class ParallelGuestCopy {
+public:
+    explicit ParallelGuestCopy(Core::MemoryManager* memory);
+
+    ParallelGuestCopy(const ParallelGuestCopy&) = delete;
+    ParallelGuestCopy& operator=(const ParallelGuestCopy&) = delete;
+
+    void Copy(VAddr addr, u8* dest, u64 size);
+
+private:
+    static constexpr u64 PartSize = 1ULL << 20;
+    static constexpr u32 NumHelpers = 3;
+
+    void Run(std::stop_token stop);
+    void Work(std::unique_lock<std::mutex>& lk);
+
+    Core::MemoryManager* memory;
+    std::mutex caller_mutex;
+    std::mutex mutex;
+    std::condition_variable_any work_cv;
+    std::condition_variable done_cv;
+    VAddr job_addr{};
+    u8* job_dest{};
+    u64 job_size{};
+    u64 num_parts{};
+    u64 next_part{};
+    u64 done_parts{};
+    u64 generation{};
+    std::array<std::jthread, NumHelpers> helpers;
+};
+
 } // namespace VideoCore

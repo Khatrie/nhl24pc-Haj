@@ -280,4 +280,54 @@ void GuestCopyWorker::Report() {
     report_start_ns = now;
 }
 
+ParallelGuestCopy::ParallelGuestCopy(Core::MemoryManager* memory_) : memory{memory_} {
+    for (auto& helper : helpers) {
+        helper = std::jthread([this](std::stop_token stop) { Run(stop); });
+    }
+}
+
+void ParallelGuestCopy::Copy(VAddr addr, u8* dest, u64 size) {
+    if (size < 2 * PartSize) {
+        memory->CopySparseMemory(addr, dest, size);
+        return;
+    }
+    std::scoped_lock caller{caller_mutex};
+    std::unique_lock lk{mutex};
+    job_addr = addr;
+    job_dest = dest;
+    job_size = size;
+    num_parts = (size + PartSize - 1) / PartSize;
+    next_part = 0;
+    done_parts = 0;
+    ++generation;
+    work_cv.notify_all();
+    Work(lk);
+    done_cv.wait(lk, [this] { return done_parts == num_parts; });
+}
+
+void ParallelGuestCopy::Work(std::unique_lock<std::mutex>& lk) {
+    while (next_part < num_parts) {
+        const u64 offset = next_part++ * PartSize;
+        const VAddr addr = job_addr + offset;
+        u8* const dest = job_dest + offset;
+        const u64 size = std::min(PartSize, job_size - offset);
+        lk.unlock();
+        memory->CopySparseMemory(addr, dest, size);
+        lk.lock();
+        if (++done_parts == num_parts) {
+            done_cv.notify_all();
+        }
+    }
+}
+
+void ParallelGuestCopy::Run(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadPS4:GpuCopyHelper");
+    u64 seen = 0;
+    std::unique_lock lk{mutex};
+    while (work_cv.wait(lk, stop, [&] { return generation != seen; })) {
+        seen = generation;
+        Work(lk);
+    }
+}
+
 } // namespace VideoCore

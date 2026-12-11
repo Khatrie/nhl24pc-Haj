@@ -65,7 +65,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                          TextureCache& texture_cache_, PageManager& tracker)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
-      memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
+      memory{Core::Memory::Instance()}, parallel_copy{memory}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
       stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
@@ -1087,7 +1087,8 @@ void BufferCache::CountStreamCopy(VAddr device_addr, u32 size) {
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size,
-                                                               ImageBufferTiming* timing) {
+                                                               ImageBufferTiming* timing,
+                                                               u32 copy_offset, u32 copy_size) {
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size, false, false, timing);
     }
@@ -1096,7 +1097,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
     const auto copy_start = timing ? Clock::now() : Clock::time_point{};
-    memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+    if (copy_size == 0) {
+        copy_offset = 0;
+        copy_size = size;
+    }
+    parallel_copy.Copy(device_addr + copy_offset, staging.mapped + copy_offset, copy_size);
     const auto flush_start = timing ? Clock::now() : Clock::time_point{};
     staging.Flush();
     if (timing) {
