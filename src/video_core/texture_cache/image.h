@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <optional>
 
@@ -69,7 +70,7 @@ struct UniqueImage {
     static void Recycle(UniqueImage&& image);
 
     /// Destroys kept images that waited too long, or all of them.
-    static void TrimRecycled(bool all);
+    static void TrimRecycled(std::chrono::milliseconds max_age = {});
 
     operator vk::Image() const {
         return image;

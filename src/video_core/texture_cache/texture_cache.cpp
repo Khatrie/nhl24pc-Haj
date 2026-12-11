@@ -109,7 +109,7 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 TextureCache::~TextureCache() {
     reap_thread = {};
     reap_queue.clear();
-    UniqueImage::TrimRecycled(true);
+    UniqueImage::TrimRecycled();
 }
 
 void TextureCache::ReapImages(std::stop_token stop) {
@@ -125,7 +125,7 @@ void TextureCache::ReapImages(std::stop_token stop) {
         for (auto& image : dead) {
             UniqueImage::Recycle(std::move(image));
         }
-        UniqueImage::TrimRecycled(false);
+        UniqueImage::TrimRecycled(std::chrono::seconds{2});
     }
 }
 
@@ -1790,7 +1790,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         auto new_info = requested_info;
         new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
         new_info.UpdateSize();
-        const auto new_image_id = CreateImage(new_info);
+        auto new_image_id = ReviveParkedAlias(new_info);
+        if (!new_image_id) {
+            new_image_id = CreateImage(new_info);
+        }
 
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
@@ -1816,14 +1819,84 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
             VideoCore::Perf::tc_depth_skip.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Free the cache image.
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeDepthRecreate);
-        FreeImage(cache_image_id);
+        ParkAlias(cache_image_id);
         return new_image_id;
     }
 
     // Will be handled by view
     return cache_image_id;
+}
+
+static bool SameImageLayout(const ImageInfo& a, const ImageInfo& b) {
+    return a.guest_address == b.guest_address && a.guest_size == b.guest_size &&
+           a.pixel_format == b.pixel_format && a.type == b.type && a.resources == b.resources &&
+           a.size == b.size && a.num_bits == b.num_bits && a.num_samples == b.num_samples &&
+           a.pitch == b.pitch && a.tile_mode == b.tile_mode && a.array_mode == b.array_mode &&
+           a.alt_tile == b.alt_tile && a.props.is_depth == b.props.is_depth &&
+           a.props.has_stencil == b.props.has_stencil && a.props.is_block == b.props.is_block &&
+           a.props.is_volume == b.props.is_volume && a.stencil_addr == b.stencil_addr &&
+           a.stencil_size == b.stencil_size;
+}
+
+// NHL 24 switches the same memory between a depth target and a colour target every frame. The
+// image of the other kind is kept unregistered and brought back instead of creating a new one.
+ImageId TextureCache::ReviveParkedAlias(const ImageInfo& info) {
+    const auto it = std::ranges::find_if(parked_aliases, [&](const ParkedAlias& parked) {
+        return SameImageLayout(slot_images[parked.image_id].info, info);
+    });
+    if (it == parked_aliases.end()) {
+        return {};
+    }
+    const ImageId image_id = it->image_id;
+    parked_aliases.erase(it);
+    Image& image = slot_images[image_id];
+    image.info = info;
+    image.flags = ImageFlagBits::Dirty;
+    image.binding = {};
+    image.usage = {};
+    image.hash = 0;
+    image.cpu_fault_count = 0;
+    image.fault_frames = 0;
+    image.last_fault_frame = ~u64{0};
+    image.cp_written = false;
+    image.streamed = false;
+    image.streamed_refresh_frame = ~u64{0};
+    image.DisassociateDepth();
+    RegisterImage(image_id);
+    return image_id;
+}
+
+void TextureCache::ParkAlias(ImageId image_id) {
+    static constexpr size_t MaxParkedAliases = 8;
+    Image& image = slot_images[image_id];
+    {
+        std::scoped_lock lk{image.mutex};
+        UntrackImage(image_id);
+    }
+    UnregisterImage(image_id);
+    UnlinkMeta(image, MetaType::CMask);
+    UnlinkMeta(image, MetaType::FMask);
+    UnlinkMeta(image, MetaType::HTile);
+    {
+        std::unique_lock lk{download_images_mutex};
+        download_images.erase(image_id);
+    }
+    parked_aliases.push_back({image_id, gc_tick});
+    if (parked_aliases.size() > MaxParkedAliases) {
+        DeleteImage(parked_aliases.front().image_id);
+        parked_aliases.erase(parked_aliases.begin());
+    }
+}
+
+void TextureCache::ExpireParkedAliases(u64 max_idle_ticks) {
+    std::erase_if(parked_aliases, [&](const ParkedAlias& parked) {
+        if (gc_tick - parked.tick < max_idle_ticks) {
+            return false;
+        }
+        DeleteImage(parked.image_id);
+        return true;
+    });
 }
 
 std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
@@ -3300,7 +3373,8 @@ void TextureCache::GarbageCollectImages() {
         return;
     }
     if (total_used_memory >= critical_gc_memory) {
-        UniqueImage::TrimRecycled(true);
+        UniqueImage::TrimRecycled(std::chrono::milliseconds{250});
+        ExpireParkedAliases(NUM_FRAMES_BEFORE_REMOVAL);
     }
     bool pressured = false;
     bool aggresive = false;
@@ -3438,6 +3512,7 @@ void TextureCache::CollectStaleAliases() {
 
 void TextureCache::RunGarbageCollector() {
     CollectStaleAliases();
+    ExpireParkedAliases(4 * NUM_FRAMES_BEFORE_REMOVAL);
     GarbageCollectImages();
     GarbageCollectSamplers();
     ++gc_tick;

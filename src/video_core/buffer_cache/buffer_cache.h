@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <thread>
@@ -57,6 +58,7 @@ class BufferCache {
     static constexpr u64 ARENA_PAGE_SIZE = u64{1} << ARENA_PAGE_BITS;
     static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
+    static constexpr u64 ARENA_CHUNK_SIZE = 64_MB;
     static constexpr u64 STREAM_THRESHOLD = 16_KB;
 
 public:
@@ -177,6 +179,7 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
+    void AllocateArenaChunk(u64 size);
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 
     struct ReadbackWaiter {
@@ -289,6 +292,12 @@ private:
     IntervalList<Backing> resident_ranges;
 
     u32 arena_memory_type_index{};
+    std::optional<u32> arena_fallback_memory_type_index;
+    vk::DeviceMemory arena_chunk{};
+    u64 arena_chunk_size{};
+    u64 arena_chunk_used{};
+    u64 arena_chunks{};
+    u64 arena_resident_bytes{};
     u32 block_size{};
     u32 block_shift{};
     u32 blocks_per_arena_page{};

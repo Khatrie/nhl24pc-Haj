@@ -61,15 +61,26 @@ Profiled causes and changes:
 - Large texture uploads: `ObtainBufferForImage` splits guest copies of 2 MB or more across three
   `GpuCopyHelper` threads in 1 MB parts.
 
+- Depth/colour aliases: the game binds the same memory as D32S8 depth and as an R32F render
+  target several times a frame (about 130,000 recreations in a 4-minute match, mostly 1600x1800
+  and 1920x2160). The replaced image is parked unregistered (`ParkAlias`, up to 8) and brought
+  back when the other kind is requested again (`ReviveParkedAlias`), so no Vulkan image is
+  created. Parked images expire after 128 GC ticks idle, or 32 at the critical VRAM level.
+  Image-creation CPU time per match: about 17 s before, 1 to 4 s after.
+- 4K crash: `EnsureResident` made one `vkAllocateMemory` per newly resident range (often 64 KB)
+  and never frees arena memory, so a match reached thousands of allocations and the driver
+  returned `ErrorOutOfDeviceMemory` (seen with 1 GB resident). Arena memory now comes from 64 MB
+  blocks (about 20 per match). If a block cannot be allocated, the reuse pool is emptied and it
+  retries, then falls back to a memory type on another heap when the device offers one.
+
 200 s CPU-vs-CPU, 130 s window from puck drop, 4K:
 
-| Build | p99 ms | frames > 30 ms | > 100 ms | crashes (VRAM) |
+| Build | p99 ms | frames > 30 ms | > 100 ms | crashes |
 |---|---|---|---|---|
-| v2026.12.11b | 45.6 to 357 | 297 (completed run) | 19 | 2 of 3 |
-| this change | 43.6 to 70.5 | 221 to 312 | 26 to 40 | 0 of 3 |
+| v2026.12.11b | 45.6 to 357 | 297 (one completed run) | 19 | 2 of 3 |
+| final | 33.6 to 76.7 (median of runs 46) | 107 to 382 | 14 to 41 | 0 of 6 |
 
-Run-to-run spread at 4K is large; the 8 GB RTX 4060 runs near its VRAM limit, and the released
-build ran out of device memory in two of three matches. 1080p is unchanged (median 16.67 ms).
+Run-to-run spread at 4K is large (the match content differs between runs). 1080p is unchanged.
 
 ## Diagnostics
 

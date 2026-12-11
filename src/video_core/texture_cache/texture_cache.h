@@ -544,6 +544,15 @@ private:
     ImageId TexMemoReplay(const TexMemoEntry& entry, ImageDesc& desc);
     void TexMemoReport();
 
+    ImageId ReviveParkedAlias(const ImageInfo& info);
+    void ParkAlias(ImageId image_id);
+    void ExpireParkedAliases(u64 max_idle_ticks);
+    struct ParkedAlias {
+        ImageId image_id;
+        u64 tick;
+    };
+    std::vector<ParkedAlias> parked_aliases;
+
     void ReapImages(std::stop_token stop);
     std::mutex reap_mutex;
     std::condition_variable_any reap_cv;

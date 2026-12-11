@@ -117,7 +117,6 @@ struct RecycledImage {
 };
 
 constexpr vk::DeviceSize RecycleBudget = 128ULL << 20;
-constexpr auto RecycleMaxAge = std::chrono::seconds{2};
 
 std::mutex recycle_mutex;
 std::vector<RecycledImage> recycled_images;
@@ -162,13 +161,13 @@ void UniqueImage::Recycle(UniqueImage&& image) {
     DestroyRecycled(evicted);
 }
 
-void UniqueImage::TrimRecycled(bool all) {
+void UniqueImage::TrimRecycled(std::chrono::milliseconds max_age) {
     std::vector<RecycledImage> evicted;
     {
         std::scoped_lock lk{recycle_mutex};
         const auto now = std::chrono::steady_clock::now();
         std::erase_if(recycled_images, [&](const RecycledImage& entry) {
-            if (!all && now - entry.parked < RecycleMaxAge) {
+            if (now - entry.parked < max_age) {
                 return false;
             }
             recycled_bytes -= entry.size_bytes;
@@ -214,7 +213,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
     if (result != VK_SUCCESS) {
-        TrimRecycled(true);
+        TrimRecycled();
         result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                 &allocation, &alloc_info);
     }

@@ -230,6 +230,15 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
                        reqs.memoryTypeBits)
             .value();
+    const auto& memory_props = instance.GetMemoryProperties();
+    const u32 arena_heap = memory_props.memoryTypes[arena_memory_type_index].heapIndex;
+    for (u32 i = 0; i < memory_props.memoryTypeCount; ++i) {
+        if (((reqs.memoryTypeBits >> i) & 1) != 0 &&
+            memory_props.memoryTypes[i].heapIndex != arena_heap) {
+            arena_fallback_memory_type_index = i;
+            break;
+        }
+    }
 
     const u64 bda_pagetable_size =
         (blocks_per_arena_page * NUM_ARENA_PAGES) * sizeof(vk::DeviceAddress);
@@ -1188,6 +1197,40 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     return new_arena;
 }
 
+// Arena memory is never released, so it is taken from large blocks: one allocation per block
+// keeps the process far below the driver's allocation count limit.
+void BufferCache::AllocateArenaChunk(u64 size) {
+    const vk::MemoryAllocateFlagsInfo alloc_flags = {
+        .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+    };
+    vk::MemoryAllocateInfo alloc_info = {
+        .pNext = &alloc_flags,
+        .allocationSize = size,
+        .memoryTypeIndex = arena_memory_type_index,
+    };
+    const auto device = instance.GetDevice();
+    auto result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
+    if (result == vk::Result::eErrorOutOfDeviceMemory) {
+        UniqueImage::TrimRecycled();
+        result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
+    }
+    if (result == vk::Result::eErrorOutOfDeviceMemory && arena_fallback_memory_type_index) {
+        LOG_WARNING(Render_Vulkan,
+                    "Video memory is full: placing {} MB of GPU buffer memory in system memory",
+                    size >> 20);
+        alloc_info.memoryTypeIndex = *arena_fallback_memory_type_index;
+        result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
+    }
+    ASSERT_MSG(result == vk::Result::eSuccess,
+               "Failed to allocate {} KB of arena memory ({} MB in {} blocks so far): {}",
+               size >> 10, arena_resident_bytes >> 20, arena_chunks, vk::to_string(result));
+    arena_chunk_size = size;
+    arena_chunk_used = 0;
+    ++arena_chunks;
+    LOG_INFO(Render_Vulkan, "GPU buffer arena: block {} ({} MB), {} MB resident", arena_chunks,
+             size >> 20, arena_resident_bytes >> 20);
+}
+
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
     u32 resident_blocks{};
     IntervalList bind_ranges;
@@ -1202,21 +1245,19 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     ++resident_binds;
     BumpObtainMemoGeneration();
 
-    const vk::MemoryAllocateFlagsInfo alloc_flags = {
-        .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
-    };
-    const vk::MemoryAllocateInfo alloc_info = {
-        .pNext = &alloc_flags,
-        .allocationSize = resident_blocks << block_shift,
-        .memoryTypeIndex = arena_memory_type_index,
-    };
-    const auto device_memory = Vulkan::Check(instance.GetDevice().allocateMemory(alloc_info));
+    const u64 resident_bytes = u64{resident_blocks} << block_shift;
+    if (!arena_chunk || arena_chunk_used + resident_bytes > arena_chunk_size) {
+        AllocateArenaChunk(std::max(resident_bytes, ARENA_CHUNK_SIZE));
+    }
+    const vk::DeviceMemory device_memory = arena_chunk;
+    arena_resident_bytes += resident_bytes;
 
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
 
-    u64 memory_offset{};
+    u64 memory_offset = arena_chunk_used;
+    arena_chunk_used += resident_bytes;
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
