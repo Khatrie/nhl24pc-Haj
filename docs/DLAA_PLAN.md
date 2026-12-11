@@ -13,6 +13,15 @@ Goal: replace the game's own TAA with NVIDIA DLAA (DLSS at 1:1), for a sharper, 
 - Depth uses reverse Z (GEQUAL), so the bridge needs `depth_inverted = 1`.
 - TAA is PostProcessAntialiasingMode 7 at TemporalAAQuality 1. The jitter sequence comes from TemporalAAJitterCount, which reads 389 in gameplay.
 
+## Findings (2026-12-11, frame f10524 of release/user/captures/drawlog_1518.txt and a shader dump)
+- **TAA resolve:** compute shader `0xdd42a1cc`, a 240x135 dispatch of 8x8 groups (1080p). It runs right after the velocity and forward passes.
+  - It reads velocity R16G16F (`0x1105c80000`), depth D32 (`0x11006e8000`), an R8 1080p mask, the current HDR colour R11G11B10 (`0x1107a50000`) and three ping-pong history pairs that swap every frame (f1, f2 and f9).
+  - It writes four storage images. The resolved colour `0x1101a98000` (R11G11B10) is read next by the motion-blur pixel shader `0xf1ed2f46`.
+- **Velocity dilation:** pixel shader `0x83657666` writes a dilated R16G16F copy (`0x1102290000`), which motion blur uses.
+- **Motion-vector convention:** the resolve takes the velocity at the nearest-depth texel in a 3x3 neighbourhood. It then computes `prevUV = uv - (0.5*mv.x, -0.5*mv.y)`, so velocity is the current-minus-previous offset in NDC units.
+  - The bridge expects render-resolution pixels pointing from current to previous. The conversion is `(-0.5*W*mv.x, +0.5*H*mv.y)`, done in a small compute pass or as a DLSS motion-vector scale.
+- **Constant buffer:** the resolve reads dwords 0-6, 11, 13, 15-19, 68-76, 80/81, 83-86, 88 and 90-92. The jitter offset is still to be identified among them, most likely the pairs 0/1 or 90/91 used in the final resolve. Next step: dump that buffer for a few frames and look for a pair that changes every frame within ±0.5 px.
+
 ## Required work
 1. Find the TAA resolve pass in the post chain. It reads scene-resolution HDR color, history, velocity and depth, and writes the resolved color.
 2. At that pass, run DLSS evaluate on the same inputs and write into the pass's output image. Then skip the game's resolve, or let it run and overwrite its result.
