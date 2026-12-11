@@ -45,6 +45,7 @@ inline std::atomic<u32> draw_trace{0};  ///< per-draw / image lifetime logging a
 inline std::mutex dump_mutex;
 inline std::vector<u64> dump_image_addrs;
 inline std::vector<u32> dump_image_draws; ///< per address: 0 = first binding, N = after N-th target draw
+inline std::vector<u32> dump_image_widths; ///< per address: 0 = any, else only an image this wide
 inline std::atomic<u32> dump_pending{0};
 /// nhlport: hotkey capture (F1 with diagnostics on, sdl_window.cpp): draw log for the next N frames
 /// and a raw dump of every image bound to the next dispatch of the compute shader with this hash

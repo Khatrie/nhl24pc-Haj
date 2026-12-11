@@ -448,6 +448,10 @@ private:
     void DepthStencilCopy(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::DepthView depth_view,
                           AmdGpu::DepthControl depth_control, VAddr htile_address,
                           AmdGpu::CbDbExtent hint);
+    void DepthToColorCopy(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::DepthView depth_view,
+                          AmdGpu::DepthControl depth_control, VAddr htile_address,
+                          AmdGpu::CbDbExtent db_hint, const AmdGpu::ColorBuffer& col_buf,
+                          AmdGpu::CbDbExtent cb_hint);
     void EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint);
     /// nhlport: fast-clear value of a colour buffer, with diagnostics for targets whose CMASK a
     /// shader reads (see TextureCache::MarkMetaShaderRead).

@@ -589,6 +589,19 @@ bool Rasterizer::FilterDraw() {
         });
         return false;
     }
+    if (!cb_disabled && regs.depth_render_control.depth_copy && regs.depth_buffer.DepthValid() &&
+        regs.color_buffers[0]) {
+        LOG_TRACE(Render_Vulkan, "Performing depth to color copy");
+        RunDrained([this, depth_buffer = regs.depth_buffer, depth_view = regs.depth_view,
+                    depth_control = regs.depth_control,
+                    htile_address = regs.depth_htile_data_base.GetAddress(),
+                    db_hint = liverpool->last_db_extent, col_buf = regs.color_buffers[0],
+                    cb_hint = liverpool->last_cb_extent[0]] {
+            DepthToColorCopy(depth_buffer, depth_view, depth_control, htile_address, db_hint,
+                             col_buf, cb_hint);
+        });
+        return false;
+    }
 
     return true;
 }
@@ -2106,10 +2119,12 @@ void Rasterizer::DumpBuffers() {
 void Rasterizer::DumpBoundImages() {
     std::vector<u64> addrs;
     std::vector<u32> draws;
+    std::vector<u32> widths;
     {
         std::scoped_lock lk{VideoCore::Perf::dump_mutex};
         addrs = VideoCore::Perf::dump_image_addrs;
         draws = VideoCore::Perf::dump_image_draws;
+        widths = VideoCore::Perf::dump_image_widths;
     }
     for (const auto image_id : bound_images) {
         auto& image = texture_cache.GetImage(image_id);
@@ -2120,6 +2135,9 @@ void Rasterizer::DumpBoundImages() {
         }
         const size_t index = size_t(it - addrs.begin());
         const u32 wanted = index < draws.size() ? draws[index] : 0u;
+        if (index < widths.size() && widths[index] != 0 && widths[index] != image.info.size.width) {
+            continue;
+        }
         if (wanted != 0) {
             // count draws that render into the image; dump after the N-th one of a frame
             if (!image.binding.is_target ||
@@ -2142,6 +2160,10 @@ void Rasterizer::DumpBoundImages() {
             VideoCore::Perf::dump_image_addrs.erase(pos);
             if (i < VideoCore::Perf::dump_image_draws.size()) {
                 VideoCore::Perf::dump_image_draws.erase(VideoCore::Perf::dump_image_draws.begin() + i);
+            }
+            if (i < VideoCore::Perf::dump_image_widths.size()) {
+                VideoCore::Perf::dump_image_widths.erase(VideoCore::Perf::dump_image_widths.begin() +
+                                                         i);
             }
         }
         VideoCore::Perf::dump_pending.store(u32(VideoCore::Perf::dump_image_addrs.size()),
@@ -2229,6 +2251,28 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
         line += fmt::format(" db=[id {} {:#x} {} {}x{}]", db_desc.image_id.index, db_desc.desc.info.guest_address,
                             vk::to_string(db_desc.desc.info.pixel_format), db_desc.desc.info.size.width,
                             db_desc.desc.info.size.height);
+    }
+    {
+        const auto& db = liverpool->regs.depth_buffer;
+        if (db.DepthValid() || db.DepthWriteValid()) {
+            line += fmt::format(" zrw=[{:#x} {:#x} s {:#x} {:#x} rc {:#x} ro {:#x} cc {}]",
+                                db.DepthAddress(), db.DepthWriteAddress(), db.StencilAddress(),
+                                db.StencilWriteAddress(),
+                                std::bit_cast<u32>(liverpool->regs.depth_render_control),
+                                std::bit_cast<u32>(liverpool->regs.depth_render_override),
+                                u32(liverpool->regs.color_control.mode));
+        }
+        static const u32 find_value = [] {
+            const char* e = std::getenv("NHLPORT_FIND_REG");
+            return e ? u32(std::strtoul(e, nullptr, 16)) : 0u;
+        }();
+        if (find_value != 0) {
+            for (u32 r = 0; r < AmdGpu::Regs::NumRegs; ++r) {
+                if (liverpool->regs.reg_array[r] == find_value) {
+                    line += fmt::format(" reg[{:#x}]", r);
+                }
+            }
+        }
     }
     if (kind[0] == 'd' && kind[1] == 'r') {
         const auto* gp = static_cast<const GraphicsPipeline*>(pipeline);
@@ -3076,6 +3120,25 @@ void Rasterizer::DepthStencilCopy(const AmdGpu::DepthBuffer& depth_buffer,
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
 
+    ScopeMarkerEnd();
+}
+
+void Rasterizer::DepthToColorCopy(const AmdGpu::DepthBuffer& depth_buffer,
+                                  AmdGpu::DepthView depth_view, AmdGpu::DepthControl depth_control,
+                                  VAddr htile_address, AmdGpu::CbDbExtent db_hint,
+                                  const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent cb_hint) {
+    VideoCore::TextureCache::ImageDesc depth_desc(depth_buffer, depth_view, depth_control,
+                                                  htile_address, db_hint, false);
+    VideoCore::TextureCache::ImageDesc color_desc(col_buf, cb_hint);
+    const auto depth_id = texture_cache.FindImage(depth_desc);
+    const auto color_id = texture_cache.FindImage(color_desc);
+    texture_cache.FindRenderTarget(color_id, color_desc);
+    auto& depth_image = texture_cache.GetImage(depth_id);
+    auto& color_image = texture_cache.GetImage(color_id);
+
+    ScopeMarkerBegin(fmt::format("DepthToColorCopy:DR={:#x}:MRT={:#x}", depth_buffer.DepthAddress(),
+                                 col_buf.Address()));
+    runtime.CopyColorAndDepth(&depth_image, &color_image);
     ScopeMarkerEnd();
 }
 
