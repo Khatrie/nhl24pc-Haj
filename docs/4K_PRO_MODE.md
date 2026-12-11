@@ -23,16 +23,26 @@ Test root: `C:\github\nhl24pc-test-roots\q4k` (`neo_mode true`, `internal_screen
   lit colour black (mean 0.010). After: lit colour mean 1.5-1.9, correct image.
   1080p unaffected (path never taken; median 16.67 ms, p99 17.25 ms, no criticals).
 
-## Open: resolve outputs black
+- `a35ab4d6`: MIMG D16 (packed 16-bit image load/sample/store) and SDWA operand/destination selection.
+- `616da3b7`: 16-bit VALU results clear the upper half unless op_sel/SDWA says otherwise; SDWA VOPC
+  writes the SGPR pair in `sdst` (GFX9 form, bit 15) instead of VCC; packed (VOP3P) inline constants
+  apply to both halves.
+- Fix 7: VOP3-only F16 ops (`V_MAD_F16`, `V_MIN3/MAX3/MED3_F16`) keep the upper half (GFX9 behaviour);
+  `V_MAD_MIXLO/HI_F16` honour clamp. `ShaderBinaryVersion` 10 so cached Pro shaders are retranslated.
+  Before: the reconstructed checkerboard parity of the resolve output had luma ~0 (magenta, dot pattern);
+  after: both parities match (R 1.94/1.95, G 1.71/1.72), image correct.
+- Resolve shader `0x54d0feeb` relies on Pro ISA: VOP3P mix/pk ops, neo VOP3 ops (opcode + bit16*512),
+  SDWA, MIMG D16, DS 16-bit LDS, and reconstructs missing pixels in BT.709 YCbCr.
+- ID buffer (MRT7, hardware-written) is still not emulated; the resolve only compares IDs for equality and
+  the image is correct without it.
 
-- Resolve inputs look right: lit colour, multisampled depth, velocity. Output 3200x1800 is ~97% zero with
-  some NaN; its non-zero share (3%) matches the non-zero share of the R8 mask `0x1100970000`.
-- ID buffer is never written (all zero). The resolve reads it per sample (`ImageRead #6` with a sample
-  index) and only compares IDs for equality (`IEqual32`), so any per-triangle-unique value works,
-  e.g. a per-draw counter combined with `gl_PrimitiveID`.
-- Next: confirm whether all-zero IDs alone explain the black output (equal IDs should take the
-  interpolation path), check the multisampled reads (`#1` depth, `#6` ID) bind MS views, then emulate the
-  ID buffer as an extra colour attachment on draws where MRT7 is target-enabled but not shader-exported.
+## Results (CPU-vs-CPU, 150 s)
+
+| Run | median | p95 | p99 | criticals |
+|---|---|---|---|---|
+| 1080p, all shaders retranslated | 16.67 | 16.96 | 17.19 | 0 |
+| 4K, cold cache (compiling) | 19.22 | 72.17 | 180.13 | 0 |
+| 4K, warm cache | 16.67 | 20.84 | 37.51 | 0 |
 
 ## Diagnostics
 
@@ -40,5 +50,7 @@ Test root: `C:\github\nhl24pc-test-roots\q4k` (`neo_mode true`, `internal_screen
 - `dumpimage` lines `addr[:N][/width]`.
 - `NHLPORT_FIND_REG=<hex>` adds `reg[...]` for context registers holding that value to draw traces;
   traces also log `zrw=[zread zwrite s sread swrite rc <DB_RENDER_CONTROL> ro <override> cc <CB mode>]`.
+- `NHLPORT_TRACE_ISA=<hash>` (local patch, not committed) logged per-instruction opcodes and operand
+  modifiers; useful for finding mistranslated ops.
 - Shader dump: move `user\cache\CUSA37934\0x..<hash>_0.spv` and `CUSA37934.vkcache` aside, set
   `"dump_shaders": true`.

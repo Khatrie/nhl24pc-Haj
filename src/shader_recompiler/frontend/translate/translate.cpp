@@ -1099,7 +1099,8 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
 }
 
 template <bool is_signed>
-void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
+void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value,
+                          bool preserve_high) {
     IR::U32F32 result = value;
     if (value.Type() == IR::Type::F32) {
         if (operand.output_modifier.multiplier != 0.f) {
@@ -1149,20 +1150,21 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
             return ir.SetVectorReg(IR::VectorReg(operand.code),
                                    ApplySdwaDst(operand, result_16, prev_dst));
         }
-        if (!op_sel) {
+        if (!op_sel && !preserve_high) {
             return ir.SetVectorReg(IR::VectorReg(operand.code),
                                    ir.BitFieldExtract(result_16, ir.Imm32(0), ir.Imm32(16)));
         }
         return ir.SetVectorReg(IR::VectorReg(operand.code),
-                               ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(16), ir.Imm32(16)));
+                               ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(op_sel ? 16 : 0),
+                                                 ir.Imm32(16)));
     }
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
     }
 }
 
-template void Translator::SetDst16<false>(const InstOperand&, const IR::U32F32& value);
-template void Translator::SetDst16<true>(const InstOperand&, const IR::U32F32& value);
+template void Translator::SetDst16<false>(const InstOperand&, const IR::U32F32& value, bool);
+template void Translator::SetDst16<true>(const InstOperand&, const IR::U32F32& value, bool);
 
 void Translator::SetDst64(const InstOperand& operand, const IR::U64F64& value_raw) {
     IR::U64F64 value_untyped = value_raw;

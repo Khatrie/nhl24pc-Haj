@@ -379,7 +379,8 @@ private:
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
     template <bool is_signed = false>
-    void SetDst16(const InstOperand& operand, const IR::U32F32& value);
+    void SetDst16(const InstOperand& operand, const IR::U32F32& value,
+                  bool preserve_high = false);
     void SetDst64(const InstOperand& operand, const IR::U64F64& value_raw);
     template <typename T = IR::U32, bool is_signed = false>
     void SetDstPk(const InstOperand& operand, const pk_type<T>& value);

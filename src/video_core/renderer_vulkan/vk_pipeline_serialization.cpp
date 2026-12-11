@@ -15,7 +15,7 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 9u; // nhlport: loop fuse budget, depth/colour split
+static constexpr u32 ShaderBinaryVersion = 10u; // nhlport: PS4 Pro 16-bit semantics
 static constexpr u32 ShaderMetaVersion = 8u; // nhlport: drop caches with broken preloads
 static constexpr u32 PipelineKeyVersion = 3u;
 } // namespace Serialization
