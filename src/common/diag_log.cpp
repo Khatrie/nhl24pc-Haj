@@ -1265,7 +1265,7 @@ struct Overrides {
 };
 
 constexpr const char* HighPreset =
-    "ShadowmapResolution=2048,LocalLightShadowAtlasSlotResolution=512,"
+    "LocalLightShadowAtlasSlotResolution=512,"
     "ScreenSpaceContactShadowsEnable=1,SubSurfaceScatteringSampleCount=16,"
     "RinkGlassReflectionsViewScale=1.0,HalfResEnable=0,LocalPlanarReflectionViewScale=0.4,"
     "PlanarShadowmapResolutionX=1600,PlanarShadowmapResolutionY=900,"
@@ -1314,6 +1314,9 @@ Overrides& Parsed(State& s) {
         }
         if (const char* v = std::getenv("NHLPORT_GRAPHICS_HIGH"); v && v[0] == '1') {
             ParseList(s, HighPreset, true, r);
+        }
+        if (const char* v = std::getenv("NHLPORT_SHADOWS_ULTRA"); v && v[0] == '1') {
+            ParseList(s, "ShadowmapResolution=2048", true, r);
         }
         ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_FIXED"), true, r);
         ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_SET"), false, r);
@@ -2389,7 +2392,7 @@ void Init() {
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
         "NHLPORT_DIAG_GAME_SETTINGS", "NHLPORT_GAME_SETTINGS_SET", "NHLPORT_GAME_SETTINGS_AB",
         "NHLPORT_GRAPHICS_HIGH",
-        "NHLPORT_GAME_SETTINGS_FIXED", "NHLPORT_DIAG_SETTINGS_WATCH",
+        "NHLPORT_GAME_SETTINGS_FIXED", "NHLPORT_SHADOWS_ULTRA", "NHLPORT_DIAG_SETTINGS_WATCH",
     };
     std::string env_line;
     for (const char* name : env_names) {

@@ -353,11 +353,17 @@ void VideoOutDriver::Flip(const Request& req) {
                 if (std::filesystem::exists(trigger, ec)) {
                     std::vector<u64> addrs;
                     std::vector<u32> draws;
+                    std::vector<u32> widths;
                     if (std::ifstream in{trigger}; in) {
                         std::string line;
                         while (std::getline(in, line)) {
                             try {
                                 if (!line.empty()) {
+                                    const auto slash = line.find('/');
+                                    widths.push_back(slash == std::string::npos
+                                                         ? 0u
+                                                         : u32(std::stoul(line.substr(slash + 1))));
+                                    line = line.substr(0, slash);
                                     const auto colon = line.find(':');
                                     addrs.push_back(std::stoull(line.substr(0, colon), nullptr, 16));
                                     draws.push_back(colon == std::string::npos
@@ -373,6 +379,7 @@ void VideoOutDriver::Flip(const Request& req) {
                         std::scoped_lock lk{VideoCore::Perf::dump_mutex};
                         VideoCore::Perf::dump_image_addrs = addrs;
                         VideoCore::Perf::dump_image_draws = draws;
+                        VideoCore::Perf::dump_image_widths = widths;
                     }
                     // Counted requests start with the next complete gpu frame.
                     VideoCore::Perf::dump_start_frame.store(

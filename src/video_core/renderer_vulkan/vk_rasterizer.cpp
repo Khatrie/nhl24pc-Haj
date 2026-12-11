@@ -15,10 +15,13 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/host_passes/dlss_pass.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <xxhash.h>
 #include <cstring>
 #include <optional>
@@ -33,6 +36,8 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+constexpr u64 NhlTaaResolveHash = 0xdd42a1cc;
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -581,6 +586,19 @@ bool Rasterizer::FilterDraw() {
                     htile_address = regs.depth_htile_data_base.GetAddress(),
                     hint = liverpool->last_db_extent] {
             DepthStencilCopy(depth_buffer, depth_view, depth_control, htile_address, hint);
+        });
+        return false;
+    }
+    if (!cb_disabled && regs.depth_render_control.depth_copy && regs.depth_buffer.DepthValid() &&
+        regs.color_buffers[0]) {
+        LOG_TRACE(Render_Vulkan, "Performing depth to color copy");
+        RunDrained([this, depth_buffer = regs.depth_buffer, depth_view = regs.depth_view,
+                    depth_control = regs.depth_control,
+                    htile_address = regs.depth_htile_data_base.GetAddress(),
+                    db_hint = liverpool->last_db_extent, col_buf = regs.color_buffers[0],
+                    cb_hint = liverpool->last_cb_extent[0]] {
+            DepthToColorCopy(depth_buffer, depth_view, depth_control, htile_address, db_hint,
+                             col_buf, cb_hint);
         });
         return false;
     }
@@ -1534,12 +1552,218 @@ void Rasterizer::BindDispatchDirect(const ComputePipeline* pipeline,
     }
     DebugState.IncDispatch();
     VerifyDispatchPacket(pipeline);
+    if (dlaa_pass && cs.pgm_hash == NhlTaaResolveHash) {
+        RunDlaa(cs);
+    }
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace("disp", pipeline, &pipeline->GetStage(Shader::SwStage::Compute));
         TraceGdsAfter(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
     }
     ResetBindings(true);
+}
+
+namespace {
+
+float Mitchell(float x) {
+    x = std::abs(x);
+    if (x < 1.0f) {
+        return (7.0f * x * x * x - 12.0f * x * x + 16.0f / 3.0f) / 6.0f;
+    }
+    if (x < 2.0f) {
+        return (-7.0f / 3.0f * x * x * x + 12.0f * x * x - 20.0f * x + 32.0f / 3.0f) / 6.0f;
+    }
+    return 0.0f;
+}
+
+float WeightError(const std::array<float, 9>& weights, float px, float py) {
+    std::array<float, 9> k;
+    float sum = 0.0f;
+    for (u32 i = 0; i < 9; ++i) {
+        k[i] = Mitchell(std::hypot(float(i % 3) - 1.0f - px, float(i / 3) - 1.0f - py));
+        sum += k[i];
+    }
+    float error = 0.0f;
+    for (u32 i = 0; i < 9; ++i) {
+        const float d = k[i] / sum - weights[i];
+        error += d * d;
+    }
+    return error;
+}
+
+/// The NHL 24 resolve weights its 3x3 neighbourhood with a normalised radial Mitchell filter
+/// centred on the frame's sample offset; fitting that centre recovers the jitter.
+std::optional<std::pair<float, float>> FitResolveCentre(const std::array<float, 9>& weights) {
+    float sum = 0.0f;
+    for (const float w : weights) {
+        sum += w;
+    }
+    if (!(std::abs(sum - 1.0f) <= 0.01f)) {
+        return std::nullopt;
+    }
+    float best_x = 0.0f, best_y = 0.0f, best = WeightError(weights, 0.0f, 0.0f);
+    for (float step : {0.05f, 0.005f, 0.0005f}) {
+        const float cx = best_x, cy = best_y;
+        for (int iy = -10; iy <= 10; ++iy) {
+            for (int ix = -10; ix <= 10; ++ix) {
+                const float px = std::clamp(cx + float(ix) * step, -0.5f, 0.5f);
+                const float py = std::clamp(cy + float(iy) * step, -0.5f, 0.5f);
+                const float e = WeightError(weights, px, py);
+                if (e < best) {
+                    best = e;
+                    best_x = px;
+                    best_y = py;
+                }
+            }
+        }
+    }
+    if (!(best <= 1e-4f)) {
+        return std::nullopt;
+    }
+    return std::pair{best_x, best_y};
+}
+
+float EnvFloat(const char* name, float fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? float(std::atof(v)) : fallback;
+}
+
+} // namespace
+
+void Rasterizer::RunDlaa(const Shader::Info& cs) {
+    static std::array<u32, 4> outcomes{};
+    static u32 calls = 0;
+    if (++calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan, "DLAA calls {}: applied {} no-weights {} no-images {} size {}",
+                 calls, outcomes[0], outcomes[1], outcomes[2], outcomes[3]);
+    }
+    static float jitter_sign = EnvFloat("NHLPORT_DLAA_JITTER", 1.0f);
+    static bool bypass = false;
+    static bool reset_history = true;
+    if (Diag::Enabled() && calls % 30 == 0) {
+        static const auto trigger =
+            Common::FS::GetUserPath(Common::FS::PathType::CapturesDir) / "dlaa";
+        std::error_code ec;
+        if (std::filesystem::exists(trigger, ec)) {
+            int mode = 1;
+            if (std::ifstream in{trigger}; in) {
+                in >> mode;
+            }
+            std::filesystem::remove(trigger, ec);
+            reset_history |= bypass != (mode == 0);
+            bypass = mode == 0;
+            jitter_sign = mode == 1 ? -1.0f : 1.0f;
+            LOG_WARNING(Render_Vulkan, "DLAA trigger: mode {}", mode);
+        }
+    }
+    if (bypass) {
+        return;
+    }
+    std::array<float, 9> weights{};
+    bool have_weights = false;
+    for (const auto& desc : cs.buffers) {
+        const auto sharp = desc.GetSharp(cs);
+        const VAddr addr = sharp.base_address;
+        if (desc.is_written || addr == 0 || sharp.GetSize() != 384 ||
+            !memory->IsValidMapping(addr, 77 * 4)) {
+            continue;
+        }
+        std::memcpy(weights.data(), std::bit_cast<const float*>(addr) + 68, sizeof(weights));
+        have_weights = true;
+        break;
+    }
+    const auto centre = have_weights ? FitResolveCentre(weights) : std::nullopt;
+    if (!centre) {
+        if (outcomes[1]++ < 4) {
+            LOG_WARNING(Render_Vulkan, "DLAA: resolve weights not recognised ({} {} {} {}), "
+                                       "game TAA kept",
+                        weights[0], weights[1], weights[4], have_weights);
+        }
+        return;
+    }
+
+    VideoCore::Image* color{};
+    VideoCore::Image* output{};
+    VideoCore::Image* depth{};
+    VideoCore::Image* motion{};
+    for (const auto& desc : cs.images) {
+        const auto sharp = desc.GetSharp(cs);
+        const VAddr addr = sharp.Address();
+        const auto data_format = sharp.GetDataFmt();
+        for (const auto id : bound_images) {
+            auto& image = texture_cache.GetImage(id);
+            if (image.info.guest_address != addr) {
+                continue;
+            }
+            if (image.aspect_mask & vk::ImageAspectFlagBits::eDepth) {
+                depth = depth ? depth : &image;
+            } else if (data_format == AmdGpu::DataFormat::Format16_16 &&
+                       sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float && !desc.is_written) {
+                motion = motion ? motion : &image;
+            } else if (data_format == AmdGpu::DataFormat::Format10_11_11) {
+                (desc.is_written ? output : color) = &image;
+            }
+            break;
+        }
+    }
+    if (!color || !output || !depth || !motion || color == output) {
+        if (outcomes[2]++ < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "DLAA: resolve images not found (c{} o{} d{} m{} bound {}), game TAA kept",
+                        color != nullptr, output != nullptr, depth != nullptr, motion != nullptr,
+                        bound_images.size());
+        }
+        return;
+    }
+    const vk::Extent2D size{output->info.size.width, output->info.size.height};
+    const auto same_size = [&](const VideoCore::Image* image) {
+        return image->info.size.width == size.width && image->info.size.height == size.height;
+    };
+    if (!same_size(color) || !same_size(depth) || !same_size(motion)) {
+        ++outcomes[3];
+        return;
+    }
+
+    const auto view = [](VideoCore::Image& image, vk::Format format, bool storage) {
+        VideoCore::ImageViewInfo info{};
+        info.format = format;
+        info.is_storage = storage;
+        return *image.FindView(info).image_view;
+    };
+    constexpr auto hdr_format = vk::Format::eB10G11R11UfloatPack32;
+    const HostPasses::DlssPass::Target color_target{color->GetImage(),
+                                                    view(*color, hdr_format, false), hdr_format};
+    const HostPasses::DlssPass::Target depth_target{depth->GetImage(),
+                                                    view(*depth, vk::Format::eR32Sfloat, false),
+                                                    depth->info.pixel_format};
+    constexpr auto motion_format = vk::Format::eR16G16Sfloat;
+    const HostPasses::DlssPass::Target motion_target{
+        motion->GetImage(), view(*motion, motion_format, false), motion_format};
+    const HostPasses::DlssPass::Target output_target{
+        output->GetImage(), view(*output, hdr_format, true), hdr_format};
+
+    constexpr auto read_stage = vk::PipelineStageFlagBits2::eComputeShader;
+    for (auto* image : {color, depth, motion}) {
+        runtime.Transit(image, vk::ImageLayout::eGeneral, read_stage,
+                        vk::AccessFlagBits2::eShaderRead);
+    }
+    runtime.Transit(output, vk::ImageLayout::eGeneral, read_stage,
+                    vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderRead);
+    scheduler.EndRendering();
+    runtime.FlushBarriers();
+
+    static const float mv_sign_x = EnvFloat("NHLPORT_DLAA_MV_X", -0.5f);
+    static const float mv_sign_y = EnvFloat("NHLPORT_DLAA_MV_Y", 0.5f);
+    const auto cmdbuf = scheduler.CommandBuffer();
+    const bool applied = dlaa_pass->EvaluateDlaa(
+        cmdbuf, size, color_target, depth_target, motion_target, output_target,
+        jitter_sign * centre->first, jitter_sign * centre->second,
+        mv_sign_x * float(size.width), mv_sign_y * float(size.height), reset_history);
+    reset_history = false;
+    if (applied && outcomes[0]++ % 3600 == 0) {
+        LOG_INFO(Render_Vulkan, "DLAA jitter {:+.3f} {:+.3f}", centre->first, centre->second);
+    }
+    scheduler.InvalidateBoundPipelines();
 }
 
 void Rasterizer::BindDispatchIndirect(const ComputePipeline* pipeline, VAddr address, u32 offset,
@@ -1895,10 +2119,12 @@ void Rasterizer::DumpBuffers() {
 void Rasterizer::DumpBoundImages() {
     std::vector<u64> addrs;
     std::vector<u32> draws;
+    std::vector<u32> widths;
     {
         std::scoped_lock lk{VideoCore::Perf::dump_mutex};
         addrs = VideoCore::Perf::dump_image_addrs;
         draws = VideoCore::Perf::dump_image_draws;
+        widths = VideoCore::Perf::dump_image_widths;
     }
     for (const auto image_id : bound_images) {
         auto& image = texture_cache.GetImage(image_id);
@@ -1909,6 +2135,9 @@ void Rasterizer::DumpBoundImages() {
         }
         const size_t index = size_t(it - addrs.begin());
         const u32 wanted = index < draws.size() ? draws[index] : 0u;
+        if (index < widths.size() && widths[index] != 0 && widths[index] != image.info.size.width) {
+            continue;
+        }
         if (wanted != 0) {
             // count draws that render into the image; dump after the N-th one of a frame
             if (!image.binding.is_target ||
@@ -1931,6 +2160,10 @@ void Rasterizer::DumpBoundImages() {
             VideoCore::Perf::dump_image_addrs.erase(pos);
             if (i < VideoCore::Perf::dump_image_draws.size()) {
                 VideoCore::Perf::dump_image_draws.erase(VideoCore::Perf::dump_image_draws.begin() + i);
+            }
+            if (i < VideoCore::Perf::dump_image_widths.size()) {
+                VideoCore::Perf::dump_image_widths.erase(VideoCore::Perf::dump_image_widths.begin() +
+                                                         i);
             }
         }
         VideoCore::Perf::dump_pending.store(u32(VideoCore::Perf::dump_image_addrs.size()),
@@ -1962,7 +2195,7 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
                     line += fmt::format(" cb=[{:#x} {} {}", addr, size, desc.is_written ? "w" : "r");
                     if (!desc.is_written && size <= 1024 && addr != 0 &&
                         memory->IsValidMapping(addr, size)) {
-                        const u32 n = std::min<u32>(size / 4, 48);
+                        const u32 n = std::min<u32>(size / 4, 96);
                         const u32* dw = std::bit_cast<const u32*>(addr);
                         line += ":";
                         for (u32 i = 0; i < n; ++i) {
@@ -2018,6 +2251,28 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
         line += fmt::format(" db=[id {} {:#x} {} {}x{}]", db_desc.image_id.index, db_desc.desc.info.guest_address,
                             vk::to_string(db_desc.desc.info.pixel_format), db_desc.desc.info.size.width,
                             db_desc.desc.info.size.height);
+    }
+    {
+        const auto& db = liverpool->regs.depth_buffer;
+        if (db.DepthValid() || db.DepthWriteValid()) {
+            line += fmt::format(" zrw=[{:#x} {:#x} s {:#x} {:#x} rc {:#x} ro {:#x} cc {}]",
+                                db.DepthAddress(), db.DepthWriteAddress(), db.StencilAddress(),
+                                db.StencilWriteAddress(),
+                                std::bit_cast<u32>(liverpool->regs.depth_render_control),
+                                std::bit_cast<u32>(liverpool->regs.depth_render_override),
+                                u32(liverpool->regs.color_control.mode));
+        }
+        static const u32 find_value = [] {
+            const char* e = std::getenv("NHLPORT_FIND_REG");
+            return e ? u32(std::strtoul(e, nullptr, 16)) : 0u;
+        }();
+        if (find_value != 0) {
+            for (u32 r = 0; r < AmdGpu::Regs::NumRegs; ++r) {
+                if (liverpool->regs.reg_array[r] == find_value) {
+                    line += fmt::format(" reg[{:#x}]", r);
+                }
+            }
+        }
     }
     if (kind[0] == 'd' && kind[1] == 'r') {
         const auto* gp = static_cast<const GraphicsPipeline*>(pipeline);
@@ -2123,9 +2378,10 @@ void Rasterizer::LogDrawTrace(const char* kind, const void* pipeline, const Shad
     if (cs_info) {
         for (const auto& desc : cs_info->images) {
             const auto sharp = desc.GetSharp(*cs_info);
-            line += fmt::format(" t=[{:#x} {}x{} p{} f{}{}]", sharp.Address(), +sharp.width + 1,
-                                +sharp.height + 1, +sharp.pitch + 1, u32(sharp.GetDataFmt()),
-                                desc.is_written ? " w" : "");
+            line += fmt::format(" t=[{:#x} {}x{} p{} f{} n{} t{}{}]", sharp.Address(),
+                                +sharp.width + 1, +sharp.height + 1, +sharp.pitch + 1,
+                                u32(sharp.GetDataFmt()), u32(sharp.GetNumberFmt()),
+                                u32(sharp.GetType()), desc.is_written ? " w" : "");
         }
     }
     for (const auto image_id : bound_images) {
@@ -2865,6 +3121,25 @@ void Rasterizer::DepthStencilCopy(const AmdGpu::DepthBuffer& depth_buffer,
 
     runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
 
+    ScopeMarkerEnd();
+}
+
+void Rasterizer::DepthToColorCopy(const AmdGpu::DepthBuffer& depth_buffer,
+                                  AmdGpu::DepthView depth_view, AmdGpu::DepthControl depth_control,
+                                  VAddr htile_address, AmdGpu::CbDbExtent db_hint,
+                                  const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent cb_hint) {
+    VideoCore::TextureCache::ImageDesc depth_desc(depth_buffer, depth_view, depth_control,
+                                                  htile_address, db_hint, false);
+    VideoCore::TextureCache::ImageDesc color_desc(col_buf, cb_hint);
+    const auto depth_id = texture_cache.FindImage(depth_desc);
+    const auto color_id = texture_cache.FindImage(color_desc);
+    texture_cache.FindRenderTarget(color_id, color_desc);
+    auto& depth_image = texture_cache.GetImage(depth_id);
+    auto& color_image = texture_cache.GetImage(color_id);
+
+    ScopeMarkerBegin(fmt::format("DepthToColorCopy:DR={:#x}:MRT={:#x}", depth_buffer.DepthAddress(),
+                                 col_buf.Address()));
+    runtime.CopyColorAndDepth(&depth_image, &color_image);
     ScopeMarkerEnd();
 }
 

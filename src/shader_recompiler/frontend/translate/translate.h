@@ -365,6 +365,9 @@ public:
     void IMAGE_GET_LOD(const GcnInst& inst);
 
 private:
+    [[nodiscard]] IR::U32 ApplySdwaSrc(const InstOperand& operand, const IR::U32& value);
+    [[nodiscard]] IR::U32 ApplySdwaDst(const InstOperand& operand, const IR::U32& value,
+                                       const IR::U32& prev);
     template <typename T = IR::U32>
     [[nodiscard]] T GetSrc(const InstOperand& operand);
     template <typename T = IR::U32, bool is_signed = false>
@@ -376,7 +379,8 @@ private:
     [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& operand);
     void SetDst(const InstOperand& operand, const IR::U32F32& value);
     template <bool is_signed = false>
-    void SetDst16(const InstOperand& operand, const IR::U32F32& value);
+    void SetDst16(const InstOperand& operand, const IR::U32F32& value,
+                  bool preserve_high = false);
     void SetDst64(const InstOperand& operand, const IR::U64F64& value_raw);
     template <typename T = IR::U32, bool is_signed = false>
     void SetDstPk(const InstOperand& operand, const pk_type<T>& value);

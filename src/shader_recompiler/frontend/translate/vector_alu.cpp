@@ -953,7 +953,7 @@ void Translator::V_MAD_F16(const GcnInst& inst) {
     const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
     const auto src2 = GetSrc16<IR::F32>(inst.src[2]);
 
-    SetDst16(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2));
+    SetDst16(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2), true);
 }
 
 void Translator::V_CMP_F16(ConditionOp op, const GcnInst& inst) {
@@ -1760,7 +1760,7 @@ void Translator::V_MIN3_F16(const GcnInst& inst) {
 
     const auto result = ir.FPMinTri(src0, src1, src2);
 
-    SetDst16(inst.dst[0], result);
+    SetDst16(inst.dst[0], result, true);
 }
 
 void Translator::V_MAX3_F16(const GcnInst& inst) {
@@ -1770,7 +1770,7 @@ void Translator::V_MAX3_F16(const GcnInst& inst) {
 
     const auto result = ir.FPMaxTri(src0, src1, src2);
 
-    SetDst16(inst.dst[0], result);
+    SetDst16(inst.dst[0], result, true);
 }
 
 void Translator::V_MED3_F16(const GcnInst& inst) {
@@ -1780,7 +1780,7 @@ void Translator::V_MED3_F16(const GcnInst& inst) {
 
     const auto result = ir.FPMedTri(src0, src1, src2);
 
-    SetDst16(inst.dst[0], result);
+    SetDst16(inst.dst[0], result, true);
 }
 
 void Translator::V_ADD3_U32(const GcnInst& inst) {
@@ -1991,7 +1991,9 @@ void Translator::V_MAD_MIXLO_F16(const GcnInst& inst) {
     const auto src2 = GetSrcMix(inst.src[2]);
 
     const IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
-    const IR::F16 result_f16 = ir.FPConvert(16, result);
+    const IR::F32 clamped =
+        inst.dst[0].output_modifier.clamp ? IR::F32{ir.FPSaturate(result)} : result;
+    const IR::F16 result_f16 = ir.FPConvert(16, clamped);
     const IR::U16 result_f16_u16 = ir.BitCast<IR::U16, IR::F16>(result_f16);
 
     const IR::U32 old_value{GetSrc(inst.dst[0])};
@@ -2006,7 +2008,9 @@ void Translator::V_MAD_MIXHI_F16(const GcnInst& inst) {
     const auto src2 = GetSrcMix(inst.src[2]);
 
     const IR::F32 result = ir.FPAdd(ir.FPMul(src0, src1), src2);
-    const IR::F16 result_f16 = ir.FPConvert(16, result);
+    const IR::F32 clamped =
+        inst.dst[0].output_modifier.clamp ? IR::F32{ir.FPSaturate(result)} : result;
+    const IR::F16 result_f16 = ir.FPConvert(16, clamped);
     const IR::U16 result_f16_u16 = ir.BitCast<IR::U16, IR::F16>(result_f16);
 
     const IR::U32 old_value{GetSrc(inst.dst[0])};

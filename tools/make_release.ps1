@@ -26,6 +26,9 @@ foreach ($existing in 'game', 'user') {
 # binaries (the replaced ones become the single rollback copy in backup\) and launcher pictures
 & (Join-Path $PSScriptRoot 'stage_build.ps1') -Build $Build -Out $Out
 foreach ($pic in 'background.png', 'btn.png', 'ps4_pad.png') { Copy-Item -Force (Join-Path $repo "launcher\$pic") $Out }
+# DLSS bridge (MIT). NVIDIA's nvngx_dlss.dll is not redistributed: users copy it in themselves.
+$bridge = Join-Path $Build 'bbport_dlss.dll'
+if (Test-Path $bridge) { Copy-Item -Force $bridge $Out } else { Write-Warning 'bbport_dlss.dll not built; DLSS/DLAA options will be inactive' }
 # Visual C++ runtime (the exe imports these; shipping them avoids the "VCRUNTIME140.dll missing" error)
 $redist = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT' -Directory -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending | Select-Object -First 1
@@ -90,6 +93,9 @@ NHL24 PC - ready-to-run package
    Saves, profile and the shader cache are created under user\ on first run; the first minutes of
    play stutter while shaders compile, it gets smooth afterwards.
 4. Red zone protection is enabled automatically on Windows.
+5. DLSS / DLAA (NVIDIA RTX only): NVIDIA's DLSS library is not included. Copy nvngx_dlss.dll
+   (version 3.x or newer, from any game that ships DLSS) next to nhl24.exe, then pick a DLSS
+   mode under Upscaler in the launcher. "DLSS (DLAA native)" replaces the game's anti-aliasing.
 
 Requirements: Windows 10/11 x64, a Vulkan 1.3 GPU with current drivers (NVIDIA GTX 10xx+/RTX, AMD RDNA),
 8 GB RAM (16 GB recommended), ~40 GB disk for the extracted game. A gamepad (Xbox/DualShock/DualSense)
