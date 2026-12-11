@@ -84,6 +84,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_ADD_I32:
         return V_ADD_I32(inst);
     case Opcode::V_SUB_I32:
+    case Opcode::V_SUB_CO_U32:
         return V_SUB_I32(inst);
     case Opcode::V_SUBREV_I32:
         return V_SUBREV_I32(inst);
@@ -135,6 +136,16 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CVT_F16_F32(inst);
     case Opcode::V_CVT_F32_F16:
         return V_CVT_F32_F16(inst);
+    case Opcode::V_RCP_F16:
+        return V_RCP_F16(inst);
+    case Opcode::V_SQRT_F16:
+        return V_SQRT_F16(inst);
+    case Opcode::V_RSQ_F16:
+        return V_RSQ_F16(inst);
+    case Opcode::V_LOG_F16:
+        return V_LOG_F16(inst);
+    case Opcode::V_EXP_F16:
+        return V_EXP_F16(inst);
     case Opcode::V_CVT_FLR_I32_F32:
         return V_CVT_FLR_I32_F32(inst);
     case Opcode::V_CVT_F32_F64:
@@ -279,6 +290,22 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CMPX_NLT_F32:
         return V_CMP_F32(ConditionOp::GE, false, true, inst);
 
+        //     V_CMP_{OP8}_F16
+    case Opcode::V_CMP_F_F16:
+        return V_CMP_F16(ConditionOp::F, inst);
+    case Opcode::V_CMP_LT_F16:
+        return V_CMP_F16(ConditionOp::LT, inst);
+    case Opcode::V_CMP_EQ_F16:
+        return V_CMP_F16(ConditionOp::EQ, inst);
+    case Opcode::V_CMP_LE_F16:
+        return V_CMP_F16(ConditionOp::LE, inst);
+    case Opcode::V_CMP_GT_F16:
+        return V_CMP_F16(ConditionOp::GT, inst);
+    case Opcode::V_CMP_LG_F16:
+        return V_CMP_F16(ConditionOp::LG, inst);
+    case Opcode::V_CMP_GE_F16:
+        return V_CMP_F16(ConditionOp::GE, inst);
+
         //     V_CMP_{OP16}_F64
     case Opcode::V_CMP_F_F64:
         return V_CMP_F64(ConditionOp::F, true, false, inst);
@@ -417,6 +444,8 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MAD_LEGACY_F32(inst);
     case Opcode::V_MAD_F32:
         return V_MAD_F32(inst);
+    case Opcode::V_MAD_F16:
+        return V_MAD_F16(inst);
     case Opcode::V_MAD_I32_I24:
         return V_MAD_I32_I24(inst);
     case Opcode::V_MAD_U32_U24:
@@ -897,6 +926,60 @@ void Translator::V_MIN_F16(const GcnInst& inst) {
     const auto result = ir.FPMin(src0, src1);
 
     SetDst16(inst.dst[0], result);
+}
+
+void Translator::V_RCP_F16(const GcnInst& inst) {
+    SetDst16(inst.dst[0], ir.FPRecip(GetSrc16<IR::F32>(inst.src[0])));
+}
+
+void Translator::V_SQRT_F16(const GcnInst& inst) {
+    SetDst16(inst.dst[0], ir.FPSqrt(GetSrc16<IR::F32>(inst.src[0])));
+}
+
+void Translator::V_RSQ_F16(const GcnInst& inst) {
+    SetDst16(inst.dst[0], ir.FPRecipSqrt(GetSrc16<IR::F32>(inst.src[0])));
+}
+
+void Translator::V_LOG_F16(const GcnInst& inst) {
+    SetDst16(inst.dst[0], ir.FPLog2(GetSrc16<IR::F32>(inst.src[0])));
+}
+
+void Translator::V_EXP_F16(const GcnInst& inst) {
+    SetDst16(inst.dst[0], ir.FPExp2(GetSrc16<IR::F32>(inst.src[0])));
+}
+
+void Translator::V_MAD_F16(const GcnInst& inst) {
+    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+    const auto src2 = GetSrc16<IR::F32>(inst.src[2]);
+
+    SetDst16(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), src2));
+}
+
+void Translator::V_CMP_F16(ConditionOp op, const GcnInst& inst) {
+    const auto src0 = GetSrc16<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc16<IR::F32>(inst.src[1]);
+    const IR::U1 result = [&] {
+        switch (op) {
+        case ConditionOp::F:
+            return ir.Imm1(false);
+        case ConditionOp::EQ:
+            return ir.FPEqual(src0, src1);
+        case ConditionOp::LG:
+            return ir.FPNotEqual(src0, src1);
+        case ConditionOp::GT:
+            return ir.FPGreaterThan(src0, src1);
+        case ConditionOp::LT:
+            return ir.FPLessThan(src0, src1);
+        case ConditionOp::LE:
+            return ir.FPLessThanEqual(src0, src1);
+        case ConditionOp::GE:
+            return ir.FPGreaterThanEqual(src0, src1);
+        default:
+            UNREACHABLE();
+        }
+    }();
+    SetDst64(inst.dst[1], ir.Ballot(result));
 }
 
 // VOP1

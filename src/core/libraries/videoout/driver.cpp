@@ -254,6 +254,9 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 
 void VideoOutDriver::Flip(const Request& req) {
     guest_presented = true;
+    if (!Diag::Enabled()) {
+        Diag::ApplyGameSettingsOverrides();
+    }
     // nhlport perf statistics: frame interval distribution of presented flips, every 5 s.
     if (Diag::Enabled()) {
         using Clock = std::chrono::steady_clock;

@@ -1104,9 +1104,47 @@ constexpr std::array Fields{
     Field{"LocalPlanarReflectionViewScale", 0x5A0, Kind::F32},
     Field{"LocalPlanarReflectionLodScale", 0x58C, Kind::F32},
     Field{"RinkGlassReflectionsViewScale", 0x454, Kind::F32},
+    Field{"MaxLocalPlanarReflectionCount", 0x440, Kind::U32},
+    Field{"MaxContinuousLocalReflectionUpdate", 0x514, Kind::U32},
+    Field{"LocalPlanarReflectionSupersampleEnable", 0x61F, Kind::Bool},
+    Field{"LocalReflectionEnable", 0x695, Kind::Bool},
+    Field{"PlanarShadowmapResolutionX", 0x544, Kind::U32},
+    Field{"PlanarShadowmapResolutionY", 0x3BC, Kind::U32},
     Field{"DynamicEnvmapEnable", 0x235, Kind::Bool},
     Field{"SetupJobEnable", 0x200, Kind::Bool},
     Field{"PrepareDispatchListJobEnable", 0x264, Kind::Bool},
+    Field{"ShadowmapResolution", 0x144, Kind::U32},
+    Field{"ShadowmapQuality", 0x50, Kind::U32},
+    Field{"ShadowmapSliceCount", 0xC4, Kind::U32},
+    Field{"ShadowmapViewDistance", 0x194, Kind::F32},
+    Field{"ShadowmapPoissonFilterScale", 0x134, Kind::F32},
+    Field{"DistantShadowCacheEnable", 0x260, Kind::Bool},
+    Field{"LocalLightShadowAtlasSlotResolution", 0x47C, Kind::U32},
+    Field{"LocalLightShadowFilterQuality", 0x45C, Kind::U32},
+    Field{"ScreenSpaceContactShadowsEnable", 0x602, Kind::Bool},
+    Field{"SubSurfaceScatteringEnable", 0x650, Kind::Bool},
+    Field{"SubSurfaceScatteringSampleCount", 0x3C8, Kind::U32},
+    Field{"PostProcessAntialiasingMode", 0x480, Kind::U32},
+    Field{"TemporalAAQuality", 0x428, Kind::U32},
+    Field{"TemporalAAJitterCount", 0x554, Kind::U32},
+    Field{"TemporalAAPostSharpeningAmount", 0x3E8, Kind::F32},
+    Field{"MotionBlurQuality", 0x1C4, Kind::U32},
+    Field{"HalfResEnable", 0x22B, Kind::Bool},
+    Field{"TransparencyShadowmapsEnable", 0x1EA, Kind::Bool},
+    Field{"TransparencyShadowmapsHalfRes", 0x250, Kind::Bool},
+    Field{"DistortionHalfResEnable", 0x207, Kind::Bool},
+    Field{"HalfResLensFlaresEnable", 0x23D, Kind::Bool},
+    Field{"PlanarShadowmapResolutionScale", 0x410, Kind::F32},
+    Field{"PlanarShadowmapBlurResolutionX", 0x5D4, Kind::U32},
+    Field{"PlanarShadowmapBlurResolutionY", 0x4A8, Kind::U32},
+    Field{"LocalIBLResolution", 0x430, Kind::U32},
+    Field{"SkyEnvmapResolution", 0x1A8, Kind::U32},
+    Field{"DynamicEnvmapShadowmapResolution", 0xF4, Kind::U32},
+    Field{"DistantShadowCacheResolution", 0x1CC, Kind::U32},
+    Field{"ExponentialShadowMapEnable", 0x254, Kind::Bool},
+    Field{"DxShadowmap16BitEnable", 0x259, Kind::Bool},
+    Field{"CascadedShadowmapViewsScale", 0x8C, Kind::F32},
+    Field{"MultisampleQuality", 0x78, Kind::U32},
 };
 
 bool Readable(u64 addr, u64 size) {
@@ -1226,6 +1264,14 @@ struct Overrides {
     u32 rotating = 0;
 };
 
+constexpr const char* HighPreset =
+    "ShadowmapResolution=2048,LocalLightShadowAtlasSlotResolution=512,"
+    "ScreenSpaceContactShadowsEnable=1,SubSurfaceScatteringSampleCount=16,"
+    "RinkGlassReflectionsViewScale=1.0,HalfResEnable=0,LocalPlanarReflectionViewScale=0.4,"
+    "PlanarShadowmapResolutionX=1600,PlanarShadowmapResolutionY=900,"
+    "PlanarShadowmapBlurResolutionX=1600,PlanarShadowmapBlurResolutionY=900,"
+    "SkyEnvmapResolution=512,LocalIBLResolution=256,DynamicEnvmapShadowmapResolution=512";
+
 void ParseList(State& s, const char* spec, bool fixed, Overrides& r) {
     if (!spec || !*spec) {
         return;
@@ -1265,6 +1311,9 @@ Overrides& Parsed(State& s) {
         Overrides r;
         if (const char* v = std::getenv("NHLPORT_GAME_SETTINGS_AB"); v && *v) {
             r.period = u32(std::clamp<u64>(std::strtoull(v, nullptr, 10), 0, 100000));
+        }
+        if (const char* v = std::getenv("NHLPORT_GRAPHICS_HIGH"); v && v[0] == '1') {
+            ParseList(s, HighPreset, true, r);
         }
         ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_FIXED"), true, r);
         ParseList(s, std::getenv("NHLPORT_GAME_SETTINGS_SET"), false, r);
@@ -1404,17 +1453,12 @@ void LogWriters(State& s, u64 base) {
     }
 }
 
-void Poll(State& s) {
-    static const bool enabled = [] {
-        const char* v = std::getenv("NHLPORT_DIAG_GAME_SETTINGS");
-        return v && v[0] == '1';
-    }();
+u64 Locate(State& s) {
     static bool verified = false;
     static bool rejected = false;
-    static std::string last;
     const u64 base = MemoryPatcher::g_eboot_address;
-    if (!enabled || rejected || base == 0) {
-        return;
+    if (rejected || base == 0) {
+        return 0;
     }
     if (!verified) {
         constexpr u8 mov_rbx[3] = {0x48, 0x8B, 0x1D};
@@ -1423,19 +1467,35 @@ void Poll(State& s) {
             !RipTargetIs(base, SnapshotFnKey, lea_rcx, WorldRenderType)) {
             rejected = true;
             WriteStamped(s, "game-settings", "eboot does not match NHL 24 v1.00 layout; probe off");
-            return;
+            return 0;
         }
         verified = true;
     }
     u64 manager = 0;
     if (!Read(base + ManagerPtr, manager) || manager == 0) {
-        return;
+        return 0;
     }
     const u64 object = FindSettings(manager, base + WorldRenderType);
-    if (object == 0) {
+    if (object != 0) {
+        g_object.store(object, std::memory_order_release);
+    }
+    return object;
+}
+
+void Poll(State& s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_DIAG_GAME_SETTINGS");
+        return v && v[0] == '1';
+    }();
+    static std::string last;
+    if (!enabled && Parsed(s).list.empty()) {
         return;
     }
-    g_object.store(object, std::memory_order_release);
+    const u64 object = Locate(s);
+    if (object == 0 || !enabled) {
+        return;
+    }
+    const u64 base = MemoryPatcher::g_eboot_address;
     static const bool watch_byte = [&] {
         const char* v = std::getenv("NHLPORT_DIAG_SETTINGS_WATCH");
         if (v && (v[0] == '1' || v[0] == '2')) {
@@ -1464,6 +1524,16 @@ void Poll(State& s) {
         WriteStamped(s, "game-settings",
                      fmt::format("WorldRenderSettings @ {:#x}: {}", object, line));
     }
+}
+
+void ApplyWithoutDiag(State& s, u64 frame_no) {
+    if (Parsed(s).list.empty()) {
+        return;
+    }
+    if (frame_no % 60 == 0) {
+        Locate(s);
+    }
+    Apply(s, frame_no);
 }
 
 } // namespace GameSettings
@@ -2318,6 +2388,7 @@ void Init() {
         "NHLPORT_T1_STREAM_OPS", "NHLPORT_STALL_WATCHDOG", "NHLPORT_T1_STREAM_COPIES", "NHLPORT_PROTECT_GAP_CAP", "NHLPORT_COPY_IDLE_SPIN",
         "NHLPORT_BIND_DEFER_FAST_PATHS", "NHLPORT_ASYNC_PIPELINE_WARMUP",
         "NHLPORT_DIAG_GAME_SETTINGS", "NHLPORT_GAME_SETTINGS_SET", "NHLPORT_GAME_SETTINGS_AB",
+        "NHLPORT_GRAPHICS_HIGH",
         "NHLPORT_GAME_SETTINGS_FIXED", "NHLPORT_DIAG_SETTINGS_WATCH",
     };
     std::string env_line;
@@ -2796,6 +2867,13 @@ void SetGpuRefreshProbe(GpuRefreshProbe probe) {
     State& s = S();
     std::scoped_lock lk{s.probe_mutex};
     s.gpu_refresh_probe = std::move(probe);
+}
+
+void ApplyGameSettingsOverrides() {
+#ifdef _WIN32
+    static u64 frame_no = 0;
+    GameSettings::ApplyWithoutDiag(S(), frame_no++);
+#endif
 }
 
 void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pending,

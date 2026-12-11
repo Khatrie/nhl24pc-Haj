@@ -653,6 +653,14 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
         }
     };
 
+    const auto extract_u32 = [&](const IR::U32& bits) -> IR::F32 {
+        if (!operand.op_sel.op_sel_hi) {
+            return ir.BitCast<IR::F32>(bits);
+        }
+        return IR::F32{ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, bits),
+                                           operand.op_sel.op_sel ? 1 : 0)};
+    };
+
     IR::F32 value{};
     switch (operand.field) {
     case OperandField::ScalarGPR:
@@ -697,23 +705,14 @@ IR::F32 Translator::GetSrcMix(const InstOperand& operand) {
     case OperandField::ConstFloatNeg_4_0:
         value = get_imm(-4.0f);
         break;
-    case OperandField::VccLo: {
-        if (!operand.op_sel.op_sel_hi) {
-            value = ir.BitCast<IR::F32>(ir.GetVccLo());
-        } else if (operand.op_sel.op_sel) {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, ir.GetVccLo()), 1)};
-        } else {
-            value = IR::F32{
-                ir.CompositeExtract(ir.Unpack2x16(AmdGpu::NumberFormat::Float, ir.GetVccLo()), 0)};
-        }
+    case OperandField::VccLo:
+        value = extract_u32(ir.GetVccLo());
         break;
-    }
     case OperandField::VccHi:
-        UNREACHABLE();
+        value = extract_u32(ir.GetVccHi());
         break;
     case OperandField::M0:
-        UNREACHABLE();
+        value = extract_u32(ir.GetM0());
         break;
     case OperandField::Scc:
         UNREACHABLE();
