@@ -91,7 +91,9 @@ namespace NhlPort
                                       "Enables enhanced Frostbite engine graphics for PS4 Pro (higher resolution shadows & reflections). Uncheck for standard base PS4 mode." } },
             { "vsync_label", new[] { "VSync (bez trhania obrazu)", "VSync (no screen tearing)" } },
             { "high_gfx_label", new[] { "Vysoká grafika (ostrejšie tiene a odrazy)", "High graphics (sharper shadows & reflections)" } },
-            { "high_gfx_desc", new[] { "2x rozlíšenie tieňov a odrazov na ľade, kontaktné tiene, efekty v plnom rozlíšení. Takmer bez straty FPS. Prejaví sa po spustení hry.", "2x shadow and ice-reflection resolution, contact shadows, full-resolution effects. Near-zero FPS cost. Applies at game start." } },
+            { "ultra_shadows_label", new[] { "Ultra tiene (2x rozlíšenie)", "Ultra shadows (2x resolution)" } },
+            { "ultra_shadows_desc", new[] { "Dvojnásobné rozlíšenie tieňov. V náročných detailných záberoch stojí 1-2 ms GPU a môže krátko znížiť FPS.", "Doubles shadow map resolution. Costs 1-2 ms of GPU time in heavy close-up scenes and can briefly dip below 60 FPS." } },
+            { "high_gfx_desc", new[] { "Ostrejšie odrazy na ľade a skle, kontaktné tiene, efekty v plnom rozlíšení. Bez straty FPS. Prejaví sa po spustení hry.", "Sharper ice and glass reflections, contact shadows, full-resolution effects. No FPS cost. Applies at game start." } },
             { "aniso_label", new[] { "16x anizotropné filtrovanie (ostrejší ľad a mantinely)", "16x anisotropic filtering (sharper ice & boards)" } },
             { "vsync", new[] { "VSync", "VSync" } },
             { "vsync_desc", new[] { "Synchronizácia s obnovovacou frekvenciou (bez trhania, mierne vyššia odozva).", "Synchronises with the refresh rate (no tearing, slightly more input lag)." } },
@@ -600,7 +602,7 @@ namespace NhlPort
         Label sharpnessLabel;
         CheckBox dlssBox;
         CheckBox anisoBox;
-        CheckBox highGfxBox;
+        CheckBox highGfxBox, ultraShadowsBox;
         ComboBox lodBiasBox;
         ComboBox dlssQualityBox;
         TrackBar dlssSharpnessBar;
@@ -1135,6 +1137,7 @@ namespace NhlPort
             Gpu["mip_lod_bias"] = lodVal;
             Launcher["mip_lod_bias"] = lodVal;
             Launcher["high_graphics"] = highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", true));
+            Launcher["ultra_shadows"] = ultraShadowsBox != null ? ultraShadowsBox.Checked : Convert.ToBoolean(LauncherValue("ultra_shadows", false));
             int fpsCap = 60;
             if (fpsCapBox == null || !int.TryParse(fpsCapBox.Text.Trim(), out fpsCap)) fpsCap = Convert.ToInt32(GpuValue("vblank_frequency", 60));
             Gpu["vblank_frequency"] = Math.Max(30, Math.Min(240, fpsCap));
@@ -1571,6 +1574,10 @@ namespace NhlPort
                 Text = Loc.T("high_gfx_label"), Checked = Convert.ToBoolean(LauncherValue("high_graphics", true)) };
             displayTab.Controls.Add(highGfxBox);
             toolTip.SetToolTip(highGfxBox, Loc.T("high_gfx_desc"));
+            ultraShadowsBox = new CheckBox { Left = 540, Top = y, Width = 420, ForeColor = Color.White, BackColor = Color.Transparent, Font = Theme.Body,
+                Text = Loc.T("ultra_shadows_label"), Checked = Convert.ToBoolean(LauncherValue("ultra_shadows", false)) };
+            displayTab.Controls.Add(ultraShadowsBox);
+            toolTip.SetToolTip(ultraShadowsBox, Loc.T("ultra_shadows_desc"));
             y += 45;
             var fsrGroup = new GroupBox { Left = 20, Top = y, Width = 510, Height = 210, ForeColor = Color.White, Font = Theme.Body, Text = Loc.T("fsr_group") };
             fsrBox = new CheckBox { Left = 15, Top = 25, Width = 470, ForeColor = Color.White, Text = Loc.T("fsr_box"), Checked = Convert.ToBoolean(GpuValue("fsr_enabled", false)) };
@@ -2503,6 +2510,8 @@ namespace NhlPort
                 psi.EnvironmentVariables["NHLPORT_FORCE_ANISO"] = anisoBox.Checked ? "16" : "0";
             if (highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", true)))
                 psi.EnvironmentVariables["NHLPORT_GRAPHICS_HIGH"] = "1";
+            if (ultraShadowsBox != null ? ultraShadowsBox.Checked : Convert.ToBoolean(LauncherValue("ultra_shadows", false)))
+                psi.EnvironmentVariables["NHLPORT_SHADOWS_ULTRA"] = "1";
             float runLodVal = 0.0f;
             int runLodIdx = lodBiasBox != null ? lodBiasBox.SelectedIndex : 1;
             if (runLodIdx == 1) runLodVal = -0.10f;

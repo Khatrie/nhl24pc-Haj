@@ -2,7 +2,17 @@
 
 Goal: replace the game's own TAA with NVIDIA DLAA (DLSS at 1:1), for a sharper, more stable image on RTX GPUs.
 
-## Current state
+## Implemented (2026-12-11)
+- `Rasterizer::RunDlaa` (vk_rasterizer.cpp) runs after the TAA resolve dispatch `0xdd42a1cc`. It finds the resolve's images by guest data format (Format10_11_11 colour read and written, reverse-Z depth, Format16_16 float velocity), fits the jitter from CB dwords 68-76 (CB must be 384 bytes), and records a DLSS evaluate into the resolve output. The game's resolve still runs, so its histories stay valid.
+- The texture cache may back the output with an A2B10G10R10 image; views are created as B10G11R11, so match on the T# data format, never on `image.info.pixel_format`.
+- Jitter passed to DLSS is `+p` (the fitted Mitchell centre). Verified by alternating signs every 2 s in one match: `+p` scored about 40% sharper (Laplacian) over 46 captures. MV scale: `(-0.5 W, +0.5 H)`.
+- DLAA vs stock TAA, alternating in one match: DLAA about 50% sharper, cleaner glass edges, no ghosting seen. Cost about 1-2 ms GPU; gameplay holds 60 FPS.
+- Enabled by `NHLPORT_DLAA=1`, or by the launcher's "DLSS (DLAA native)" upscaler choice (dlss_enabled with dlss_quality 0). The presenter's DLSS is then skipped.
+- Diagnostics: with `NHLPORT_DIAG` on, writing `0` / `1` / `2` to `user\captures\dlaa` switches stock TAA / DLAA with `-p` / DLAA with `+p`.
+- Bridge ABI 2 adds `mv_scale_x/y`. NVIDIA's `nvngx_dlss.dll` is not redistributed; `make_release.ps1` ships `bbport_dlss.dll` and the readme tells users to copy `nvngx_dlss.dll` in.
+- Open: no history reset on camera cuts (DLSS relies on its own disocclusion); the feature is created once at the first resolve size and other sizes keep the game's TAA.
+
+## State before this work
 - `dlss_bridge/` (bbport_dlss.dll) already accepts depth, motion vectors and jitter.
 - `vk_presenter.cpp` calls `dlss_pass.Render` with no depth, no motion vectors and zero jitter.
 - It runs on the final presented frame, which already has the HUD composited in and has already been through the game's TAA.

@@ -429,13 +429,15 @@ bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const T
                             const Target& depth, const Target& motion, const Target& output,
                             float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y,
                             bool reset) {
-    if (!IsAvailable()) {
+    if (!IsAvailable() || m_dlaa_failed) {
         return false;
     }
-    if (!m_feature_created || !m_cur_dlaa || size != m_cur_input_size) {
+    if (m_feature_created && m_cur_dlaa && size != m_cur_input_size) {
+        return false;
+    }
+    if (!m_feature_created || !m_cur_dlaa) {
         if (m_feature_created) {
-            m_api->ReleaseFeature();
-            m_feature_created = false;
+            return false;
         }
         const BbDlssFeature feature_desc{
             .input_width = size.width,
@@ -448,7 +450,8 @@ bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const T
             .hdr = 1,
         };
         if (!m_api->CreateFeature(static_cast<VkCommandBuffer>(cmdbuf), &feature_desc)) {
-            LOG_ERROR(Render_Vulkan, "DLAA CreateFeature failed");
+            LOG_ERROR(Render_Vulkan, "DLAA CreateFeature failed; game TAA kept");
+            m_dlaa_failed = true;
             return false;
         }
         m_feature_created = true;

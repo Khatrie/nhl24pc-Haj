@@ -82,6 +82,7 @@ private:
     int m_cur_quality{-1};
     bool m_cur_hdr{false};
     bool m_cur_dlaa{false};
+    bool m_dlaa_failed{false};
 
     u32 m_cur_image{0};
     std::vector<Img> m_images;

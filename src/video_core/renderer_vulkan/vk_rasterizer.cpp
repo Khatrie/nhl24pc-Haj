@@ -1585,7 +1585,7 @@ std::optional<std::pair<float, float>> FitResolveCentre(const std::array<float, 
     for (const float w : weights) {
         sum += w;
     }
-    if (std::abs(sum - 1.0f) > 0.01f) {
+    if (!(std::abs(sum - 1.0f) <= 0.01f)) {
         return std::nullopt;
     }
     float best_x = 0.0f, best_y = 0.0f, best = WeightError(weights, 0.0f, 0.0f);
@@ -1604,7 +1604,7 @@ std::optional<std::pair<float, float>> FitResolveCentre(const std::array<float, 
             }
         }
     }
-    if (best > 1e-4f) {
+    if (!(best <= 1e-4f)) {
         return std::nullopt;
     }
     return std::pair{best_x, best_y};
@@ -1651,7 +1651,7 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
     for (const auto& desc : cs.buffers) {
         const auto sharp = desc.GetSharp(cs);
         const VAddr addr = sharp.base_address;
-        if (desc.is_written || addr == 0 || sharp.GetSize() < 77 * 4 ||
+        if (desc.is_written || addr == 0 || sharp.GetSize() != 384 ||
             !memory->IsValidMapping(addr, 77 * 4)) {
             continue;
         }
@@ -1684,7 +1684,8 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
             }
             if (image.aspect_mask & vk::ImageAspectFlagBits::eDepth) {
                 depth = depth ? depth : &image;
-            } else if (data_format == AmdGpu::DataFormat::Format16_16 && !desc.is_written) {
+            } else if (data_format == AmdGpu::DataFormat::Format16_16 &&
+                       sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float && !desc.is_written) {
                 motion = motion ? motion : &image;
             } else if (data_format == AmdGpu::DataFormat::Format10_11_11) {
                 (desc.is_written ? output : color) = &image;
@@ -1702,7 +1703,10 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
         return;
     }
     const vk::Extent2D size{output->info.size.width, output->info.size.height};
-    if (color->info.size.width != size.width || color->info.size.height != size.height) {
+    const auto same_size = [&](const VideoCore::Image* image) {
+        return image->info.size.width == size.width && image->info.size.height == size.height;
+    };
+    if (!same_size(color) || !same_size(depth) || !same_size(motion)) {
         ++outcomes[3];
         return;
     }
