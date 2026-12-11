@@ -939,12 +939,10 @@ pk_type<T> Translator::GetSrcPk(const InstOperand& operand) {
     const auto get_imm = [&](auto value) -> pk_type<T> {
         if constexpr (is_float) {
             auto imm = ir.Imm32(std::bit_cast<float>(value));
-            return {operand.op_sel.op_sel ? ir.Imm32(0.f) : imm,
-                    operand.op_sel.op_sel_hi ? ir.Imm32(0.f) : imm};
+            return {imm, imm};
         } else {
             auto imm = ir.Imm32(std::bit_cast<u32>(value));
-            return {operand.op_sel.op_sel ? ir.Imm32(0U) : imm,
-                    operand.op_sel.op_sel_hi ? ir.Imm32(0U) : imm};
+            return {imm, imm};
         }
     };
 
@@ -1147,17 +1145,16 @@ void Translator::SetDst16(const InstOperand& operand, const IR::U32F32& value) {
     case OperandField::VectorGPR: {
         const auto prev_dst = ir.GetVectorReg<IR::U32>(IR::VectorReg(operand.code));
         const auto result_16 = cast(result);
-        if (operand.sdwa_sel == SdwaSelector::Dword) {
-            return ir.SetVectorReg(IR::VectorReg(operand.code),
-                                   ir.BitFieldExtract(result_16, ir.Imm32(0), ir.Imm32(16)));
-        }
         if (SdwaBits(operand.sdwa_sel)) {
             return ir.SetVectorReg(IR::VectorReg(operand.code),
                                    ApplySdwaDst(operand, result_16, prev_dst));
         }
-        const auto new_dst =
-            ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(op_sel ? 16 : 0), ir.Imm32(16));
-        return ir.SetVectorReg(IR::VectorReg(operand.code), new_dst);
+        if (!op_sel) {
+            return ir.SetVectorReg(IR::VectorReg(operand.code),
+                                   ir.BitFieldExtract(result_16, ir.Imm32(0), ir.Imm32(16)));
+        }
+        return ir.SetVectorReg(IR::VectorReg(operand.code),
+                               ir.BitFieldInsert(prev_dst, result_16, ir.Imm32(16), ir.Imm32(16)));
     }
     default:
         UNREACHABLE_MSG("Unexpected operand: {}", std::to_underlying(operand.field));
