@@ -60,6 +60,8 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
+    reap_thread = std::jthread([this](std::stop_token stop) { ReapImages(stop); });
+
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
     trigger_gc_samplers = max_samplers * 3 / 4;
     pressure_gc_samplers = max_samplers * 7 / 8;
@@ -104,7 +106,28 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
 }
 
-TextureCache::~TextureCache() = default;
+TextureCache::~TextureCache() {
+    reap_thread = {};
+    reap_queue.clear();
+    UniqueImage::TrimRecycled();
+}
+
+void TextureCache::ReapImages(std::stop_token stop) {
+    Common::SetCurrentThreadName("shadPS4:GpuImageReaper");
+    while (!stop.stop_requested()) {
+        std::vector<UniqueImage> dead;
+        {
+            std::unique_lock lk{reap_mutex};
+            reap_cv.wait_for(lk, stop, std::chrono::milliseconds{500},
+                             [this] { return !reap_queue.empty(); });
+            dead.swap(reap_queue);
+        }
+        for (auto& image : dead) {
+            UniqueImage::Recycle(std::move(image));
+        }
+        UniqueImage::TrimRecycled(std::chrono::seconds{2});
+    }
+}
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
@@ -1767,7 +1790,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         auto new_info = requested_info;
         new_info.resources = std::max(requested_info.resources, cache_image.info.resources);
         new_info.UpdateSize();
-        const auto new_image_id = CreateImage(new_info);
+        auto new_image_id = ReviveParkedAlias(new_info);
+        if (!new_image_id) {
+            new_image_id = CreateImage(new_info);
+        }
 
         // Inherit image usage
         auto& new_image = slot_images[new_image_id];
@@ -1793,14 +1819,91 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
             VideoCore::Perf::tc_depth_skip.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Free the cache image.
+        if (new_image.info.guest_address == cache_image.info.guest_address &&
+            new_image.info.guest_size == cache_image.info.guest_size) {
+            std::scoped_lock lk{new_image.mutex, cache_image.mutex};
+            if (new_image.IsUntracked()) {
+                new_image.track_addr = std::exchange(cache_image.track_addr, 0);
+                new_image.track_addr_end = std::exchange(cache_image.track_addr_end, 0);
+            }
+        }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeDepthRecreate);
-        FreeImage(cache_image_id);
+        ParkAlias(cache_image_id);
         return new_image_id;
     }
 
     // Will be handled by view
     return cache_image_id;
+}
+
+static bool SameImageLayout(const ImageInfo& a, const ImageInfo& b) {
+    return a.guest_address == b.guest_address && a.pixel_format == b.pixel_format &&
+           a.type == b.type && a.resources == b.resources && a.size == b.size && a.num_bits == b.num_bits && a.num_samples == b.num_samples &&
+           a.pitch == b.pitch && a.tile_mode == b.tile_mode && a.array_mode == b.array_mode &&
+           a.alt_tile == b.alt_tile && a.props.is_depth == b.props.is_depth &&
+           a.props.has_stencil == b.props.has_stencil && a.props.is_block == b.props.is_block &&
+           a.props.is_volume == b.props.is_volume && a.stencil_addr == b.stencil_addr &&
+           a.stencil_size == b.stencil_size;
+}
+
+// NHL 24 switches the same memory between a depth target and a colour target every frame. The
+// image of the other kind is kept unregistered and brought back instead of creating a new one.
+ImageId TextureCache::ReviveParkedAlias(const ImageInfo& info) {
+    const auto it = std::ranges::find_if(parked_aliases, [&](const ParkedAlias& parked) {
+        return SameImageLayout(slot_images[parked.image_id].info, info);
+    });
+    if (it == parked_aliases.end()) {
+        return {};
+    }
+    const ImageId image_id = it->image_id;
+    parked_aliases.erase(it);
+    Image& image = slot_images[image_id];
+    image.info = info;
+    image.flags = ImageFlagBits::Dirty;
+    image.binding = {};
+    image.usage = {};
+    image.hash = 0;
+    image.cpu_fault_count = 0;
+    image.fault_frames = 0;
+    image.last_fault_frame = ~u64{0};
+    image.cp_written = false;
+    image.streamed = false;
+    image.streamed_refresh_frame = ~u64{0};
+    image.DisassociateDepth();
+    RegisterImage(image_id);
+    return image_id;
+}
+
+void TextureCache::ParkAlias(ImageId image_id) {
+    static constexpr size_t MaxParkedAliases = 8;
+    Image& image = slot_images[image_id];
+    {
+        std::scoped_lock lk{image.mutex};
+        UntrackImage(image_id);
+    }
+    UnregisterImage(image_id);
+    UnlinkMeta(image, MetaType::CMask);
+    UnlinkMeta(image, MetaType::FMask);
+    UnlinkMeta(image, MetaType::HTile);
+    {
+        std::unique_lock lk{download_images_mutex};
+        download_images.erase(image_id);
+    }
+    parked_aliases.push_back({image_id, gc_tick});
+    if (parked_aliases.size() > MaxParkedAliases) {
+        DeleteImage(parked_aliases.front().image_id);
+        parked_aliases.erase(parked_aliases.begin());
+    }
+}
+
+void TextureCache::ExpireParkedAliases(u64 max_idle_ticks) {
+    std::erase_if(parked_aliases, [&](const ParkedAlias& parked) {
+        if (gc_tick - parked.tick < max_idle_ticks) {
+            return false;
+        }
+        DeleteImage(parked.image_id);
+        return true;
+    });
 }
 
 std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
@@ -2199,6 +2302,18 @@ static bool ImageCopyCoversImage(const ImageInfo& src, const ImageInfo& dst) {
            src.size.height >= dst.size.height;
 }
 
+// Leading levels of a single-layer dst that Runtime::CopyImage(src, dst) overwrites in full.
+static u32 ImageCopyCoveredLevels(const ImageInfo& src, const ImageInfo& dst) {
+    if (src.pixel_format != dst.pixel_format || src.type != AmdGpu::ImageType::Color2D ||
+        dst.type != AmdGpu::ImageType::Color2D || dst.props.is_block || src.props.is_block ||
+        dst.props.is_depth || src.props.is_depth || src.num_samples != 1 ||
+        dst.num_samples != 1 || src.resources.layers != 1 || dst.resources.layers != 1 ||
+        src.size != dst.size || src.resources.levels >= dst.resources.levels) {
+        return 0;
+    }
+    return src.resources.levels;
+}
+
 namespace {
 
 struct RefreshClassCounters {
@@ -2374,7 +2489,8 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
         ImageCopyCoversImage(src_image.info, new_image.info)) {
         NoteRefreshSkip(src_image.info, new_image.info);
     } else {
-        RefreshImage(new_image, true);
+        RefreshImage(new_image, true,
+                     copy_gpu_data ? ImageCopyCoveredLevels(src_image.info, new_image.info) : 0);
     }
     u64 copy_ns = 0;
     if (copy_gpu_data) {
@@ -2947,7 +3063,7 @@ void TextureCache::RefreshImage(Image& image) {
     RefreshImage(image, false);
 }
 
-void TextureCache::RefreshImage(Image& image, bool expanding) {
+void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
@@ -2994,12 +3110,16 @@ void TextureCache::RefreshImage(Image& image, bool expanding) {
     }
 
     SmallVector<vk::BufferImageCopy, 14> image_copies;
-    for (u32 m = 0; m < num_mips; m++) {
+    u32 copy_begin = image.info.guest_size;
+    u32 copy_end = 0;
+    for (u32 m = first_level; m < num_mips; m++) {
         const u32 width = std::max(image.info.size.width >> m, 1u);
         const u32 height = std::max(image.info.size.height >> m, 1u);
         const u32 depth =
             image.info.props.is_volume ? std::max(image.info.size.depth >> m, 1u) : 1u;
         const auto [mip_size, mip_pitch, mip_height, mip_offset] = image.info.mips_layout[m];
+        copy_begin = std::min<u32>(copy_begin, mip_offset);
+        copy_end = std::max<u32>(copy_end, mip_offset + mip_size);
         const u32 extent_width = mip_pitch ? std::min<u32>(mip_pitch, width) : width;
         const u32 extent_height = mip_height ? std::min<u32>(mip_height, height) : height;
         image_copies.push_back({
@@ -3042,8 +3162,11 @@ void TextureCache::RefreshImage(Image& image, bool expanding) {
                                                          image.info.guest_size)
             : 0;
     const auto buffer_start = measure ? Clock::now() : Clock::time_point{};
+    const bool partial = first_level > 0 && copy_begin < copy_end && copy_end <= image.info.guest_size;
+    const u32 upload_bytes = partial ? copy_end - copy_begin : image.info.guest_size;
     const auto [in_buffer, in_offset] = buffer_cache.ObtainBufferForImage(
-        image.info.guest_address, image.info.guest_size, measure ? &source_timing : nullptr);
+        image.info.guest_address, image.info.guest_size, measure ? &source_timing : nullptr,
+        partial ? copy_begin : 0, partial ? upload_bytes : 0);
     const auto detile_start = measure ? Clock::now() : Clock::time_point{};
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
     const u64 detile_ns = measure ? ElapsedNanoseconds(detile_start) : 0;
@@ -3052,7 +3175,7 @@ void TextureCache::RefreshImage(Image& image, bool expanding) {
     }
 
     Diag::C::tc_refresh.fetch_add(1, std::memory_order_relaxed);
-    Diag::C::tc_refresh_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
+    Diag::C::tc_refresh_bytes.fetch_add(upload_bytes, std::memory_order_relaxed);
     const auto upload_start = measure ? Clock::now() : Clock::time_point{};
     runtime.UploadImage(&image, buffer, image_copies);
     if (measure) {
@@ -3256,6 +3379,10 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
+    if (total_used_memory >= critical_gc_memory) {
+        UniqueImage::TrimRecycled(std::chrono::milliseconds{250});
+        ExpireParkedAliases(NUM_FRAMES_BEFORE_REMOVAL);
+    }
     bool pressured = false;
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
@@ -3392,6 +3519,7 @@ void TextureCache::CollectStaleAliases() {
 
 void TextureCache::RunGarbageCollector() {
     CollectStaleAliases();
+    ExpireParkedAliases(4 * NUM_FRAMES_BEFORE_REMOVAL);
     GarbageCollectImages();
     GarbageCollectSamplers();
     ++gc_tick;
@@ -3532,6 +3660,13 @@ void TextureCache::DeleteImage(ImageId image_id) {
                 slot_image_views.Erase(image_view_id);
             }
         }
+        {
+            std::scoped_lock lk{reap_mutex};
+            for (auto& backing : image.backing_images) {
+                reap_queue.push_back(std::move(backing.image));
+            }
+        }
+        reap_cv.notify_one();
         slot_images.Erase(image_id);
     });
 }

@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <mutex>
+#include <vector>
 #include <memory>
 #include "common/assert.h"
 #include "common/diag_log.h"
@@ -102,9 +105,96 @@ void UniqueImage::Destroy() {
     }
 }
 
+namespace {
+
+struct RecycledImage {
+    VmaAllocator allocator;
+    VmaAllocation allocation;
+    vk::Image image;
+    vk::ImageCreateInfo image_ci;
+    vk::DeviceSize size_bytes;
+    std::chrono::steady_clock::time_point parked;
+};
+
+constexpr vk::DeviceSize RecycleBudget = 128ULL << 20;
+
+std::mutex recycle_mutex;
+std::vector<RecycledImage> recycled_images;
+vk::DeviceSize recycled_bytes{};
+
+bool SameImageCreateInfo(const vk::ImageCreateInfo& a, const vk::ImageCreateInfo& b) {
+    return a.flags == b.flags && a.imageType == b.imageType && a.format == b.format &&
+           a.extent == b.extent && a.mipLevels == b.mipLevels && a.arrayLayers == b.arrayLayers &&
+           a.samples == b.samples && a.tiling == b.tiling && a.usage == b.usage &&
+           a.sharingMode == b.sharingMode && a.pNext == nullptr && b.pNext == nullptr;
+}
+
+void DestroyRecycled(std::vector<RecycledImage>& images) {
+    for (const auto& entry : images) {
+        vmaDestroyImage(entry.allocator, entry.image, entry.allocation);
+    }
+    images.clear();
+}
+
+} // Anonymous namespace
+
+void UniqueImage::Recycle(UniqueImage&& image) {
+    if (!image.image) {
+        return;
+    }
+    std::vector<RecycledImage> evicted;
+    RecycledImage entry{image.allocator, std::exchange(image.allocation, VK_NULL_HANDLE),
+                        std::exchange(image.image, VK_NULL_HANDLE), image.image_ci,
+                        image.size_bytes, std::chrono::steady_clock::now()};
+    if (entry.size_bytes == 0 || entry.size_bytes > RecycleBudget / 2) {
+        evicted.push_back(entry);
+    } else {
+        std::scoped_lock lk{recycle_mutex};
+        recycled_images.push_back(entry);
+        recycled_bytes += entry.size_bytes;
+        while (recycled_bytes > RecycleBudget) {
+            recycled_bytes -= recycled_images.front().size_bytes;
+            evicted.push_back(recycled_images.front());
+            recycled_images.erase(recycled_images.begin());
+        }
+    }
+    DestroyRecycled(evicted);
+}
+
+void UniqueImage::TrimRecycled(std::chrono::milliseconds max_age) {
+    std::vector<RecycledImage> evicted;
+    {
+        std::scoped_lock lk{recycle_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(recycled_images, [&](const RecycledImage& entry) {
+            if (now - entry.parked < max_age) {
+                return false;
+            }
+            recycled_bytes -= entry.size_bytes;
+            evicted.push_back(entry);
+            return true;
+        });
+    }
+    DestroyRecycled(evicted);
+}
+
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    {
+        std::scoped_lock lk{recycle_mutex};
+        const auto it = std::ranges::find_if(recycled_images, [&](const RecycledImage& entry) {
+            return entry.allocator == allocator && SameImageCreateInfo(entry.image_ci, image_ci);
+        });
+        if (it != recycled_images.end()) {
+            image = it->image;
+            allocation = it->allocation;
+            size_bytes = it->size_bytes;
+            recycled_bytes -= it->size_bytes;
+            recycled_images.erase(it);
+            return;
+        }
+    }
     const VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
@@ -122,6 +212,11 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     const auto start = measure ? Clock::now() : Clock::time_point{};
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
+    if (result != VK_SUCCESS) {
+        TrimRecycled();
+        result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
+                                &allocation, &alloc_info);
+    }
     if (measure) {
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();

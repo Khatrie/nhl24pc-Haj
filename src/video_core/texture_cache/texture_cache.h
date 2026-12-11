@@ -5,7 +5,9 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <absl/container/flat_hash_map.h>
@@ -362,7 +364,7 @@ public:
 
 private:
     [[nodiscard]] ImageId CreateImage(const ImageInfo& info);
-    void RefreshImage(Image& image, bool expanding);
+    void RefreshImage(Image& image, bool expanding, u32 first_level = 0);
 
     /// Iterate over all page indices in a range
     template <typename Func>
@@ -541,6 +543,21 @@ private:
                         bool exact_fmt) const;
     ImageId TexMemoReplay(const TexMemoEntry& entry, ImageDesc& desc);
     void TexMemoReport();
+
+    ImageId ReviveParkedAlias(const ImageInfo& info);
+    void ParkAlias(ImageId image_id);
+    void ExpireParkedAliases(u64 max_idle_ticks);
+    struct ParkedAlias {
+        ImageId image_id;
+        u64 tick;
+    };
+    std::vector<ParkedAlias> parked_aliases;
+
+    void ReapImages(std::stop_token stop);
+    std::mutex reap_mutex;
+    std::condition_variable_any reap_cv;
+    std::vector<UniqueImage> reap_queue;
+    std::jthread reap_thread;
 };
 
 } // namespace VideoCore

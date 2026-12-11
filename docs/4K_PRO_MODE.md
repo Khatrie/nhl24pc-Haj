@@ -44,6 +44,44 @@ Test root: `C:\github\nhl24pc-test-roots\q4k` (`neo_mode true`, `internal_screen
 | 4K, cold cache (compiling) | 19.22 | 72.17 | 180.13 | 0 |
 | 4K, warm cache | 16.67 | 20.84 | 37.51 | 0 |
 
+## Spike reduction (replays, stoppages, scene changes)
+
+Slow 4K frames were bursts on the GpuBind thread, not GPU load (median GPU execution about 9 ms).
+Profiled causes and changes:
+
+- Mip-chain expansion: `ExpandImage` grows a 4K target one level at a time and re-uploaded the
+  whole image (up to 87 MB) at every step. When the GPU copy already fills the leading levels,
+  `RefreshImage` now uploads only the remaining levels (`ImageCopyCoveredLevels`).
+- Image deletes: `vmaDestroyImage` / dedicated frees ran on the bind thread (13% of slow seconds).
+  `DeleteImage` hands the `UniqueImage` to the `GpuImageReaper` thread. Image views stay on the
+  bind thread; destroying them elsewhere slowed the bind thread (driver lock contention).
+- Recreation: the game recreates the same render targets every frame (depth/colour alias at one
+  address). Freed images go to a pool (128 MB, 2 s) and an identical create reuses one. The pool
+  is emptied when VRAM use reaches the critical GC level, and on allocation failure.
+- Large texture uploads: `ObtainBufferForImage` splits guest copies of 2 MB or more across three
+  `GpuCopyHelper` threads in 1 MB parts.
+
+- Depth/colour aliases: the game binds the same memory as D32S8 depth and as an R32F render
+  target several times a frame (about 130,000 recreations in a 4-minute match, mostly 1600x1800
+  and 1920x2160). The replaced image is parked unregistered (`ParkAlias`, up to 8) and brought
+  back when the other kind is requested again (`ReviveParkedAlias`), so no Vulkan image is
+  created. Parked images expire after 128 GC ticks idle, or 32 at the critical VRAM level.
+  Image-creation CPU time per match: about 17 s before, 1 to 4 s after.
+- 4K crash: `EnsureResident` made one `vkAllocateMemory` per newly resident range (often 64 KB)
+  and never frees arena memory, so a match reached thousands of allocations and the driver
+  returned `ErrorOutOfDeviceMemory` (seen with 1 GB resident). Arena memory now comes from 64 MB
+  blocks (about 20 per match). If a block cannot be allocated, the reuse pool is emptied and it
+  retries, then falls back to a memory type on another heap when the device offers one.
+
+200 s CPU-vs-CPU, 130 s window from puck drop, 4K:
+
+| Build | p99 ms | frames > 30 ms | > 100 ms | crashes |
+|---|---|---|---|---|
+| v2026.12.11b | 45.6 to 357 | 297 (one completed run) | 19 | 2 of 3 |
+| final | 33.6 to 76.7 (median of runs 46) | 107 to 382 | 14 to 41 | 0 of 6 |
+
+Run-to-run spread at 4K is large (the match content differs between runs). 1080p is unchanged.
+
 ## Diagnostics
 
 - `user\captures\capture` + `NHLPORT_DIAG_F1_CS=<hash,...>` dumps every image bound to those dispatches.
@@ -54,3 +92,16 @@ Test root: `C:\github\nhl24pc-test-roots\q4k` (`neo_mode true`, `internal_screen
   modifiers; useful for finding mistranslated ops.
 - Shader dump: move `user\cache\CUSA37934\0x..<hash>_0.spv` and `CUSA37934.vkcache` aside, set
   `"dump_shaders": true`.
+
+## Handoff (paused 2026-12-11)
+
+- Uncommitted, untested: `BufferCache::EnsureResident` reserves the first arena block up front
+  (budget / 5, at most 1.5 GB) so GPU buffer memory is not starved once textures fill VRAM; falls
+  back to the minimum size. Needs 4+ 4K matches comparing crash rate (current: about 1 in 5 OOM;
+  v2026.12.11b: 2 in 3).
+- The texture GC only runs on `sceGnmSubmitDone`, which NHL 24 calls about every 3 s (about 80 GC
+  ticks per match). Running it per flip evicted GPU-generated images (colour grading LUT) and the
+  frame turned red: do not evict GPU-written images.
+- Remaining slow-frame costs (4K bind thread, slow seconds): render targets created at scene
+  changes (`FindImage` from `PrepareRenderState`), readback waits (`FinalizeReadback`), and
+  `SynchronizeMemory` page protection.
