@@ -3395,36 +3395,19 @@ void TextureCache::GarbageCollectImages() {
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
     };
-    static u64 gcd_calls, gcd_seen, gcd_skip_tiled, gcd_skip_tiled_bytes, gcd_skip_dl, gcd_freed,
-        gcd_freed_bytes;
-    ++gcd_calls;
-    if (gcd_calls % 500 == 0) {
-        LOG_INFO(Render, "GCDIAG tick {} used {} MB crit {} MB: seen {} skip_tiled {} ({} MB) skip_dl {} freed {} ({} MB)",
-                 gc_tick, total_used_memory >> 20, critical_gc_memory >> 20, gcd_seen,
-                 gcd_skip_tiled, gcd_skip_tiled_bytes >> 20, gcd_skip_dl, gcd_freed,
-                 gcd_freed_bytes >> 20);
-        gcd_seen = gcd_skip_tiled = gcd_skip_tiled_bytes = gcd_skip_dl = gcd_freed =
-            gcd_freed_bytes = 0;
-    }
     const auto clean_up = [&](Image& image) {
         if (num_deletions == 0) {
             return true;
         }
-        ++gcd_seen;
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         if (tiled && download) {
-            ++gcd_skip_tiled;
-            gcd_skip_tiled_bytes += image.info.guest_size;
             // This is a workaround for now. We can't handle non-linear image downloads.
             return false;
         }
         if (download && !pressured) {
-            ++gcd_skip_dl;
             return false;
         }
-        ++gcd_freed;
-        gcd_freed_bytes += image.info.guest_size;
         // nhlport (HajDEO/nhl24pc): only actual deletions count, so images the GC skips at the
         // head of the LRU no longer use up the budget and stall it.
         --num_deletions;

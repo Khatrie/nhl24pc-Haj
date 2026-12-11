@@ -92,3 +92,16 @@ Run-to-run spread at 4K is large (the match content differs between runs). 1080p
   modifiers; useful for finding mistranslated ops.
 - Shader dump: move `user\cache\CUSA37934\0x..<hash>_0.spv` and `CUSA37934.vkcache` aside, set
   `"dump_shaders": true`.
+
+## Handoff (paused 2026-12-11)
+
+- Uncommitted, untested: `BufferCache::EnsureResident` reserves the first arena block up front
+  (budget / 5, at most 1.5 GB) so GPU buffer memory is not starved once textures fill VRAM; falls
+  back to the minimum size. Needs 4+ 4K matches comparing crash rate (current: about 1 in 5 OOM;
+  v2026.12.11b: 2 in 3).
+- The texture GC only runs on `sceGnmSubmitDone`, which NHL 24 calls about every 3 s (about 80 GC
+  ticks per match). Running it per flip evicted GPU-generated images (colour grading LUT) and the
+  frame turned red: do not evict GPU-written images.
+- Remaining slow-frame costs (4K bind thread, slow seconds): render targets created at scene
+  changes (`FindImage` from `PrepareRenderState`), readback waits (`FinalizeReadback`), and
+  `SynchronizeMemory` page protection.
