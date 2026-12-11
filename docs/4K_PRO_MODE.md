@@ -105,3 +105,16 @@ Run-to-run spread at 4K is large (the match content differs between runs). 1080p
 - Remaining slow-frame costs (4K bind thread, slow seconds): render targets created at scene
   changes (`FindImage` from `PrepareRenderState`), readback waits (`FinalizeReadback`), and
   `SynchronizeMemory` page protection.
+
+## Per-frame texture GC (2026-12-11, not merged)
+
+- Red-screen cause: the GC queued an asynchronous download of a GPU-written image (colour grading
+  LUT), freed it, and the next lookup re-created it from guest memory the download had not yet
+  written.
+- Safe variant tried: age images per presented frame, collect only when VRAM is within 768 MB of the
+  budget, and never evict GPU-modified, render-target, depth or storage images. Colours correct in
+  5 4K matches, no crashes, but peak VRAM unchanged (7.43-7.63 GB vs 7.45-7.51 GB base): the
+  memory sits in GPU-written images, which cannot be dropped without a synchronous readback.
+  Patch kept out of the tree.
+- Since 2026-12-11 17:50 every build (including the Dec 10 build) shows 1.5-3 s freezes with the
+  guest blocked in audio output; host audio issue, frame-time comparisons are invalid until it clears.
