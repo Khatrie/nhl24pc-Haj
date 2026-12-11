@@ -252,8 +252,8 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
     const bool input_resized = (input_size != m_cur_input_size);
     const bool quality_changed = (settings.quality != m_cur_quality);
     const bool hdr_changed = (hdr != m_cur_hdr);
-    const bool needs_feature =
-        (!m_feature_created || input_resized || output_resized || quality_changed || hdr_changed);
+    const bool needs_feature = (!m_feature_created || input_resized || output_resized ||
+                                quality_changed || hdr_changed || m_cur_dlaa);
 
     if (output_resized) {
         ResizeAndInvalidate(output_size.width, output_size.height);
@@ -279,6 +279,7 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
         m_cur_output_size = output_size;
         m_cur_quality = settings.quality;
         m_cur_hdr = hdr;
+        m_cur_dlaa = false;
 
         BbDlssFeature feature_desc{
             .input_width = input_size.width,
@@ -391,6 +392,8 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
     eval.reset = 0;
     eval.frame_ms = 16.666f;
     eval.sharpness = settings.sharpness;
+    eval.mv_scale_x = 1.0f;
+    eval.mv_scale_y = 1.0f;
 
     static uint32_t frame_count = 0;
     if (++frame_count % 300 == 1) {
@@ -420,6 +423,71 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
     });
 
     return img.output_image_view.get();
+}
+
+bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const Target& color,
+                            const Target& depth, const Target& motion, const Target& output,
+                            float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y,
+                            bool reset) {
+    if (!IsAvailable()) {
+        return false;
+    }
+    if (!m_feature_created || !m_cur_dlaa || size != m_cur_input_size) {
+        if (m_feature_created) {
+            m_api->ReleaseFeature();
+            m_feature_created = false;
+        }
+        const BbDlssFeature feature_desc{
+            .input_width = size.width,
+            .input_height = size.height,
+            .output_width = size.width,
+            .output_height = size.height,
+            .quality = 0,
+            .depth_inverted = 1,
+            .preset = 0,
+            .hdr = 1,
+        };
+        if (!m_api->CreateFeature(static_cast<VkCommandBuffer>(cmdbuf), &feature_desc)) {
+            LOG_ERROR(Render_Vulkan, "DLAA CreateFeature failed");
+            return false;
+        }
+        m_feature_created = true;
+        m_cur_dlaa = true;
+        m_cur_input_size = size;
+        m_cur_output_size = size;
+        m_cur_quality = -1;
+        LOG_INFO(Render_Vulkan, "DLAA feature created: {}x{}", size.width, size.height);
+    }
+
+    constexpr VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    constexpr VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    const auto wrap = [&](const Target& t, const VkImageSubresourceRange& range) {
+        return BbDlssImage{
+            .image = static_cast<VkImage>(t.image),
+            .view = static_cast<VkImageView>(t.view),
+            .range = range,
+            .format = static_cast<VkFormat>(t.format),
+            .width = size.width,
+            .height = size.height,
+        };
+    };
+    BbDlssEvaluate eval{};
+    eval.color = wrap(color, color_range);
+    eval.depth = wrap(depth, depth_range);
+    eval.motion = wrap(motion, color_range);
+    eval.output = wrap(output, color_range);
+    eval.jitter_x = jitter_x;
+    eval.jitter_y = jitter_y;
+    eval.reset = reset ? 1 : 0;
+    eval.frame_ms = 16.666f;
+    eval.sharpness = 0.0f;
+    eval.mv_scale_x = mv_scale_x;
+    eval.mv_scale_y = mv_scale_y;
+    if (!m_api->Evaluate(static_cast<VkCommandBuffer>(cmdbuf), &eval)) {
+        LOG_WARNING(Render_Vulkan, "DLAA Evaluate failed");
+        return false;
+    }
+    return true;
 }
 
 } // namespace Vulkan::HostPasses

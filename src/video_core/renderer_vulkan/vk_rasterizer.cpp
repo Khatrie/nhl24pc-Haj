@@ -15,10 +15,13 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/host_passes/dlss_pass.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <xxhash.h>
 #include <cstring>
 #include <optional>
@@ -33,6 +36,8 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+constexpr u64 NhlTaaResolveHash = 0xdd42a1cc;
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -1534,12 +1539,214 @@ void Rasterizer::BindDispatchDirect(const ComputePipeline* pipeline,
     }
     DebugState.IncDispatch();
     VerifyDispatchPacket(pipeline);
+    if (dlaa_pass && cs.pgm_hash == NhlTaaResolveHash) {
+        RunDlaa(cs);
+    }
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         LogDrawTrace("disp", pipeline, &pipeline->GetStage(Shader::SwStage::Compute));
         TraceGdsAfter(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
     }
     ResetBindings(true);
+}
+
+namespace {
+
+float Mitchell(float x) {
+    x = std::abs(x);
+    if (x < 1.0f) {
+        return (7.0f * x * x * x - 12.0f * x * x + 16.0f / 3.0f) / 6.0f;
+    }
+    if (x < 2.0f) {
+        return (-7.0f / 3.0f * x * x * x + 12.0f * x * x - 20.0f * x + 32.0f / 3.0f) / 6.0f;
+    }
+    return 0.0f;
+}
+
+float WeightError(const std::array<float, 9>& weights, float px, float py) {
+    std::array<float, 9> k;
+    float sum = 0.0f;
+    for (u32 i = 0; i < 9; ++i) {
+        k[i] = Mitchell(std::hypot(float(i % 3) - 1.0f - px, float(i / 3) - 1.0f - py));
+        sum += k[i];
+    }
+    float error = 0.0f;
+    for (u32 i = 0; i < 9; ++i) {
+        const float d = k[i] / sum - weights[i];
+        error += d * d;
+    }
+    return error;
+}
+
+/// The NHL 24 resolve weights its 3x3 neighbourhood with a normalised radial Mitchell filter
+/// centred on the frame's sample offset; fitting that centre recovers the jitter.
+std::optional<std::pair<float, float>> FitResolveCentre(const std::array<float, 9>& weights) {
+    float sum = 0.0f;
+    for (const float w : weights) {
+        sum += w;
+    }
+    if (std::abs(sum - 1.0f) > 0.01f) {
+        return std::nullopt;
+    }
+    float best_x = 0.0f, best_y = 0.0f, best = WeightError(weights, 0.0f, 0.0f);
+    for (float step : {0.05f, 0.005f, 0.0005f}) {
+        const float cx = best_x, cy = best_y;
+        for (int iy = -10; iy <= 10; ++iy) {
+            for (int ix = -10; ix <= 10; ++ix) {
+                const float px = std::clamp(cx + float(ix) * step, -0.5f, 0.5f);
+                const float py = std::clamp(cy + float(iy) * step, -0.5f, 0.5f);
+                const float e = WeightError(weights, px, py);
+                if (e < best) {
+                    best = e;
+                    best_x = px;
+                    best_y = py;
+                }
+            }
+        }
+    }
+    if (best > 1e-4f) {
+        return std::nullopt;
+    }
+    return std::pair{best_x, best_y};
+}
+
+float EnvFloat(const char* name, float fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? float(std::atof(v)) : fallback;
+}
+
+} // namespace
+
+void Rasterizer::RunDlaa(const Shader::Info& cs) {
+    static std::array<u32, 4> outcomes{};
+    static u32 calls = 0;
+    if (++calls % 600 == 0) {
+        LOG_INFO(Render_Vulkan, "DLAA calls {}: applied {} no-weights {} no-images {} size {}",
+                 calls, outcomes[0], outcomes[1], outcomes[2], outcomes[3]);
+    }
+    static float jitter_sign = EnvFloat("NHLPORT_DLAA_JITTER", 1.0f);
+    static bool bypass = false;
+    static bool reset_history = true;
+    if (Diag::Enabled() && calls % 30 == 0) {
+        static const auto trigger =
+            Common::FS::GetUserPath(Common::FS::PathType::CapturesDir) / "dlaa";
+        std::error_code ec;
+        if (std::filesystem::exists(trigger, ec)) {
+            int mode = 1;
+            if (std::ifstream in{trigger}; in) {
+                in >> mode;
+            }
+            std::filesystem::remove(trigger, ec);
+            reset_history |= bypass != (mode == 0);
+            bypass = mode == 0;
+            jitter_sign = mode == 1 ? -1.0f : 1.0f;
+            LOG_WARNING(Render_Vulkan, "DLAA trigger: mode {}", mode);
+        }
+    }
+    if (bypass) {
+        return;
+    }
+    std::array<float, 9> weights{};
+    bool have_weights = false;
+    for (const auto& desc : cs.buffers) {
+        const auto sharp = desc.GetSharp(cs);
+        const VAddr addr = sharp.base_address;
+        if (desc.is_written || addr == 0 || sharp.GetSize() < 77 * 4 ||
+            !memory->IsValidMapping(addr, 77 * 4)) {
+            continue;
+        }
+        std::memcpy(weights.data(), std::bit_cast<const float*>(addr) + 68, sizeof(weights));
+        have_weights = true;
+        break;
+    }
+    const auto centre = have_weights ? FitResolveCentre(weights) : std::nullopt;
+    if (!centre) {
+        if (outcomes[1]++ < 4) {
+            LOG_WARNING(Render_Vulkan, "DLAA: resolve weights not recognised ({} {} {} {}), "
+                                       "game TAA kept",
+                        weights[0], weights[1], weights[4], have_weights);
+        }
+        return;
+    }
+
+    VideoCore::Image* color{};
+    VideoCore::Image* output{};
+    VideoCore::Image* depth{};
+    VideoCore::Image* motion{};
+    for (const auto& desc : cs.images) {
+        const auto sharp = desc.GetSharp(cs);
+        const VAddr addr = sharp.Address();
+        const auto data_format = sharp.GetDataFmt();
+        for (const auto id : bound_images) {
+            auto& image = texture_cache.GetImage(id);
+            if (image.info.guest_address != addr) {
+                continue;
+            }
+            if (image.aspect_mask & vk::ImageAspectFlagBits::eDepth) {
+                depth = depth ? depth : &image;
+            } else if (data_format == AmdGpu::DataFormat::Format16_16 && !desc.is_written) {
+                motion = motion ? motion : &image;
+            } else if (data_format == AmdGpu::DataFormat::Format10_11_11) {
+                (desc.is_written ? output : color) = &image;
+            }
+            break;
+        }
+    }
+    if (!color || !output || !depth || !motion || color == output) {
+        if (outcomes[2]++ < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "DLAA: resolve images not found (c{} o{} d{} m{} bound {}), game TAA kept",
+                        color != nullptr, output != nullptr, depth != nullptr, motion != nullptr,
+                        bound_images.size());
+        }
+        return;
+    }
+    const vk::Extent2D size{output->info.size.width, output->info.size.height};
+    if (color->info.size.width != size.width || color->info.size.height != size.height) {
+        ++outcomes[3];
+        return;
+    }
+
+    const auto view = [](VideoCore::Image& image, vk::Format format, bool storage) {
+        VideoCore::ImageViewInfo info{};
+        info.format = format;
+        info.is_storage = storage;
+        return *image.FindView(info).image_view;
+    };
+    constexpr auto hdr_format = vk::Format::eB10G11R11UfloatPack32;
+    const HostPasses::DlssPass::Target color_target{color->GetImage(),
+                                                    view(*color, hdr_format, false), hdr_format};
+    const HostPasses::DlssPass::Target depth_target{depth->GetImage(),
+                                                    view(*depth, vk::Format::eR32Sfloat, false),
+                                                    depth->info.pixel_format};
+    constexpr auto motion_format = vk::Format::eR16G16Sfloat;
+    const HostPasses::DlssPass::Target motion_target{
+        motion->GetImage(), view(*motion, motion_format, false), motion_format};
+    const HostPasses::DlssPass::Target output_target{
+        output->GetImage(), view(*output, hdr_format, true), hdr_format};
+
+    constexpr auto read_stage = vk::PipelineStageFlagBits2::eComputeShader;
+    for (auto* image : {color, depth, motion}) {
+        runtime.Transit(image, vk::ImageLayout::eGeneral, read_stage,
+                        vk::AccessFlagBits2::eShaderRead);
+    }
+    runtime.Transit(output, vk::ImageLayout::eGeneral, read_stage,
+                    vk::AccessFlagBits2::eShaderStorageWrite | vk::AccessFlagBits2::eShaderRead);
+    scheduler.EndRendering();
+    runtime.FlushBarriers();
+
+    static const float mv_sign_x = EnvFloat("NHLPORT_DLAA_MV_X", -0.5f);
+    static const float mv_sign_y = EnvFloat("NHLPORT_DLAA_MV_Y", 0.5f);
+    const auto cmdbuf = scheduler.CommandBuffer();
+    const bool applied = dlaa_pass->EvaluateDlaa(
+        cmdbuf, size, color_target, depth_target, motion_target, output_target,
+        jitter_sign * centre->first, jitter_sign * centre->second,
+        mv_sign_x * float(size.width), mv_sign_y * float(size.height), reset_history);
+    reset_history = false;
+    if (applied && outcomes[0]++ % 3600 == 0) {
+        LOG_INFO(Render_Vulkan, "DLAA jitter {:+.3f} {:+.3f}", centre->first, centre->second);
+    }
+    scheduler.InvalidateBoundPipelines();
 }
 
 void Rasterizer::BindDispatchIndirect(const ComputePipeline* pipeline, VAddr address, u32 offset,

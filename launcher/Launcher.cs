@@ -68,7 +68,7 @@ namespace NhlPort
             { "ups_dlss_bal", new[] { "DLSS (Vyvážené)", "DLSS (Balanced)" } },
             { "ups_dlss_perf", new[] { "DLSS (Výkon)", "DLSS (Performance)" } },
             { "ups_dlss_ultra", new[] { "DLSS (Ultra výkon)", "DLSS (Ultra Performance)" } },
-            { "ups_dlss_dlaa", new[] { "DLSS (DLAA natívne 1:1)", "DLSS (DLAA Native 1:1)" } },
+            { "ups_dlss_dlaa", new[] { "DLSS (DLAA natívne, nahrádza vyhladzovanie hry)", "DLSS (DLAA native, replaces the game's anti-aliasing)" } },
             { "ups_support_hint", new[] { "DLSS = RTX 20/30/40/50 • FSR = všetky GPU", "DLSS = RTX 20/30/40/50 only • FSR = All GPUs" } },
             { "dlss_supported_gpus", new[] { "Podpora: Vyžaduje NVIDIA GeForce RTX (rad 20xx, 30xx, 40xx, 50xx s Tensor jadrami). Karty GTX a AMD DLSS nepodporujú – použite FSR.",
                                              "Support: Requires NVIDIA GeForce RTX (20, 30, 40, 50 series with Tensor cores). GTX and AMD GPUs do not support DLSS – use AMD FSR." } },
@@ -149,7 +149,7 @@ namespace NhlPort
             { "dlss_group", new[] { "NVIDIA Deep Learning Super Sampling (DLSS)", "NVIDIA Deep Learning Super Sampling (DLSS)" } },
             { "dlss_box", new[] { "DLSS AI upscaling", "DLSS AI upscaling" } },
             { "dlss_quality", new[] { "Režim kvality:", "Quality mode:" } },
-            { "dlss_dlaa_item", new[] { "DLAA (natívne 1:1)", "DLAA (native 1:1)" } },
+            { "dlss_dlaa_item", new[] { "DLAA (natívne, nahrádza vyhladzovanie hry)", "DLAA (native, replaces the game's anti-aliasing)" } },
             { "dlss_qual_item", new[] { "Kvalita (odporúčané)", "Quality (recommended)" } },
             { "dlss_bal_item", new[] { "Vyvážené", "Balanced" } },
             { "dlss_perf_item", new[] { "Výkon", "Performance" } },
@@ -1134,7 +1134,7 @@ namespace NhlPort
             else lodVal = 0.0f;
             Gpu["mip_lod_bias"] = lodVal;
             Launcher["mip_lod_bias"] = lodVal;
-            Launcher["high_graphics"] = highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", false));
+            Launcher["high_graphics"] = highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", true));
             int fpsCap = 60;
             if (fpsCapBox == null || !int.TryParse(fpsCapBox.Text.Trim(), out fpsCap)) fpsCap = Convert.ToInt32(GpuValue("vblank_frequency", 60));
             Gpu["vblank_frequency"] = Math.Max(30, Math.Min(240, fpsCap));
@@ -1568,7 +1568,7 @@ namespace NhlPort
 
             y += 35;
             highGfxBox = new CheckBox { Left = 20, Top = y, Width = 500, ForeColor = Color.White, BackColor = Color.Transparent, Font = Theme.Body,
-                Text = Loc.T("high_gfx_label"), Checked = Convert.ToBoolean(LauncherValue("high_graphics", false)) };
+                Text = Loc.T("high_gfx_label"), Checked = Convert.ToBoolean(LauncherValue("high_graphics", true)) };
             displayTab.Controls.Add(highGfxBox);
             toolTip.SetToolTip(highGfxBox, Loc.T("high_gfx_desc"));
             y += 45;
@@ -2501,7 +2501,7 @@ namespace NhlPort
                 psi.EnvironmentVariables["DISABLE_VK_LAYER_reshade_1"] = "1";
             if (anisoBox != null)
                 psi.EnvironmentVariables["NHLPORT_FORCE_ANISO"] = anisoBox.Checked ? "16" : "0";
-            if (highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", false)))
+            if (highGfxBox != null ? highGfxBox.Checked : Convert.ToBoolean(LauncherValue("high_graphics", true)))
                 psi.EnvironmentVariables["NHLPORT_GRAPHICS_HIGH"] = "1";
             float runLodVal = 0.0f;
             int runLodIdx = lodBiasBox != null ? lodBiasBox.SelectedIndex : 1;

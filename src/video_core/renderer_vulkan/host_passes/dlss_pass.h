@@ -40,6 +40,19 @@ public:
                          float jitter_x, float jitter_y,
                          Settings settings, bool hdr);
 
+    struct Target {
+        vk::Image image;
+        vk::ImageView view;
+        vk::Format format;
+    };
+
+    /// DLAA in place of a game's temporal resolve: linear HDR colour, reverse-Z depth and motion
+    /// vectors at the same size; the result is written straight into output (general layout).
+    bool EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const Target& color,
+                      const Target& depth, const Target& motion, const Target& output,
+                      float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y,
+                      bool reset);
+
 private:
     struct Img {
         VideoCore::UniqueImage output_image;
@@ -68,6 +81,7 @@ private:
     vk::Extent2D m_cur_output_size{};
     int m_cur_quality{-1};
     bool m_cur_hdr{false};
+    bool m_cur_dlaa{false};
 
     u32 m_cur_image{0};
     std::vector<Img> m_images;

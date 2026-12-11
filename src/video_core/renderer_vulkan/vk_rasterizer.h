@@ -39,6 +39,9 @@ namespace Vulkan {
 
 class GraphicsPipeline;
 class Runtime;
+namespace HostPasses {
+class DlssPass;
+}
 
 class Rasterizer {
 public:
@@ -169,6 +172,14 @@ public:
     /// A page fault on the command thread with the bind thread on: drains it so that the fault
     /// can be handled inline. Returns whether this thread may handle the fault as the owner.
     bool ClaimFaultOwnership();
+
+    /// nhlport: NHLPORT_DLAA=1 replaces the NHL 24 temporal AA resolve with DLAA through pass.
+    void SetDlaaPass(HostPasses::DlssPass* pass) {
+        dlaa_pass = pass;
+    }
+    [[nodiscard]] bool IsDlaaActive() const noexcept {
+        return dlaa_pass != nullptr;
+    }
 #ifdef __linux__
     u32 GetGpuCommandProcessorThreadId();
 #endif
@@ -486,6 +497,8 @@ private:
     u32 trace_mrt_mask{};   ///< colour slots written by the current graphics pipeline (trace)
     void ResetBindings(bool is_compute);
     u64 last_dispatch_hash{}; ///< nhlport: shader hash of the dispatch being bound
+    void RunDlaa(const Shader::Info& cs);
+    HostPasses::DlssPass* dlaa_pass{};
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
     bool IsComputeImageCopy(const Pipeline* pipeline);

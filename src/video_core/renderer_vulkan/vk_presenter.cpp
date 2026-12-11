@@ -498,6 +498,17 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     dlss_settings.sharpness = static_cast<float>(EmulatorSettings.GetDlssSharpness()) / 1000.f;
     dlss_pass.Initialize(instance.GetInstance(), instance.GetPhysicalDevice(), device,
                          instance.GetAllocator(), num_images);
+    const char* dlaa_env = std::getenv("NHLPORT_DLAA");
+    const bool dlaa_requested = dlaa_env ? dlaa_env[0] == '1'
+                                         : dlss_settings.enable && dlss_settings.quality == 0;
+    if (dlaa_requested) {
+        if (dlss_pass.IsAvailable()) {
+            rasterizer->SetDlaaPass(&dlss_pass);
+            LOG_INFO(Render_Vulkan, "DLAA replaces the game's temporal AA resolve");
+        } else {
+            LOG_WARNING(Render_Vulkan, "NHLPORT_DLAA=1 but DLSS is unavailable; game TAA kept");
+        }
+    }
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
 
     const auto extent = swapchain.GetExtent();
@@ -769,7 +780,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
     fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
     fsr_settings.rcas_attenuation = EmulatorSettings.GetRcasAttenuation() / 1000.f;
-    if (dlss_settings.enable && dlss_pass.IsAvailable()) {
+    if (dlss_settings.enable && dlss_pass.IsAvailable() && !rasterizer->IsDlaaActive()) {
         image_view = dlss_pass.Render(cmdbuf, image.GetImage(), image_view, view_info.format,
                                       image_size, {frame->width, frame->height},
                                       vk::Image{}, vk::ImageView{}, vk::Format::eUndefined,
