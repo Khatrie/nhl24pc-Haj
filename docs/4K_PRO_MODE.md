@@ -118,3 +118,18 @@ Run-to-run spread at 4K is large (the match content differs between runs). 1080p
   Patch kept out of the tree.
 - Since 2026-12-11 17:50 every build (including the Dec 10 build) shows 1.5-3 s freezes with the
   guest blocked in audio output; host audio issue, frame-time comparisons are invalid until it clears.
+
+## Combined branch and profile (2026-12-12)
+
+- Branch now holds the 4K fixes, the DLAA work (ABI 3 features, camera-cut history reset) and the
+  arena reservation (first block = budget / 5, 1216 MB here). Reservation: 3 of 3 4K matches clean,
+  frames over 30 ms 71 / 190 / 74 vs 345 on one main run; 1080p unchanged (p99 22.8 ms).
+- DLAA match on the combined build: no errors, p99 21.2 ms, 228 camera-cut resets. 164 of them are
+  consecutive frames (change 0.26-1.0, median 0.70), probably a fast camera move rather than a cut;
+  the 0.25 threshold may be too low there.
+- Profile (built-in sampler, hot-thread mode, 4K): samples, per-second frame times and eboot load
+  address 0x54d0000 in `Claude outputs/profile-20261212/`. The hottest non-emulator thread is the
+  Utah uniform monitor (`ScanAndPatchUtahUniforms`), 60-99% of a core for its first ~10 minutes,
+  patching nothing when Utah is not playing. A/B with it disabled: no frame-time gain (p99 62.5 off
+  vs 53.8 / 35.0 on), so it is not the hitch source.
+- WPR CPU sampling needs an elevated prompt, and the WPT export tools are not installed.
