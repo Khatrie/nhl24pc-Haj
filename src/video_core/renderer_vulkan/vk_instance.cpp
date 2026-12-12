@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -654,10 +656,37 @@ void Instance::CreateAllocator() {
         .vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr,
     };
 
+    // nhlport: allocations marked WITHIN_BUDGET follow the driver's budget. The device-local heap
+    // limit only counts VMA's own blocks, so it is set below the heap size by enough to hold the
+    // memory allocated outside VMA (buffer arena, overlay); past it VMA places new allocations in
+    // system memory instead of overcommitting video memory. NHLPORT_VMA_BUDGET=0 restores VMA's
+    // own estimate, NHLPORT_VMA_HEADROOM_MB sets the margin.
+    VmaAllocatorCreateFlags flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits;
+    heap_limits.fill(VK_WHOLE_SIZE);
+    const char* budget_env = std::getenv("NHLPORT_VMA_BUDGET");
+    if (supports_memory_budget && !(budget_env && budget_env[0] == '0')) {
+        flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+        const char* headroom_env = std::getenv("NHLPORT_VMA_HEADROOM_MB");
+        const u64 headroom =
+            (headroom_env && *headroom_env ? std::strtoull(headroom_env, nullptr, 10) : 2048)
+            << 20;
+        const auto memory_props = physical_device.getMemoryProperties();
+        for (u32 i = 0; i < memory_props.memoryHeapCount; ++i) {
+            const auto& heap = memory_props.memoryHeaps[i];
+            if ((heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size > 2 * headroom) {
+                heap_limits[i] = heap.size - headroom;
+                LOG_INFO(Render_Vulkan, "VMA budget tracking on: heap {} capped at {} MB of {} MB",
+                         i, heap_limits[i] >> 20, heap.size >> 20);
+            }
+        }
+    }
+
     const VmaAllocatorCreateInfo allocator_info = {
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = flags,
         .physicalDevice = physical_device,
         .device = *device,
+        .pHeapSizeLimit = heap_limits.data(),
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = TargetVulkanApiVersion,
