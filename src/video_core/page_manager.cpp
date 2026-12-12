@@ -47,16 +47,19 @@ namespace VideoCore {
 
 struct PageManager::Impl {
     struct PageState {
-        u8 num_write_watchers;
-        u8 num_read_watchers;
+        // nhlport (NHLPORT_DEFER_PROTECT): signed so that a change landing before an earlier
+        // one (see RegionManager::PendingWatchers) passes through -1 and back. A page is
+        // protected while its count is above zero.
+        s16 num_write_watchers;
+        s16 num_read_watchers;
 
         Core::MemoryPermission WritePerm() const noexcept {
-            return num_write_watchers == 0 ? Core::MemoryPermission::Write
+            return num_write_watchers <= 0 ? Core::MemoryPermission::Write
                                            : Core::MemoryPermission::None;
         }
 
         Core::MemoryPermission ReadPerm() const noexcept {
-            return num_read_watchers == 0 ? Core::MemoryPermission::Read
+            return num_read_watchers <= 0 ? Core::MemoryPermission::Read
                                           : Core::MemoryPermission::None;
         }
 
@@ -65,7 +68,7 @@ struct PageManager::Impl {
         }
 
         template <bool is_read>
-        u8 GetPage() const {
+        s16 GetPage() const {
             if constexpr (is_read) {
                 return num_read_watchers;
             } else {
@@ -73,22 +76,30 @@ struct PageManager::Impl {
             }
         }
 
-        constexpr Core::MemoryPermission Update(PageOp write_op, bool update_write = true,
-                                                PageOp read_op = PageOp::None,
-                                                bool update_read = false) {
+        Core::MemoryPermission Update(PageOp write_op, bool update_write = true,
+                                      PageOp read_op = PageOp::None, bool update_read = false) {
+            // Out-of-order landing can only ever be off by the changes in flight, a handful of
+            // threads; anything beyond that is a real imbalance.
+            constexpr s16 InFlightSlack = 64;
+            const bool relaxed = PageManager::DeferProtectPossible();
             if (update_read) {
                 if (read_op == PageOp::Track) {
-                    ASSERT_MSG(num_read_watchers == 0, "Too many watchers");
+                    ASSERT_MSG(relaxed ? num_read_watchers < InFlightSlack : num_read_watchers == 0,
+                               "Too many watchers");
                 } else if (read_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_read_watchers > 0, "Not enough watchers");
+                    ASSERT_MSG(relaxed ? num_read_watchers > -InFlightSlack : num_read_watchers > 0,
+                               "Not enough watchers");
                 }
                 num_read_watchers += std::to_underlying(read_op);
             }
             if (update_write) {
                 if (write_op == PageOp::Track) {
-                    ASSERT_MSG(num_write_watchers < 255, "Too many watchers");
+                    ASSERT_MSG(num_write_watchers < 255 + (relaxed ? InFlightSlack : 0),
+                               "Too many watchers");
                 } else if (write_op == PageOp::Untrack) {
-                    ASSERT_MSG(num_write_watchers > 0, "Not enough watchers");
+                    ASSERT_MSG(relaxed ? num_write_watchers > -InFlightSlack
+                                       : num_write_watchers > 0,
+                               "Not enough watchers");
                 }
                 num_write_watchers += std::to_underlying(write_op);
             }
@@ -663,6 +674,19 @@ PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
         Impl::protect_stats = true;
         LOG_INFO(Render, "Page protection statistics on (NHLPORT_OPT_PROTECT_STATS=1)");
     }
+    // nhlport (NHLPORT_DEFER_PROTECT): set before any page is tracked; never changes after.
+    switch (Diag::ReadSwitch("NHLPORT_DEFER_PROTECT", Diag::SwitchMode::On)) {
+    case Diag::SwitchMode::On:
+        defer_protect_mode = 1;
+        LOG_INFO(Render, "Deferred page protection on (NHLPORT_DEFER_PROTECT=1)");
+        break;
+    case Diag::SwitchMode::Ab:
+        defer_protect_mode = 2;
+        LOG_INFO(Render, "Deferred page protection follows the A/B arm (NHLPORT_DEFER_PROTECT=ab)");
+        break;
+    default:
+        break;
+    }
     const auto gap_mode = Diag::ReadSwitch("NHLPORT_PROTECT_GAP_CAP", Diag::SwitchMode::Off);
     Impl::protect_gap_cap = gap_mode == Diag::SwitchMode::On;
     Impl::protect_gap_cap_ab = gap_mode == Diag::SwitchMode::Ab;
@@ -682,6 +706,10 @@ PageManager::PageManager(Vulkan::Rasterizer* rasterizer_) {
 }
 
 PageManager::~PageManager() = default;
+
+bool PageManager::DeferProtect() noexcept {
+    return defer_protect_mode == 2 ? Diag::AbArmOn() : defer_protect_mode == 1;
+}
 
 void PageManager::OnGpuMap(VAddr address, size_t size) {
     impl->OnMap(address, size);
