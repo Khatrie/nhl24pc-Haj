@@ -98,6 +98,8 @@ public:
         rasterizer = rasterizer_;
     }
 
+    void ReleaseResourceMemory(VAddr addr, u64 size);
+
     template <bool wait_done = false>
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {

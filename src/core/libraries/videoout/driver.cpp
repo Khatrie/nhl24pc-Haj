@@ -506,6 +506,7 @@ void VideoOutDriver::Flip(const Request& req) {
                     &P::tc_free[P::FreeGc],
                     &P::tc_free[P::FreeUnmap],
                     &P::tc_free[P::FreeTileMode],
+                    &P::tc_free[P::FreeRelease],
                     &P::tc_expand,
                     &P::tc_overlap,
                     &P::tc_incompatible,

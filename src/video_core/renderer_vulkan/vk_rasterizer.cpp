@@ -3375,6 +3375,17 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     }
 }
 
+void Rasterizer::ReleaseMemory(VAddr addr, u64 size) {
+    if (IsOwnerThread()) {
+        texture_cache.ReleaseMemory(addr, size);
+    } else if (OnBindPrepare()) {
+        DeferOp([this, addr, size] { texture_cache.ReleaseMemory(addr, size); }, 0, 0);
+        DrainBind(BindDrain::Submit);
+    } else {
+        liverpool->SendCommand([this, addr, size] { texture_cache.ReleaseMemory(addr, size); });
+    }
+}
+
 // nhlport (T1-03): register decoding only; the commit is recorded in RecordDrawTail.
 void Rasterizer::ResolveDynamicState(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
                                      const bool is_indexed,

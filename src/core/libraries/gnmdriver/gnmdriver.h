@@ -135,9 +135,10 @@ int PS4_SYSV_ABI sceGnmQueryResourceRegistrationUserMemoryRequirements();
 int PS4_SYSV_ABI sceGnmRaiseUserExceptionEvent();
 int PS4_SYSV_ABI sceGnmRegisterGdsResource();
 void PS4_SYSV_ABI sceGnmRegisterGnmLiveCallbackConfig();
-s32 PS4_SYSV_ABI sceGnmRegisterOwner(void* handle, const char* name);
-s32 PS4_SYSV_ABI sceGnmRegisterResource(void* res_handle, void* owner_handle, const void* addr,
-                                        size_t size, const char* name, int res_type, u64 user_data);
+s32 PS4_SYSV_ABI sceGnmRegisterOwner(u32* owner_handle, const char* name);
+s32 PS4_SYSV_ABI sceGnmRegisterResource(u32* res_handle, u32 owner_handle, const void* addr,
+                                        size_t size, const char* name, s32 res_type,
+                                        u64 user_data);
 int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone();
 int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload();
 int PS4_SYSV_ABI sceGnmRequestMipStatsReportAndReset();
@@ -227,9 +228,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
                                                        u32* ccb_sizes_in_bytes);
 s32 PS4_SYSV_ABI sceGnmSubmitDone();
 int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid);
-int PS4_SYSV_ABI sceGnmUnregisterAllResourcesForOwner();
-int PS4_SYSV_ABI sceGnmUnregisterOwnerAndResources();
-int PS4_SYSV_ABI sceGnmUnregisterResource();
+int PS4_SYSV_ABI sceGnmUnregisterAllResourcesForOwner(u32 owner_handle);
+int PS4_SYSV_ABI sceGnmUnregisterOwnerAndResources(u32 owner_handle);
+int PS4_SYSV_ABI sceGnmUnregisterResource(u32 res_handle);
 s32 PS4_SYSV_ABI sceGnmUpdateGsShader(u32* cmdbuf, u32 size, const u32* gs_regs);
 int PS4_SYSV_ABI sceGnmUpdateHsShader(u32* cmdbuf, u32 size, const u32* ps_regs, u32 ls_hs_config);
 s32 PS4_SYSV_ABI sceGnmUpdatePsShader(u32* cmdbuf, u32 size, const u32* ps_regs);

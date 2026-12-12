@@ -24,9 +24,14 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
@@ -1289,18 +1294,146 @@ void PS4_SYSV_ABI sceGnmRegisterGnmLiveCallbackConfig() {
     // Not available in retail firmware
 }
 
-s32 PS4_SYSV_ABI sceGnmRegisterOwner(void* handle, const char* name) {
-    LOG_TRACE(Lib_GnmDriver, "called");
-    // Not available in retail firmware
-    return ORBIS_GNM_ERROR_FAILURE;
+// nhlport: resource registration, a devkit-only service the engine calls for every texture,
+// render target and buffer it creates and destroys. NHLPORT_GNM_RESOURCES=0 keeps the retail
+// "not available" answer, 1 tracks the resources, 2 (default) also frees the texture cache's
+// images when the engine releases a texture or render target range.
+namespace {
+
+struct RegisteredResource {
+    VAddr addr;
+    u64 size;
+    u32 owner;
+    s32 type;
+};
+
+struct ResourceRegistry {
+    std::mutex mutex;
+    std::unordered_map<u32, RegisteredResource> by_handle;
+    std::multimap<VAddr, u32> by_addr;
+    u64 max_size{};
+    u32 next_handle{1};
+    u32 next_owner{1};
+    std::array<u64, 32> registered{};
+    std::array<u64, 32> released{};
+    u64 events{};
+    u64 releases_applied{};
+    u64 releases_shared{};
+};
+
+ResourceRegistry resource_registry;
+
+int ResourceMode() {
+    static const int mode = [] {
+        const char* v = std::getenv("NHLPORT_GNM_RESOURCES");
+        const int m = v && *v ? std::atoi(v) : 2;
+        LOG_INFO(Lib_GnmDriver, "Resource registration mode {}", m);
+        return m;
+    }();
+    return mode;
 }
 
-s32 PS4_SYSV_ABI sceGnmRegisterResource(void* res_handle, void* owner_handle, const void* addr,
-                                        size_t size, const char* name, int res_type,
+constexpr bool IsImageResource(s32 type) {
+    return type == 3 || (type >= 5 && type <= 10) || type == 0x13;
+}
+
+void LogResourceEvent(const char* what, u32 handle, const RegisteredResource& res,
+                      const char* name) {
+    auto& reg = resource_registry;
+    if (++reg.events <= 200) {
+        LOG_INFO(Lib_GnmDriver, "resource {} #{} type {:#x} {:#x}+{:#x} owner {} {}", what, handle,
+                 res.type, res.addr, res.size, res.owner, name ? name : "");
+    } else if (reg.events % 20000 == 0) {
+        std::string counts;
+        for (u32 t = 0; t < reg.registered.size(); ++t) {
+            if (reg.registered[t] || reg.released[t]) {
+                counts += fmt::format(" {:#x}:{}/{}", t, reg.registered[t], reg.released[t]);
+            }
+        }
+        LOG_INFO(Lib_GnmDriver,
+                 "resources: {} live, {} events; registered/released by type{}; image releases "
+                 "applied {}, skipped (shared range) {}",
+                 reg.by_handle.size(), reg.events, counts, reg.releases_applied,
+                 reg.releases_shared);
+    }
+}
+
+bool RangeSharedLocked(VAddr addr, u64 size) {
+    auto& reg = resource_registry;
+    const VAddr end = addr + size;
+    auto it = reg.by_addr.lower_bound(addr > reg.max_size ? addr - reg.max_size : 0);
+    for (; it != reg.by_addr.end() && it->first < end; ++it) {
+        const auto& other = reg.by_handle.at(it->second);
+        if (IsImageResource(other.type) && other.addr + other.size > addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ReleaseResourceLocked(u32 handle) {
+    auto& reg = resource_registry;
+    const auto found = reg.by_handle.find(handle);
+    if (found == reg.by_handle.end()) {
+        return;
+    }
+    const RegisteredResource res = found->second;
+    const auto [first, last] = reg.by_addr.equal_range(res.addr);
+    for (auto it = first; it != last; ++it) {
+        if (it->second == handle) {
+            reg.by_addr.erase(it);
+            break;
+        }
+    }
+    reg.by_handle.erase(found);
+    ++reg.released[static_cast<u32>(res.type) & 31];
+    LogResourceEvent("release", handle, res, nullptr);
+    if (ResourceMode() < 2 || !IsImageResource(res.type) || res.size == 0 || !liverpool) {
+        return;
+    }
+    if (RangeSharedLocked(res.addr, res.size)) {
+        ++reg.releases_shared;
+        return;
+    }
+    ++reg.releases_applied;
+    liverpool->ReleaseResourceMemory(res.addr, res.size);
+}
+
+} // namespace
+
+s32 PS4_SYSV_ABI sceGnmRegisterOwner(u32* owner_handle, const char* name) {
+    LOG_TRACE(Lib_GnmDriver, "called");
+    if (ResourceMode() == 0 || !owner_handle) {
+        return ORBIS_GNM_ERROR_FAILURE;
+    }
+    std::scoped_lock lock{resource_registry.mutex};
+    *owner_handle = resource_registry.next_owner++;
+    LOG_INFO(Lib_GnmDriver, "resource owner {} '{}'", *owner_handle, name ? name : "");
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceGnmRegisterResource(u32* res_handle, u32 owner_handle, const void* addr,
+                                        size_t size, const char* name, s32 res_type,
                                         u64 user_data) {
     LOG_TRACE(Lib_GnmDriver, "called");
-    // Not available in retail firmware
-    return ORBIS_GNM_ERROR_FAILURE;
+    if (ResourceMode() == 0) {
+        return ORBIS_GNM_ERROR_FAILURE;
+    }
+    auto& reg = resource_registry;
+    std::scoped_lock lock{reg.mutex};
+    const u32 handle = reg.next_handle++;
+    const RegisteredResource res{
+        .addr = reinterpret_cast<VAddr>(addr), .size = size, .owner = owner_handle,
+        .type = res_type};
+    reg.by_handle.emplace(handle, res);
+    reg.by_addr.emplace(res.addr, handle);
+    reg.max_size = std::max<u64>(reg.max_size, size);
+    ++reg.registered[static_cast<u32>(res_type) & 31];
+    LogResourceEvent("register", handle, res, name);
+    if (res_handle) {
+        *res_handle = handle;
+    }
+    return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone() {
@@ -2410,22 +2543,47 @@ int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceGnmUnregisterAllResourcesForOwner() {
-    LOG_TRACE(Lib_GnmDriver, "called");
-    // Not available in retail firmware
-    return ORBIS_GNM_ERROR_FAILURE;
+static void ReleaseOwnerResources(u32 owner_handle) {
+    auto& reg = resource_registry;
+    std::scoped_lock lock{reg.mutex};
+    std::vector<u32> handles;
+    for (const auto& [handle, res] : reg.by_handle) {
+        if (res.owner == owner_handle) {
+            handles.push_back(handle);
+        }
+    }
+    for (const u32 handle : handles) {
+        ReleaseResourceLocked(handle);
+    }
 }
 
-int PS4_SYSV_ABI sceGnmUnregisterOwnerAndResources() {
+int PS4_SYSV_ABI sceGnmUnregisterAllResourcesForOwner(u32 owner_handle) {
     LOG_TRACE(Lib_GnmDriver, "called");
-    // Not available in retail firmware
-    return ORBIS_GNM_ERROR_FAILURE;
+    if (ResourceMode() == 0) {
+        return ORBIS_GNM_ERROR_FAILURE;
+    }
+    ReleaseOwnerResources(owner_handle);
+    return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceGnmUnregisterResource() {
+int PS4_SYSV_ABI sceGnmUnregisterOwnerAndResources(u32 owner_handle) {
     LOG_TRACE(Lib_GnmDriver, "called");
-    // Not available in retail firmware
-    return ORBIS_GNM_ERROR_FAILURE;
+    if (ResourceMode() == 0) {
+        return ORBIS_GNM_ERROR_FAILURE;
+    }
+    ReleaseOwnerResources(owner_handle);
+    LOG_INFO(Lib_GnmDriver, "resource owner {} unregistered", owner_handle);
+    return ORBIS_OK;
+}
+
+int PS4_SYSV_ABI sceGnmUnregisterResource(u32 res_handle) {
+    LOG_TRACE(Lib_GnmDriver, "called");
+    if (ResourceMode() == 0) {
+        return ORBIS_GNM_ERROR_FAILURE;
+    }
+    std::scoped_lock lock{resource_registry.mutex};
+    ReleaseResourceLocked(res_handle);
+    return ORBIS_OK;
 }
 
 s32 PS4_SYSV_ABI sceGnmUpdateGsShader(u32* cmdbuf, u32 size, const u32* gs_regs) {

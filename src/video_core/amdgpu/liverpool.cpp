@@ -171,6 +171,12 @@ Liverpool::~Liverpool() {
     process_thread.join();
 }
 
+void Liverpool::ReleaseResourceMemory(VAddr addr, u64 size) {
+    if (rasterizer) {
+        rasterizer->ReleaseMemory(addr, size);
+    }
+}
+
 void Liverpool::ProcessCommands() {
     // Process incoming commands with high priority
     while (num_commands) {

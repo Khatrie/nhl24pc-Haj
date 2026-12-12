@@ -1733,7 +1733,8 @@ void WriteFinalSummary(State& s, const char* reason) {
     {
         namespace P = VideoCore::Perf;
         const char* names[] = {"pool-alias", "depth-recreate", "expand", "left-target", "left-copy",
-                               "right-chance", "resolve-failed", "gc", "unmap", "tile-mode"};
+                               "right-chance", "resolve-failed", "gc", "unmap", "tile-mode",
+                               "release"};
         std::string out = "texture cache frees by reason:";
         for (u32 i = 0; i < P::FreeReasonCount; ++i) {
             out += fmt::format(" {} {}", names[i], P::tc_free[i].load(std::memory_order_relaxed));

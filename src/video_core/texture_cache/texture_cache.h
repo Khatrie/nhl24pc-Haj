@@ -137,6 +137,9 @@ public:
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
 
+    /// Frees the images lying entirely inside a range the game released.
+    void ReleaseMemory(VAddr cpu_addr, size_t size);
+
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
 

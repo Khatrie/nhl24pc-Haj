@@ -86,6 +86,7 @@ enum FreeReason : u32 {
     FreeGc,            ///< garbage collector
     FreeUnmap,         ///< memory unmapped
     FreeTileMode,      ///< equal address, different tiling mode
+    FreeRelease,       ///< the game unregistered the resource
     FreeReasonCount,
 };
 inline std::atomic<u64> tc_free[FreeReasonCount]{};

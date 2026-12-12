@@ -1682,6 +1682,20 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     }
 }
 
+void TextureCache::ReleaseMemory(VAddr cpu_addr, size_t size) {
+    SmallVector<ImageId, 16> released_images;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image& image) {
+        if (image.info.guest_address >= cpu_addr &&
+            image.info.guest_address + image.info.guest_size <= cpu_addr + size) {
+            released_images.push_back(id);
+        }
+    });
+    for (const ImageId id : released_images) {
+        VideoCore::Perf::NoteFree(VideoCore::Perf::FreeRelease);
+        FreeImage(id);
+    }
+}
+
 // nhlport: NHLPORT_DEPTH_COLOR_FIX=1 / 0 forces the depth-as-colour fix on / off; by default it is
 // on for PS4 Pro mode and NVIDIA Pascal (GTX 10xx, GT 10xx, MX 1xx, TITAN X/Xp, Quadro P), where
 // depth-as-colour aliasing invalidates image views and produces black frames / GPU faults.
