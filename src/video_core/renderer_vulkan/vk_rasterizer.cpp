@@ -1052,9 +1052,21 @@ void Rasterizer::RecordDrawTail(Cmd& cmd, Diag::DrawPhaseTimer& phases,
     draw(cmd);
 }
 
+void Rasterizer::FlushPeriodically() {
+    static const u32 interval = [] {
+        const char* v = std::getenv("NHLPORT_SUBMIT_DRAW_INTERVAL");
+        return v && *v ? static_cast<u32>(std::strtoul(v, nullptr, 10)) : 200u;
+    }();
+    if (interval != 0 && ++draws_since_flush >= interval) {
+        draws_since_flush = 0;
+        Flush();
+    }
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
     UpdateBindMode();
+    FlushPeriodically();
     if (bind_live) {
         const bool timing = Diag::Enabled();
         const u64 tsc_begin = timing ? Common::FencedRDTSC() : 0;
@@ -1145,6 +1157,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
     UpdateBindMode();
+    FlushPeriodically();
     if (bind_live) {
         const bool timing = Diag::Enabled();
         const u64 tsc_begin = timing ? Common::FencedRDTSC() : 0;
@@ -1756,7 +1769,7 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
     scheduler.EndRendering();
     runtime.FlushBarriers();
 
-    static const float cut_threshold = EnvFloat("NHLPORT_DLAA_CUT", 0.25f);
+    static const float cut_threshold = EnvFloat("NHLPORT_DLAA_CUT", 2.0f);
     float reprojection_change = 0.0f;
     for (u32 i = 0; i < 16; ++i) {
         const float identity = i % 5 == 0 ? 1.0f : 0.0f;

@@ -102,6 +102,7 @@ public:
     void UnmapMemory(VAddr addr, u64 size);
 
     u64 Flush();
+    void FlushPeriodically();
     void Finish();
     void OnSubmit();
     void OnFence();
@@ -524,6 +525,7 @@ private:
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
+    u32 draws_since_flush{};
 
     struct ImageBinding {
         VideoCore::ImageId image_id;
