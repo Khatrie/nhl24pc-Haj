@@ -12,7 +12,7 @@ Goal: replace the game's own TAA with NVIDIA DLAA (DLSS at 1:1), for a sharper, 
 - Bridge ABI 2 adds `mv_scale_x/y`. NVIDIA's `nvngx_dlss.dll` is not redistributed; `make_release.ps1` ships `bbport_dlss.dll` and the readme tells users to copy `nvngx_dlss.dll` in.
 - Bridge ABI 3 adds caller-owned features. DLAA keeps one per resolve size (at most two); the least recently used is released only once the GPU has finished with it, and until then that resolve keeps the game's TAA.
 - History resets: on a new feature, when that size's resolve skipped more than 4 frames, and on camera cuts. A cut is a reprojection matrix (TAA constants dw20-35) more than 2.0 from identity (0.25 also fired on every frame of fast pans, up to 1.0) in any entry (`NHLPORT_DLAA_CUT` overrides); gameplay stays within about 0.013.
-- With `NHLPORT_DIAG` on, each cut and each change of dw6 / dw11 is logged (`DLAA frame ...`), to check whether one of those dwords is the game's own history-reset flag. Not yet validated in a match.
+- With `NHLPORT_DIAG` on, each cut and each change of dw6 / dw11 is logged (`DLAA frame ...`), to check whether one of those dwords is the game's own history-reset flag. Neither is: in a 1080p CPU-vs-CPU match at threshold 2.0 (test root `dlaa2`, 2026-12-12), dw11 stayed 0 and dw6 varied smoothly (0.01-1.0). That match applied DLAA to 16,199 of 16,200 resolves and reset history 71 times, in runs of 2-3 frames at each cut (changes 2-40), with a clean exit; on-ice median 16.67 ms, p90 16.95 ms.
 
 ## State before this work
 - `dlss_bridge/` (bbport_dlss.dll) already accepts depth, motion vectors and jitter.
