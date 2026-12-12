@@ -118,8 +118,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     // nhlport (CP60-07/08): read-only stream copies on a worker thread, on by default;
     // NHLPORT_GUEST_COPY_WORKER=0 restores the command-thread copies and
-    // NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy. NHLPORT_OPT_COPY_BATCH=1 (CP60-09b)
-    // publishes the copies of one draw's resource binding together.
+    // NHLPORT_GUEST_COPY_WORKER_VERIFY=1 also checks every copy. NHLPORT_OPT_COPY_BATCH (CP60-09b,
+    // on unless =0) publishes the copies of one draw's resource binding together.
     {
         const char* env = std::getenv("NHLPORT_GUEST_COPY_WORKER");
         if (!(env && env[0] == '0')) {
@@ -130,7 +130,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                                     "keeping copies on the command thread");
             } else {
                 const char* batch_env = std::getenv("NHLPORT_OPT_COPY_BATCH");
-                const bool batch = batch_env && batch_env[0] == '1';
+                const bool batch = !(batch_env && batch_env[0] == '0');
                 copy_worker = std::make_unique<GuestCopyWorker>(memory, verify, batch);
                 memory->SetGuestWriteHook(&GuestCopyWorker::GuestWriteHook, copy_worker.get());
                 const char* uploads_env = std::getenv("NHLPORT_GUEST_COPY_UPLOADS");
@@ -141,11 +141,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             }
         }
     }
-    // nhlport (CP60-09a): memo of the cached ObtainBuffer branch, off unless
-    // NHLPORT_OPT_OBTAIN_MEMO=1; NHLPORT_OPT_OBTAIN_MEMO_VERIFY=1 runs the full path on every hit
+    // nhlport (CP60-09a): memo of the cached ObtainBuffer branch, on unless
+    // NHLPORT_OPT_OBTAIN_MEMO=0; NHLPORT_OPT_OBTAIN_MEMO_VERIFY=1 runs the full path on every hit
     // and compares. NHLPORT_OPT_OBTAIN_MEMO=ab follows the in-run A/B arm (CP60-10 M1).
     {
-        const auto mode = Diag::ReadSwitch("NHLPORT_OPT_OBTAIN_MEMO");
+        const auto mode = Diag::ReadSwitch("NHLPORT_OPT_OBTAIN_MEMO", Diag::SwitchMode::On);
         obtain_memo = mode != Diag::SwitchMode::Off;
         obtain_memo_ab = mode == Diag::SwitchMode::Ab;
         const char* verify_env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO_VERIFY");

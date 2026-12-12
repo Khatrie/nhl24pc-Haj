@@ -660,7 +660,24 @@ struct SignalImpl : public PageManager::Impl {
         if (Common::IsWriteError(context)) {
             Core::Memory::Instance()->BeforeGuestWrite(PageManager::GetPageAddr(addr),
                                                        PageManager::PM_PAGE_SIZE);
-            return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            const bool handled = rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+            // A thread writing through consecutive pages faults on each one: after two in a row
+            // its next pages are released from buffer tracking with this fault
+            // (NHLPORT_FAULT_AHEAD pages, default 16, 0 off). Texture watchers and GPU-modified
+            // ranges are left alone.
+            static const u64 ahead_pages = [] {
+                const char* v = std::getenv("NHLPORT_FAULT_AHEAD");
+                return v && *v ? std::strtoull(v, nullptr, 10) : 16ull;
+            }();
+            thread_local VAddr last_fault_page = 0;
+            const VAddr page = PageManager::GetPageAddr(addr);
+            if (handled && ahead_pages != 0 && page == last_fault_page + PageManager::PM_PAGE_SIZE) {
+                rasterizer->InvalidateBuffersAhead(page + PageManager::PM_PAGE_SIZE,
+                                                   ahead_pages * PageManager::PM_PAGE_SIZE,
+                                                   is_gpu_thread);
+            }
+            last_fault_page = page;
+            return handled;
         } else {
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);
         }
