@@ -148,3 +148,21 @@ Tracy capture (profiles/20261212-tracy): 4.2 M VirtualProtect calls in 252 s (35
 23,000 guest write faults per second, each an unprotect (other unprot ≈ 2.2 s per 12 s).
 Game's sceVideoOutSetFlipRate(1) requests are ignored (`ignore_flip_rate` true); the release config has
 vblank_frequency 90 (test roots 60), not changed here.
+
+### Update 2026-12-12 (later)
+
+Owner rule: keep any change that measurably reduces runtime work and is verify-clean, even with no frame-time gain.
+
+| Change | Work measured | Verify | Kept |
+|---|---|---|---|
+| Fault-ahead, 16 pages (`NHLPORT_FAULT_AHEAD`) | guest unprotect calls 3.8-4.0 M → 1.6-1.7 M per match | no errors | yes, default on |
+| Pipeline reuse (`NHLPORT_OPT_PIPE_REUSE`) | 6.3-6.5 M of 11.5 M lookups reused | 5.76 M verified, 0 mismatches | yes, default on |
+| Obtain memo (`NHLPORT_OPT_OBTAIN_MEMO`) | 70% of cached obtains skip the full path | 13.9 M verified, 0 mismatches | yes, default on |
+| Fetch-shader memo (`NHLPORT_OPT_FETCH_MEMO`) | parse skipped when code words match | memcmp of the parsed words | yes, default on |
+| Copy batch (`NHLPORT_OPT_COPY_BATCH`) | one publish per bind instead of per copy | copy-worker verify, 0 mismatches | yes, default on |
+| Stream reuse | costs ~1.4 µs/draw | — | no (slower) |
+| MeshCullTree | heavy-frame p99 27 → 63 ms | — | no (slower) |
+| VMA memory budget + 2 GB heap headroom (`NHLPORT_VMA_BUDGET`, `NHLPORT_VMA_HEADROOM_MB`) | peak VRAM 5.6-6.2 GB | 3 runs clean | yes, default on |
+
+VMA budget history: flag alone lost the device in 2 of 4 runs (7.3 / 7.8 GB; the arena is outside VMA's heap limit), 1 GB headroom lost it once (7.76 GB). Forced 3 GB headroom put 34 images (4K RTs, depth) in system memory with no fault, so spilling is safe; overcommitting video memory is not.
+An intermittent boot crash (4 access violations in Job threads at ~4,600 log lines) appeared once on this build and once on 13b97d16; not yet investigated.
