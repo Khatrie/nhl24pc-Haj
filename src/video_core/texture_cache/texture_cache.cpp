@@ -3413,7 +3413,9 @@ void TextureCache::GarbageCollectImages() {
         --num_deletions;
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
-            DownloadImageMemory(image_id);
+            // Synchronous: a lookup right after the free would otherwise re-create the image
+            // from guest memory the asynchronous download has not reached yet.
+            DownloadImageMemory(image_id, true);
         }
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeGc);
         FreeImage(image_id);

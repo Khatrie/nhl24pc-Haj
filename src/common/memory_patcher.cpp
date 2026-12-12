@@ -13,6 +13,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "common/thread.h"
 #include "core/emulator_state.h"
 #include "core/file_format/psf.h"
 #include "memory_patcher.h"
@@ -542,6 +543,7 @@ static void StartUtahUniformMonitor() {
         return;
     }
     std::thread([]() {
+        Common::SetCurrentThreadName("nhlport:UtahMonitor");
         for (int i = 0; i < 300; ++i) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             ScanAndPatchUtahUniforms();
