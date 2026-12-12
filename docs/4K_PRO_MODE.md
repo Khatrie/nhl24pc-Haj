@@ -133,3 +133,18 @@ Run-to-run spread at 4K is large (the match content differs between runs). 1080p
   patching nothing when Utah is not playing. A/B with it disabled: no frame-time gain (p99 62.5 off
   vs 53.8 / 35.0 on), so it is not the hitch source.
 - WPR CPU sampling needs an elevated prompt, and the WPT export tools are not installed.
+
+## Hitch levers measured 2026-12-12 (4K, CPU vs CPU)
+
+| Change | Result | Kept |
+|---|---|---|
+| Submit every 200 draws (`NHLPORT_SUBMIT_DRAW_INTERVAL`, 0 off) | heavy-frame GPU latency 16 ms → 5-6 ms, heavy p90 27-30 → 20-25 ms | yes, default 200 |
+| Page protection after the region lock (`NHLPORT_DEFER_PROTECT`, 0 off) | frames > 30 ms 53 / 22 vs 70 / 138, no watcher asserts | yes, default on |
+| VMA `EXT_MEMORY_BUDGET` | smoother, but 1 of 2 runs device-lost after OOM | no |
+| Fault-ahead for sequential buffer writes (16 pages) | guest unprotect calls 3.9 M → 1.6 M per match, frame times unchanged | no |
+| Utah monitor off | no change | n/a |
+
+Tracy capture (profiles/20261212-tracy): 4.2 M VirtualProtect calls in 252 s (35.6 s). Protect stats: about
+23,000 guest write faults per second, each an unprotect (other unprot ≈ 2.2 s per 12 s).
+Game's sceVideoOutSetFlipRate(1) requests are ignored (`ignore_flip_rate` true); the release config has
+vblank_frequency 90 (test roots 60), not changed here.
