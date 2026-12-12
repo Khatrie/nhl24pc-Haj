@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 / nhlport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <filesystem>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/host_passes/dlss_pass.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan::HostPasses {
 
@@ -111,6 +113,10 @@ void DlssPass::Destroy() {
             m_api->ReleaseFeature();
             m_feature_created = false;
         }
+        for (const auto& feature : m_dlaa_features) {
+            m_api->DestroyOwnedFeature(feature.handle);
+        }
+        m_dlaa_features.clear();
         if (m_initialized) {
             m_api->Shutdown();
             m_initialized = false;
@@ -253,7 +259,7 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
     const bool quality_changed = (settings.quality != m_cur_quality);
     const bool hdr_changed = (hdr != m_cur_hdr);
     const bool needs_feature = (!m_feature_created || input_resized || output_resized ||
-                                quality_changed || hdr_changed || m_cur_dlaa);
+                                quality_changed || hdr_changed);
 
     if (output_resized) {
         ResizeAndInvalidate(output_size.width, output_size.height);
@@ -279,7 +285,6 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
         m_cur_output_size = output_size;
         m_cur_quality = settings.quality;
         m_cur_hdr = hdr;
-        m_cur_dlaa = false;
 
         BbDlssFeature feature_desc{
             .input_width = input_size.width,
@@ -425,19 +430,28 @@ vk::ImageView DlssPass::Render(vk::CommandBuffer cmdbuf,
     return img.output_image_view.get();
 }
 
-bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const Target& color,
+bool DlssPass::EvaluateDlaa(Scheduler& scheduler, vk::Extent2D size, const Target& color,
                             const Target& depth, const Target& motion, const Target& output,
                             float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y,
-                            bool reset) {
+                            bool reset, u64 frame) {
+    static constexpr size_t MaxDlaaFeatures = 2;
+    static constexpr u64 MaxFrameGap = 4;
     if (!IsAvailable() || m_dlaa_failed) {
         return false;
     }
-    if (m_feature_created && m_cur_dlaa && size != m_cur_input_size) {
-        return false;
-    }
-    if (!m_feature_created || !m_cur_dlaa) {
-        if (m_feature_created) {
-            return false;
+    const auto cmdbuf = scheduler.CommandBuffer();
+    auto feature = std::ranges::find(m_dlaa_features, size, &DlaaFeature::size);
+    if (feature == m_dlaa_features.end()) {
+        if (m_dlaa_features.size() >= MaxDlaaFeatures) {
+            const auto oldest =
+                std::ranges::min_element(m_dlaa_features, {}, &DlaaFeature::last_frame);
+            if (!scheduler.IsFree(oldest->last_tick)) {
+                return false;
+            }
+            LOG_INFO(Render_Vulkan, "DLAA feature released: {}x{}", oldest->size.width,
+                     oldest->size.height);
+            m_api->DestroyOwnedFeature(oldest->handle);
+            m_dlaa_features.erase(oldest);
         }
         const BbDlssFeature feature_desc{
             .input_width = size.width,
@@ -449,18 +463,18 @@ bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const T
             .preset = 0,
             .hdr = 1,
         };
-        if (!m_api->CreateFeature(static_cast<VkCommandBuffer>(cmdbuf), &feature_desc)) {
+        auto* handle =
+            m_api->CreateOwnedFeature(static_cast<VkCommandBuffer>(cmdbuf), &feature_desc);
+        if (!handle) {
             LOG_ERROR(Render_Vulkan, "DLAA CreateFeature failed; game TAA kept");
             m_dlaa_failed = true;
             return false;
         }
-        m_feature_created = true;
-        m_cur_dlaa = true;
-        m_cur_input_size = size;
-        m_cur_output_size = size;
-        m_cur_quality = -1;
         LOG_INFO(Render_Vulkan, "DLAA feature created: {}x{}", size.width, size.height);
+        feature = m_dlaa_features.insert(m_dlaa_features.end(), DlaaFeature{handle, size});
+        reset = true;
     }
+    reset |= frame - feature->last_frame > MaxFrameGap;
 
     constexpr VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     constexpr VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
@@ -486,10 +500,13 @@ bool DlssPass::EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const T
     eval.sharpness = 0.0f;
     eval.mv_scale_x = mv_scale_x;
     eval.mv_scale_y = mv_scale_y;
-    if (!m_api->Evaluate(static_cast<VkCommandBuffer>(cmdbuf), &eval)) {
+    if (!m_api->EvaluateOwnedFeature(static_cast<VkCommandBuffer>(cmdbuf), feature->handle,
+                                     &eval)) {
         LOG_WARNING(Render_Vulkan, "DLAA Evaluate failed");
         return false;
     }
+    feature->last_tick = scheduler.CurrentTick();
+    feature->last_frame = frame;
     return true;
 }
 

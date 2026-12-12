@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <memory>
 #include <string>
 
 #include "bbport_dlss_bridge.h" // Vulkan first: the NGX headers expect its types
@@ -16,6 +17,11 @@
 #include <nvsdk_ngx_helpers.h>
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_helpers_vk.h>
+
+struct BbDlssOwnedFeature {
+    NVSDK_NGX_Handle* handle{};
+    NVSDK_NGX_Parameter* parameters{};
+};
 
 namespace {
 
@@ -34,8 +40,7 @@ struct State {
     NVSDK_NGX_FeatureCommonInfo common{};
     NVSDK_NGX_FeatureDiscoveryInfo discovery{};
     NVSDK_NGX_Parameter* capabilities{};
-    NVSDK_NGX_Parameter* parameters{};
-    NVSDK_NGX_Handle* feature{};
+    BbDlssOwnedFeature feature{};
     BbDlssFeature feature_desc{};
     VkDevice device{};
     bool configured{};
@@ -154,30 +159,33 @@ int32_t Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice devi
     return 1;
 }
 
-void ReleaseFeature() {
-    if (state.feature) {
-        NVSDK_NGX_VULKAN_ReleaseFeature(state.feature);
-        state.feature = nullptr;
+void Release(BbDlssOwnedFeature& feature) {
+    if (feature.handle) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(feature.handle);
+        feature.handle = nullptr;
     }
-    if (state.parameters) {
-        NVSDK_NGX_VULKAN_DestroyParameters(state.parameters);
-        state.parameters = nullptr;
+    if (feature.parameters) {
+        NVSDK_NGX_VULKAN_DestroyParameters(feature.parameters);
+        feature.parameters = nullptr;
     }
 }
 
-int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
+void ReleaseFeature() {
+    Release(state.feature);
+}
+
+bool Create(VkCommandBuffer command, const BbDlssFeature* desc, BbDlssOwnedFeature& feature) {
     if (!state.initialized || !state.capabilities || !desc)
-        return 0;
-    ReleaseFeature();
-    if (!Check("Parameter allocation", NVSDK_NGX_VULKAN_AllocateParameters(&state.parameters)))
-        return 0;
+        return false;
+    if (!Check("Parameter allocation", NVSDK_NGX_VULKAN_AllocateParameters(&feature.parameters)))
+        return false;
     for (const char* key : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance,
                             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality})
-        NVSDK_NGX_Parameter_SetUI(state.parameters, key, desc->preset);
+        NVSDK_NGX_Parameter_SetUI(feature.parameters, key, desc->preset);
     NVSDK_NGX_PerfQuality_Value perf_quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
     if (desc->input_width == desc->output_width && desc->input_height == desc->output_height) {
         perf_quality = NVSDK_NGX_PerfQuality_Value_DLAA;
@@ -199,17 +207,37 @@ int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
         (desc->depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) |
         (desc->hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
                    : 0);
-    const auto result = NGX_VULKAN_CREATE_DLSS_EXT1(state.device, command, 1, 1, &state.feature,
-                                                   state.parameters, &settings);
-    if (!Check("DLSS feature creation", result) || !state.feature) {
-        state.feature = nullptr;
-        return 0;
+    const auto result = NGX_VULKAN_CREATE_DLSS_EXT1(state.device, command, 1, 1, &feature.handle,
+                                                   feature.parameters, &settings);
+    if (!Check("DLSS feature creation", result) || !feature.handle) {
+        feature.handle = nullptr;
+        Release(feature);
+        return false;
     }
-    state.feature_desc = *desc;
     Log(0, "DLSS %ux%u -> %ux%u, quality %d, preset %u%s", desc->input_width, desc->input_height,
         desc->output_width, desc->output_height, desc->quality, desc->preset,
         desc->hdr ? ", HDR input" : "");
+    return true;
+}
+
+int32_t CreateFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
+    ReleaseFeature();
+    if (!Create(command, desc, state.feature))
+        return 0;
+    state.feature_desc = *desc;
     return 1;
+}
+
+BbDlssOwnedFeature* CreateOwnedFeature(VkCommandBuffer command, const BbDlssFeature* desc) {
+    auto feature = std::make_unique<BbDlssOwnedFeature>();
+    return Create(command, desc, *feature) ? feature.release() : nullptr;
+}
+
+void DestroyOwnedFeature(BbDlssOwnedFeature* feature) {
+    if (feature) {
+        Release(*feature);
+        delete feature;
+    }
 }
 
 NVSDK_NGX_Resource_VK Wrap(const BbDlssImage& image, bool writable) {
@@ -218,8 +246,9 @@ NVSDK_NGX_Resource_VK Wrap(const BbDlssImage& image, bool writable) {
                                                   writable);
 }
 
-int32_t Evaluate(VkCommandBuffer command, const BbDlssEvaluate* evaluate) {
-    if (!state.feature || !state.parameters || !evaluate)
+int32_t EvaluateOwnedFeature(VkCommandBuffer command, BbDlssOwnedFeature* feature,
+                             const BbDlssEvaluate* evaluate) {
+    if (!feature || !feature->handle || !feature->parameters || !evaluate)
         return 0;
     auto color = Wrap(evaluate->color, false);
     auto depth = Wrap(evaluate->depth, false);
@@ -240,10 +269,14 @@ int32_t Evaluate(VkCommandBuffer command, const BbDlssEvaluate* evaluate) {
     parameters.InMVScaleY = evaluate->mv_scale_y;
     parameters.InPreExposure = parameters.InExposureScale = 1.0f;
     parameters.InFrameTimeDeltaInMsec = evaluate->frame_ms;
-    return Check("DLSS evaluation", NGX_VULKAN_EVALUATE_DLSS_EXT(command, state.feature,
-                                                                state.parameters, &parameters))
+    return Check("DLSS evaluation", NGX_VULKAN_EVALUATE_DLSS_EXT(command, feature->handle,
+                                                                feature->parameters, &parameters))
                ? 1
                : 0;
+}
+
+int32_t Evaluate(VkCommandBuffer command, const BbDlssEvaluate* evaluate) {
+    return EvaluateOwnedFeature(command, &state.feature, evaluate);
 }
 
 void Shutdown() {
@@ -259,9 +292,10 @@ void Shutdown() {
     }
 }
 
-const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI, Configure,      InstanceExtensions, DeviceExtensions,
-                    Initialize,             CreateFeature,  Evaluate,           ReleaseFeature,
-                    Shutdown};
+const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI, Configure,          InstanceExtensions,
+                    DeviceExtensions,       Initialize,         CreateFeature,
+                    Evaluate,               ReleaseFeature,     Shutdown,
+                    CreateOwnedFeature,     EvaluateOwnedFeature, DestroyOwnedFeature};
 
 } // namespace
 

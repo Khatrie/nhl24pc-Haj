@@ -23,6 +23,8 @@
 #include <filesystem>
 #include <fstream>
 #include <xxhash.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -1659,19 +1661,21 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
     if (bypass) {
         return;
     }
-    std::array<float, 9> weights{};
+    std::array<float, 96> constants{};
     bool have_weights = false;
     for (const auto& desc : cs.buffers) {
         const auto sharp = desc.GetSharp(cs);
         const VAddr addr = sharp.base_address;
-        if (desc.is_written || addr == 0 || sharp.GetSize() != 384 ||
-            !memory->IsValidMapping(addr, 77 * 4)) {
+        if (desc.is_written || addr == 0 || sharp.GetSize() != sizeof(constants) ||
+            !memory->IsValidMapping(addr, sizeof(constants))) {
             continue;
         }
-        std::memcpy(weights.data(), std::bit_cast<const float*>(addr) + 68, sizeof(weights));
+        std::memcpy(constants.data(), std::bit_cast<const void*>(addr), sizeof(constants));
         have_weights = true;
         break;
     }
+    std::array<float, 9> weights{};
+    std::copy_n(constants.begin() + 68, weights.size(), weights.begin());
     const auto centre = have_weights ? FitResolveCentre(weights) : std::nullopt;
     if (!centre) {
         if (outcomes[1]++ < 4) {
@@ -1752,13 +1756,34 @@ void Rasterizer::RunDlaa(const Shader::Info& cs) {
     scheduler.EndRendering();
     runtime.FlushBarriers();
 
+    static const float cut_threshold = EnvFloat("NHLPORT_DLAA_CUT", 0.25f);
+    float reprojection_change = 0.0f;
+    for (u32 i = 0; i < 16; ++i) {
+        const float identity = i % 5 == 0 ? 1.0f : 0.0f;
+        reprojection_change = std::max(reprojection_change, std::abs(constants[20 + i] - identity));
+    }
+    const bool camera_cut = !(reprojection_change <= cut_threshold);
+    if (Diag::Enabled()) {
+        static u32 logged = 0;
+        static std::array<float, 2> last_flags{};
+        const std::array flags{constants[6], constants[11]};
+        if ((camera_cut || flags != last_flags) && logged++ < 400) {
+            LOG_INFO(Render_Vulkan,
+                     "DLAA frame {} {}x{}: reprojection change {:.4f}{}, dw6 {} dw11 {}",
+                     VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), size.width,
+                     size.height, reprojection_change, camera_cut ? " (cut, history reset)" : "",
+                     flags[0], flags[1]);
+        }
+        last_flags = flags;
+    }
+
     static const float mv_sign_x = EnvFloat("NHLPORT_DLAA_MV_X", -0.5f);
     static const float mv_sign_y = EnvFloat("NHLPORT_DLAA_MV_Y", 0.5f);
-    const auto cmdbuf = scheduler.CommandBuffer();
     const bool applied = dlaa_pass->EvaluateDlaa(
-        cmdbuf, size, color_target, depth_target, motion_target, output_target,
+        scheduler, size, color_target, depth_target, motion_target, output_target,
         jitter_sign * centre->first, jitter_sign * centre->second,
-        mv_sign_x * float(size.width), mv_sign_y * float(size.height), reset_history);
+        mv_sign_x * float(size.width), mv_sign_y * float(size.height),
+        reset_history || camera_cut, VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed));
     reset_history = false;
     if (applied && outcomes[0]++ % 3600 == 0) {
         LOG_INFO(Render_Vulkan, "DLAA jitter {:+.3f} {:+.3f}", centre->first, centre->second);
