@@ -24,6 +24,7 @@
 #include "core/libraries/sysmodule/sysmodule.h"
 #include "core/libraries/sysmodule/sysmodule_internal.h"
 #include "core/linker.h"
+#include "core/vtable_tracer.h"
 #include "core/memory.h"
 #include "core/tls.h"
 #include "ipc/ipc.h"
@@ -275,6 +276,7 @@ s32 Linker::LoadAndStartModule(const std::filesystem::path& path, u64 args, cons
     // Retrieve and verify proc param according to libkernel.
     auto* param = module->GetProcParam<OrbisProcParam*>();
     ASSERT_MSG(!param || param->size >= 0x18, "Invalid module param size: {}", param->size);
+    VtableTracer::InstallIfRequested(module);
     s32 ret = module->Start(args, argp, param);
     if (pRes) {
         *pRes = ret;

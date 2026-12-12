@@ -997,6 +997,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/debugger.cpp
          src/core/debugger.h
          src/core/linker.cpp
+         src/core/vtable_tracer.cpp
+         src/core/vtable_tracer.h
          src/core/linker.h
          src/core/memory.cpp
          src/core/memory.h
