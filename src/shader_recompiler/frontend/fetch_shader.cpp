@@ -145,7 +145,7 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
 bool ParseFetchShaderMemo(const Shader::Info& info, FetchShaderData& out_fetch_data) {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_OPT_FETCH_MEMO");
-        return v && v[0] == '1';
+        return !(v && v[0] == '0');
     }();
     if (!enabled || !info.has_fetch_shader) {
         return ParseFetchShader(info, out_fetch_data);

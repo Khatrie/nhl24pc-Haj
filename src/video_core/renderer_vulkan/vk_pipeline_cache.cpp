@@ -428,8 +428,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     if (const char* v = std::getenv("NHLPORT_DRIVER_CACHE_AUTOSAVE"); v && v[0] == '0') {
         driver_cache_autosave = false;
     }
-    // nhlport (TR P2-G): consecutive-draw pipeline reuse, off unless NHLPORT_OPT_PIPE_REUSE=1.
-    p2g_enabled = EnvFlagOn("NHLPORT_OPT_PIPE_REUSE");
+    // nhlport (TR P2-G): consecutive-draw pipeline reuse, on unless NHLPORT_OPT_PIPE_REUSE=0.
+    const char* pipe_reuse_env = std::getenv("NHLPORT_OPT_PIPE_REUSE");
+    p2g_enabled = !(pipe_reuse_env && pipe_reuse_env[0] == '0');
     p2g_verify = p2g_enabled && EnvFlagOn("NHLPORT_OPT_PIPE_REUSE_VERIFY");
     if (p2g_enabled) {
         InitGraphicsReuse();

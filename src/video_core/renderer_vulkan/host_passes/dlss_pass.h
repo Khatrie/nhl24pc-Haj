@@ -14,6 +14,10 @@
 #include <windows.h>
 #endif
 
+namespace Vulkan {
+class Scheduler;
+}
+
 namespace Vulkan::HostPasses {
 
 class DlssPass {
@@ -48,16 +52,24 @@ public:
 
     /// DLAA in place of a game's temporal resolve: linear HDR colour, reverse-Z depth and motion
     /// vectors at the same size; the result is written straight into output (general layout).
-    bool EvaluateDlaa(vk::CommandBuffer cmdbuf, vk::Extent2D size, const Target& color,
+    /// One feature is kept per resolve size; history also resets when that size skipped frames.
+    bool EvaluateDlaa(Scheduler& scheduler, vk::Extent2D size, const Target& color,
                       const Target& depth, const Target& motion, const Target& output,
                       float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y,
-                      bool reset);
+                      bool reset, u64 frame);
 
 private:
     struct Img {
         VideoCore::UniqueImage output_image;
         vk::UniqueImageView output_image_view;
         bool dirty{true};
+    };
+
+    struct DlaaFeature {
+        BbDlssOwnedFeature* handle{};
+        vk::Extent2D size{};
+        u64 last_tick{};
+        u64 last_frame{};
     };
 
     void ResizeAndInvalidate(u32 width, u32 height);
@@ -81,8 +93,8 @@ private:
     vk::Extent2D m_cur_output_size{};
     int m_cur_quality{-1};
     bool m_cur_hdr{false};
-    bool m_cur_dlaa{false};
     bool m_dlaa_failed{false};
+    std::vector<DlaaFeature> m_dlaa_features;
 
     u32 m_cur_image{0};
     std::vector<Img> m_images;

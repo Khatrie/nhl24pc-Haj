@@ -49,6 +49,16 @@ public:
     /// nhlport (TR P1-C): writes the NHLPORT_OPT_PROTECT_STATS line at most every 10 s.
     void LogProtectStatsIfDue() const;
 
+    /// nhlport (NHLPORT_DEFER_PROTECT=1|ab): region state changes apply their page protection
+    /// after releasing the region lock (see RegionManager::PendingWatchers). Read once at startup.
+    static bool DeferProtect() noexcept;
+
+    /// True when the switch is on or follows the A/B arm: watcher counts may then land out of
+    /// order, so they are signed and only gross imbalance asserts.
+    static bool DeferProtectPossible() noexcept {
+        return defer_protect_mode != 0;
+    }
+
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
         return Common::AlignDown(addr, PM_PAGE_SIZE);
@@ -60,6 +70,9 @@ public:
     }
 
 private:
+    /// 0 off, 1 on, 2 follows the A/B arm.
+    inline static u8 defer_protect_mode = 0;
+
     friend struct UffdImpl;
     friend struct SignalImpl;
     struct Impl;

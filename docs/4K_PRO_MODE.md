@@ -105,3 +105,64 @@ Run-to-run spread at 4K is large (the match content differs between runs). 1080p
 - Remaining slow-frame costs (4K bind thread, slow seconds): render targets created at scene
   changes (`FindImage` from `PrepareRenderState`), readback waits (`FinalizeReadback`), and
   `SynchronizeMemory` page protection.
+
+## Per-frame texture GC (2026-12-11, not merged)
+
+- Red-screen cause: the GC queued an asynchronous download of a GPU-written image (colour grading
+  LUT), freed it, and the next lookup re-created it from guest memory the download had not yet
+  written.
+- Safe variant tried: age images per presented frame, collect only when VRAM is within 768 MB of the
+  budget, and never evict GPU-modified, render-target, depth or storage images. Colours correct in
+  5 4K matches, no crashes, but peak VRAM unchanged (7.43-7.63 GB vs 7.45-7.51 GB base): the
+  memory sits in GPU-written images, which cannot be dropped without a synchronous readback.
+  Patch kept out of the tree.
+- Since 2026-12-11 17:50 every build (including the Dec 10 build) shows 1.5-3 s freezes with the
+  guest blocked in audio output; host audio issue, frame-time comparisons are invalid until it clears.
+
+## Combined branch and profile (2026-12-12)
+
+- Branch now holds the 4K fixes, the DLAA work (ABI 3 features, camera-cut history reset) and the
+  arena reservation (first block = budget / 5, 1216 MB here). Reservation: 3 of 3 4K matches clean,
+  frames over 30 ms 71 / 190 / 74 vs 345 on one main run; 1080p unchanged (p99 22.8 ms).
+- DLAA match on the combined build: no errors, p99 21.2 ms, 228 camera-cut resets. 164 of them are
+  consecutive frames (change 0.26-1.0, median 0.70), probably a fast camera move rather than a cut;
+  the 0.25 threshold may be too low there.
+- Profile (built-in sampler, hot-thread mode, 4K): samples, per-second frame times and eboot load
+  address 0x54d0000 in `Claude outputs/profile-20261212/`. The hottest non-emulator thread is the
+  Utah uniform monitor (`ScanAndPatchUtahUniforms`), 60-99% of a core for its first ~10 minutes,
+  patching nothing when Utah is not playing. A/B with it disabled: no frame-time gain (p99 62.5 off
+  vs 53.8 / 35.0 on), so it is not the hitch source.
+- WPR CPU sampling needs an elevated prompt, and the WPT export tools are not installed.
+
+## Hitch levers measured 2026-12-12 (4K, CPU vs CPU)
+
+| Change | Result | Kept |
+|---|---|---|
+| Submit every 200 draws (`NHLPORT_SUBMIT_DRAW_INTERVAL`, 0 off) | heavy-frame GPU latency 16 ms → 5-6 ms, heavy p90 27-30 → 20-25 ms | yes, default 200 |
+| Page protection after the region lock (`NHLPORT_DEFER_PROTECT`, 0 off) | frames > 30 ms 53 / 22 vs 70 / 138, no watcher asserts | yes, default on |
+| VMA `EXT_MEMORY_BUDGET` | smoother, but 1 of 2 runs device-lost after OOM | no |
+| Fault-ahead for sequential buffer writes (16 pages) | guest unprotect calls 3.9 M → 1.6 M per match, frame times unchanged | no |
+| Utah monitor off | no change | n/a |
+
+Tracy capture (profiles/20261212-tracy): 4.2 M VirtualProtect calls in 252 s (35.6 s). Protect stats: about
+23,000 guest write faults per second, each an unprotect (other unprot ≈ 2.2 s per 12 s).
+Game's sceVideoOutSetFlipRate(1) requests are ignored (`ignore_flip_rate` true); the release config has
+vblank_frequency 90 (test roots 60), not changed here.
+
+### Update 2026-12-12 (later)
+
+Owner rule: keep any change that measurably reduces runtime work and is verify-clean, even with no frame-time gain.
+
+| Change | Work measured | Verify | Kept |
+|---|---|---|---|
+| Fault-ahead, 16 pages (`NHLPORT_FAULT_AHEAD`) | guest unprotect calls 3.8-4.0 M → 1.6-1.7 M per match | no errors | yes, default on |
+| Pipeline reuse (`NHLPORT_OPT_PIPE_REUSE`) | 6.3-6.5 M of 11.5 M lookups reused | 5.76 M verified, 0 mismatches | yes, default on |
+| Obtain memo (`NHLPORT_OPT_OBTAIN_MEMO`) | 70% of cached obtains skip the full path | 13.9 M verified, 0 mismatches | yes, default on |
+| Fetch-shader memo (`NHLPORT_OPT_FETCH_MEMO`) | parse skipped when code words match | memcmp of the parsed words | yes, default on |
+| Copy batch (`NHLPORT_OPT_COPY_BATCH`) | one publish per bind instead of per copy | copy-worker verify, 0 mismatches | yes, default on |
+| Stream reuse | costs ~1.4 µs/draw | — | no (slower) |
+| MeshCullTree | heavy-frame p99 27 → 63 ms | — | no (slower) |
+| VMA memory budget + 2 GB heap headroom (`NHLPORT_VMA_BUDGET`, `NHLPORT_VMA_HEADROOM_MB`) | peak VRAM 5.6-6.2 GB | 3 runs clean | yes, default on |
+
+VMA budget history: flag alone lost the device in 2 of 4 runs (7.3 / 7.8 GB; the arena is outside VMA's heap limit), 1 GB headroom lost it once (7.76 GB). Forced 3 GB headroom put 34 images (4K RTs, depth) in system memory with no fault, so spilling is safe; overcommitting video memory is not.
+An intermittent boot crash (4 access violations in Job threads at ~4,600 log lines) appeared once on this build and once on 13b97d16; not yet investigated.

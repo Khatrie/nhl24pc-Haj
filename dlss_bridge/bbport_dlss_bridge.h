@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define BBPORT_DLSS_BRIDGE_ABI 2
+#define BBPORT_DLSS_BRIDGE_ABI 3
 
 typedef void (*BbDlssLogFn)(int warning, const char* message);
 
@@ -53,6 +53,8 @@ typedef struct BbDlssEvaluate {
     float mv_scale_y;
 } BbDlssEvaluate;
 
+typedef struct BbDlssOwnedFeature BbDlssOwnedFeature;
+
 typedef struct BbDlssApi {
     uint32_t abi;
     // wchar_t paths (NGX's type): the directory with NVIDIA's DLSS library, and a writable data directory.
@@ -69,6 +71,14 @@ typedef struct BbDlssApi {
     // The caller must have waited for the GPU work that used the feature.
     void (*ReleaseFeature)(void);
     void (*Shutdown)(void);
+    // Features owned by the caller, independent of the one above; any number can live at once.
+    // The caller must have waited for the GPU work that used a feature before destroying it,
+    // and must destroy every owned feature before Shutdown.
+    BbDlssOwnedFeature* (*CreateOwnedFeature)(VkCommandBuffer command,
+                                              const BbDlssFeature* feature);
+    int32_t (*EvaluateOwnedFeature)(VkCommandBuffer command, BbDlssOwnedFeature* feature,
+                                    const BbDlssEvaluate* evaluate);
+    void (*DestroyOwnedFeature)(BbDlssOwnedFeature* feature);
 } BbDlssApi;
 
 typedef const BbDlssApi* (*BbDlssGetApiFn)(void);

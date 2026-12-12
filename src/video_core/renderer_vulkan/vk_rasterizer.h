@@ -94,6 +94,7 @@ public:
     void InlineData(VAddr address, const void* data, u32 num_bytes);
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
+    void InvalidateBuffersAhead(VAddr addr, u64 size, bool assume_locks);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     void ResolvePendingReadbacks(VAddr addr, u64 size);
     bool IsMapped(VAddr addr, u64 size);
@@ -102,6 +103,7 @@ public:
     void UnmapMemory(VAddr addr, u64 size);
 
     u64 Flush();
+    void FlushPeriodically();
     void Finish();
     void OnSubmit();
     void OnFence();
@@ -524,6 +526,7 @@ private:
     PipelineCache pipeline_cache;
     const bool host_markers_enabled;
     const bool guest_markers_enabled;
+    u32 draws_since_flush{};
 
     struct ImageBinding {
         VideoCore::ImageId image_id;

@@ -133,7 +133,7 @@ Model built from 36,738 measured frames: three pinned CPU-vs-CPU matches with pe
 
 | Setting | Live value | Notes |
 |---|---|---|
-| `MeshCullTreeEnabled` (0x6AB) | 0 | Hierarchical CPU culling. Could remove draws in wide arena shots, but culling already leaves almost no dead draws. |
+| `MeshCullTreeEnabled` (0x6AB) | 0 | Tested 2026-12-11 (in-match A/B, test root `cullab`, period 300): heavy-frame draws −14% (3,010 → 2,589), but heavy-frame p90/p99 worse (22.1/27.4 → 26.4/62.6 ms) and all on-ice frames unchanged (median 16.75 ms, 27.5% vs 28.1% over 17.5 ms). Rejected. |
 | `MeshCullGPUEnabled` (0x5FF) | 0 | GPU cluster culling. Cuts GPU triangles, not draw count. Not useful here. |
 | `BatchedDispatchesEnabled` | unknown | Class and offset not yet found. Batches compute dispatches (about 170 per heavy frame). |
 | `ShaderInstancingMethod` | in use | Instancing is already active (G-buffer averages 11–38 instances per draw). No setting merges more. |

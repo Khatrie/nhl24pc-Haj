@@ -103,7 +103,8 @@ public:
         const auto write_op = GetPageOp<Type::CPU>(cpu_op);
         const auto read_op = GetPageOp<Type::GPU>(gpu_op);
         update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
-        if (update_watchers) {
+        const bool defer = update_watchers && PageManager::DeferProtect();
+        if (update_watchers && !defer) {
             tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
                                                  write_op, read_op);
         }
@@ -112,6 +113,13 @@ public:
         BumpGeneration(bounds);
         if constexpr (locked) {
             mutex.unlock();
+            if (defer) {
+                tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot,
+                                                     read_prot, write_op, read_op);
+            }
+        } else if (defer) {
+            // The caller holds the lock through Lock(): Unlock() applies the change.
+            QueuePendingWatchers(watcher_bounds, write_prot, read_prot, write_op, read_op);
         }
     }
 
@@ -158,7 +166,8 @@ public:
         const auto write_op = GetPageOp<Type::CPU>(cpu_op);
         const auto read_op = GetPageOp<Type::GPU>(gpu_op);
         update_watchers &= write_op != PageOp::None || read_op != PageOp::None;
-        if (update_watchers) {
+        const bool defer = update_watchers && PageManager::DeferProtect();
+        if (update_watchers && !defer) {
             tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot, read_prot,
                                                  write_op, read_op);
         }
@@ -169,6 +178,12 @@ public:
         }
         if constexpr (locked) {
             mutex.unlock();
+            if (defer) {
+                tracker->UpdatePageWatchersForRegion(cpu_addr, watcher_bounds, write_prot,
+                                                     read_prot, write_op, read_op);
+            }
+        } else if (defer) {
+            QueuePendingWatchers(watcher_bounds, write_prot, read_prot, write_op, read_op);
         }
     }
 
@@ -213,10 +228,55 @@ public:
     }
 
     void Unlock(const Bounds& bounds) noexcept {
+        if (!pending_watchers.valid) [[likely]] {
+            mutex.unlock();
+            return;
+        }
+        const PendingWatchers pending = std::exchange(pending_watchers, PendingWatchers{});
         mutex.unlock();
+        tracker->UpdatePageWatchersForRegion(cpu_addr, pending.bounds, pending.write_prot,
+                                             pending.read_prot, pending.write_op, pending.read_op);
     }
 
 private:
+    /// nhlport (NHLPORT_DEFER_PROTECT, rilwal/shadPS4-launcher 9a5bd966): with the switch on,
+    /// a state change applies its page protection after the region lock is released. The
+    /// protection is an mprotect/VirtualProtect, and guest threads whose write faults land in
+    /// the same region (file reads into streamed textures, the GPU thread's uploads) queued
+    /// behind it. The page manager counts watchers per page under page locks and, with the
+    /// switch on, tolerates a change landing before an earlier one (signed counts), so pages end
+    /// up protected as the bits say whatever order the changes land in. Until a change lands, a
+    /// write to a still-protected page faults again and retries. Uploads copy only after
+    /// ForEachModifiedRange returns, by which time its protection has landed, so a guest write
+    /// in the window is part of the copy. Only touched with the mutex held.
+    struct PendingWatchers {
+        bool valid{};
+        Bounds bounds{};
+        RegionBits write_prot;
+        RegionBits read_prot;
+        PageOp write_op{};
+        PageOp read_op{};
+    };
+    PendingWatchers pending_watchers{};
+
+    void QueuePendingWatchers(const Bounds& bounds, const RegionBits& write_prot,
+                              const RegionBits& read_prot, PageOp write_op, PageOp read_op) {
+        if (pending_watchers.valid) {
+            // A second change under one explicit Lock(): apply the first now, in order.
+            tracker->UpdatePageWatchersForRegion(
+                cpu_addr, pending_watchers.bounds, pending_watchers.write_prot,
+                pending_watchers.read_prot, pending_watchers.write_op, pending_watchers.read_op);
+        }
+        pending_watchers = PendingWatchers{
+            .valid = true,
+            .bounds = bounds,
+            .write_prot = write_prot,
+            .read_prot = read_prot,
+            .write_op = write_op,
+            .read_op = read_op,
+        };
+    }
+
     void BumpGeneration(const Bounds& bounds) noexcept {
         for (u64 i = bounds.start_word; i <= bounds.end_word; ++i) {
             generations[i].fetch_add(1, std::memory_order_release);
