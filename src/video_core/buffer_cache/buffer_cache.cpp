@@ -1199,7 +1199,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
 
 // Arena memory is never released, so it is taken from large blocks: one allocation per block
 // keeps the process far below the driver's allocation count limit.
-void BufferCache::AllocateArenaChunk(u64 size) {
+void BufferCache::AllocateArenaChunk(u64 size, u64 min_size) {
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
     };
@@ -1210,6 +1210,10 @@ void BufferCache::AllocateArenaChunk(u64 size) {
     };
     const auto device = instance.GetDevice();
     auto result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
+    if (result == vk::Result::eErrorOutOfDeviceMemory && size > min_size) {
+        alloc_info.allocationSize = size = min_size;
+        result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
+    }
     if (result == vk::Result::eErrorOutOfDeviceMemory) {
         UniqueImage::TrimRecycled();
         result = device.allocateMemory(&alloc_info, nullptr, &arena_chunk);
@@ -1247,7 +1251,14 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
     const u64 resident_bytes = u64{resident_blocks} << block_shift;
     if (!arena_chunk || arena_chunk_used + resident_bytes > arena_chunk_size) {
-        AllocateArenaChunk(std::max(resident_bytes, ARENA_CHUNK_SIZE));
+        u64 chunk_size = ARENA_CHUNK_SIZE;
+        if (!arena_chunk) {
+            const u64 reserve = std::clamp<u64>(instance.GetTotalMemoryBudget() / 5,
+                                                ARENA_CHUNK_SIZE, ARENA_INITIAL_RESERVE);
+            chunk_size = Common::AlignDown(reserve, ARENA_CHUNK_SIZE);
+        }
+        AllocateArenaChunk(std::max(resident_bytes, chunk_size),
+                           std::max(resident_bytes, ARENA_CHUNK_SIZE));
     }
     const vk::DeviceMemory device_memory = arena_chunk;
     arena_resident_bytes += resident_bytes;

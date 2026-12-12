@@ -59,6 +59,7 @@ class BufferCache {
     static constexpr u64 NUM_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
     static constexpr u64 ARENA_CHUNK_SIZE = 64_MB;
+    static constexpr u64 ARENA_INITIAL_RESERVE = 1536_MB;
     static constexpr u64 STREAM_THRESHOLD = 16_KB;
 
 public:
@@ -179,7 +180,7 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
-    void AllocateArenaChunk(u64 size);
+    void AllocateArenaChunk(u64 size, u64 min_size);
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
 
     struct ReadbackWaiter {
