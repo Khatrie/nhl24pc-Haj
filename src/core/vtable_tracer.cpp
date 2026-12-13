@@ -53,6 +53,8 @@ constexpr u32 FrameSlot = 8;
 constexpr u64 GraphicsEncoderVtable = 0x201398;
 constexpr u64 ComputeEncoderVtable = 0x2013d0;
 constexpr u32 EncoderHandlers = 55;
+constexpr u64 BoundPipelineOffset = 0xb28;
+constexpr u64 RangeMapOffset = 0x70;
 struct KnownVtable {
     u64 offset;
     u32 slots;
@@ -134,6 +136,8 @@ std::atomic<u64> next_summary_ms{10000};
 std::atomic<u64> frame{};
 std::set<u64> dumped_shaders;
 std::set<u64> seen_descs;
+std::array<u32, 8> shader_meta_dumped{};
+u32 pipelines_dumped{};
 std::map<std::string, u64> gnm_submits;
 std::atomic<bool> active{};
 
@@ -263,6 +267,18 @@ void EndFrameLocked() {
     frame.fetch_add(1, std::memory_order_relaxed);
 }
 
+void DumpBytesLocked(const char* what, u64 addr, u64 size, int arg) {
+    if (size == 0 || !Readable(addr, size)) {
+        return;
+    }
+    std::fprintf(out,
+                 "{\"t\":%llu,\"frame\":%llu,\"k\":\"bytes\",\"what\":\"%s\",\"arg\":%d,"
+                 "\"addr\":\"%#llx\",\"bytes\":\"%s\"}\n",
+                 static_cast<unsigned long long>(Nanos()),
+                 static_cast<unsigned long long>(frame.load()), what, arg,
+                 static_cast<unsigned long long>(addr), Hex(addr, size).c_str());
+}
+
 void DumpDescLocked(const char* what, u64 addr, int arg) {
     if (!Readable(addr, DescBytes)) {
         return;
@@ -306,9 +322,13 @@ void DumpEntryDescsLocked(const Slot& slot, const SavedRegs* regs) {
     if (slot.kind == SlotKind::BindingSignature && Readable(regs->rsi, 16)) {
         const u32 range_count = *reinterpret_cast<const u32*>(regs->rsi);
         const u64 ranges = *reinterpret_cast<const u64*>(regs->rsi + 8);
-        for (u32 r = 0; r < std::min(range_count, 64u) && Readable(ranges + r * 16, 16); ++r) {
-            DumpDescLocked("BindingSignatureRange", *reinterpret_cast<const u64*>(ranges + r * 16),
-                           0x100 + static_cast<int>(r));
+        const u32 shown = std::min(range_count, 64u);
+        DumpBytesLocked("BindingSignatureRanges", ranges, shown * 16, 0);
+        for (u32 r = 0; r < shown && Readable(ranges + r * 16, 16); ++r) {
+            const u64 entries = *reinterpret_cast<const u64*>(ranges + r * 16);
+            const u8 entry_count = *reinterpret_cast<const u8*>(ranges + r * 16 + 8);
+            DumpBytesLocked("BindingSignatureEntries", entries, entry_count * 8u,
+                            static_cast<int>(r));
         }
     }
     if (slot.kind == SlotKind::Shader && Readable(regs->rdx, 8)) {
@@ -340,6 +360,11 @@ void DumpShaderLocked(u64 obj) {
             std::fwrite(reinterpret_cast<const void*>(code_addr), 1, size, f);
             std::fclose(f);
         }
+    }
+    const u8 kind = *reinterpret_cast<const u8*>(obj + 0x30);
+    if (fresh && kind < shader_meta_dumped.size() && shader_meta_dumped[kind] < 8) {
+        ++shader_meta_dumped[kind];
+        DumpBytesLocked("ShaderMeta", obj + 0x30, 0x6c0, kind);
     }
     std::fprintf(
         out,
@@ -429,6 +454,11 @@ u64 PS4_SYSV_ABI PostHook(u64 rax, u64 return_slot) {
         static_cast<unsigned long long>(Nanos()), static_cast<unsigned long long>(frame.load()),
         static_cast<unsigned long long>(slot.vtable_offset), slot.index,
         static_cast<unsigned long long>(entry.self), static_cast<unsigned long long>(rax));
+    if (slot.kind == SlotKind::Pipeline && pipelines_dumped < 64 && Readable(entry.args[3], 8)) {
+        ++pipelines_dumped;
+        DumpBytesLocked("PipelineObject", *reinterpret_cast<const u64*>(entry.args[3]), 0x220,
+                        static_cast<int>(slot.index));
+    }
     if (slot.kind == SlotKind::Shader) {
         DumpShaderLocked(rax);
         for (const u64 arg : entry.args) {
@@ -452,16 +482,23 @@ u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
         o.min_size = std::min<u32>(o.min_size, size);
         o.max_size = std::max<u32>(o.max_size, size);
     }
-    if (n < RecordsLoggedPerOpcode) {
+    if (n < RecordsLoggedPerOpcode || n % 100000 == 0) {
         std::scoped_lock lock{out_mutex};
         const u64 logged = has_record && Readable(record, size) ? std::min<u64>(size, 0x400) : 0;
-        std::fprintf(out,
-                     "{\"t\":%llu,\"frame\":%llu,\"k\":\"ir\",\"op\":%u,\"compute\":%s,\"size\":%u,"
-                     "\"encoder\":\"%#llx\",\"ret\":\"%#llx\",\"bytes\":\"%s\"}\n",
-                     static_cast<unsigned long long>(Nanos()),
-                     static_cast<unsigned long long>(frame.load()), op,
-                     (id >> 8) ? "true" : "false", size, static_cast<unsigned long long>(regs->rdi),
-                     static_cast<unsigned long long>(regs->rsi), Hex(record, logged).c_str());
+        std::string map;
+        if (op >= 35 && op <= 40 && Readable(regs->rdi + BoundPipelineOffset, 8)) {
+            const u64 pipeline = *reinterpret_cast<const u64*>(regs->rdi + BoundPipelineOffset);
+            if (Readable(pipeline + RangeMapOffset, 0x20)) {
+                map = Hex(pipeline + RangeMapOffset, 0x20);
+            }
+        }
+        std::fprintf(
+            out,
+            "{\"t\":%llu,\"frame\":%llu,\"k\":\"ir\",\"op\":%u,\"compute\":%s,\"size\":%u,"
+            "\"encoder\":\"%#llx\",\"record\":\"%#llx\",\"bytes\":\"%s\",\"map\":\"%s\"}\n",
+            static_cast<unsigned long long>(Nanos()), static_cast<unsigned long long>(frame.load()),
+            op, (id >> 8) ? "true" : "false", size, static_cast<unsigned long long>(regs->rdi),
+            static_cast<unsigned long long>(regs->rsi), Hex(record, logged).c_str(), map.c_str());
     }
     return 0;
 }
