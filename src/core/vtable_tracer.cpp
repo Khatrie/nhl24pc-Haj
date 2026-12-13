@@ -40,6 +40,7 @@
 #include "core/memory.h"
 #include "core/module.h"
 #include "core/vtable_tracer.h"
+#include "video_core/renderer_vulkan/native_ir/ir_verify.h"
 
 namespace Core::VtableTracer {
 
@@ -60,6 +61,8 @@ constexpr u64 ShadowRangesOffset = 0xa28;
 constexpr u64 DcbOffset = 0x900;
 constexpr u64 DcbCursorOffset = 0x10;
 constexpr u64 EmitsLoggedPerOpcode = 64;
+constexpr u64 EmitsVerifiedEvery = 97;
+constexpr u64 MismatchesLoggedPerOpcode = 16;
 struct KnownVtable {
     u64 offset;
     u32 slots;
@@ -119,6 +122,8 @@ struct Opcode {
     u32 min_size{~0u};
     u32 max_size{};
     std::array<std::atomic<u64>, 256> byte3{};
+    std::atomic<u64> verified{};
+    std::atomic<u64> mismatched{};
 };
 
 std::vector<std::unique_ptr<Slot>> slots;
@@ -234,9 +239,11 @@ void WriteSummary() {
         std::fprintf(
             f,
             "%s{\"op\":%zu,\"count\":%llu,\"max_per_frame\":%llu,\"min_size\":%u,\"max_size\":%u,"
-            "\"byte3\":{",
+            "\"verified\":%llu,\"mismatched\":%llu,\"byte3\":{",
             first ? "" : ",\n", op, static_cast<unsigned long long>(count),
-            static_cast<unsigned long long>(o.max_per_frame), o.min_size, o.max_size);
+            static_cast<unsigned long long>(o.max_per_frame), o.min_size, o.max_size,
+            static_cast<unsigned long long>(o.verified.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.mismatched.load(std::memory_order_relaxed)));
         bool first_value = true;
         for (u32 v = 0; v < o.byte3.size(); ++v) {
             const u64 n = o.byte3[v].load(std::memory_order_relaxed);
@@ -500,6 +507,7 @@ struct PendingEmit {
     u64 id;
     u64 record;
     u64 cursor;
+    bool log;
 };
 
 thread_local PendingEmit pending_emit{};
@@ -525,7 +533,28 @@ void FlushEmit(u64 encoder) {
     }
     const u16 size =
         Readable(emit.record, 3) ? *reinterpret_cast<const u16*>(emit.record + 1) : u16{0};
+    const u64 record_size = Readable(emit.record, size) ? std::min<u64>(size, 0x400) : 0;
+    const u8 op = static_cast<u8>(emit.id);
+    const auto outcome = Vulkan::NativeIr::VerifyRecord(
+        {reinterpret_cast<const u8*>(emit.record), record_size},
+        {reinterpret_cast<const u32*>(emit.cursor), (cursor - emit.cursor) / 4});
+    Opcode& o = opcodes[op];
+    if (outcome.checked) {
+        o.verified.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool mismatch = outcome.checked && !outcome.matched;
+    const bool log_mismatch = mismatch && o.mismatched.fetch_add(1, std::memory_order_relaxed) <
+                                              MismatchesLoggedPerOpcode;
+    if (!emit.log && !log_mismatch) {
+        return;
+    }
     std::scoped_lock lock{out_mutex};
+    if (log_mismatch) {
+        std::fprintf(out,
+                     "{\"t\":%llu,\"frame\":%llu,\"k\":\"verify\",\"op\":%u,\"detail\":\"%s\"}\n",
+                     static_cast<unsigned long long>(Nanos()),
+                     static_cast<unsigned long long>(frame.load()), op, outcome.detail.c_str());
+    }
     std::fprintf(
         out,
         "{\"t\":%llu,\"frame\":%llu,\"k\":\"emit\",\"op\":%u,\"compute\":%s,"
@@ -552,8 +581,8 @@ u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
     if (has_record && size > 3) {
         o.byte3[*reinterpret_cast<const u8*>(record + 3)].fetch_add(1, std::memory_order_relaxed);
     }
-    if (n < EmitsLoggedPerOpcode || n % 50000 == 0) {
-        pending_emit = {regs->rdi, id, record, DcbCursor(regs->rdi)};
+    if (n < EmitsLoggedPerOpcode || n % EmitsVerifiedEvery == 0) {
+        pending_emit = {regs->rdi, id, record, DcbCursor(regs->rdi), n < EmitsLoggedPerOpcode};
     }
     const bool dense = op == 2 || op == 41;
     if (n < RecordsLoggedPerOpcode || n % (dense ? 100 : 100000) == 0) {
