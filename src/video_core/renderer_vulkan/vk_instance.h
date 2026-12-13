@@ -177,6 +177,19 @@ public:
         return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3ColorWriteMask;
     }
 
+    /// nhlport (native IR): true when every dynamic state the IR translator sets is available
+    /// (EDS3 depth clamp, polygon mode, blend enable, blend equation and write mask, plus depth
+    /// clamp and depth bounds). The translator bakes nothing into pipelines, so it needs all of
+    /// them.
+    bool IsNativeIrDynamicStateSupported() const {
+        return dynamic_state_3 && dynamic_state_3_features.extendedDynamicState3DepthClampEnable &&
+               dynamic_state_3_features.extendedDynamicState3PolygonMode &&
+               dynamic_state_3_features.extendedDynamicState3ColorBlendEnable &&
+               dynamic_state_3_features.extendedDynamicState3ColorBlendEquation &&
+               dynamic_state_3_features.extendedDynamicState3ColorWriteMask &&
+               features.depthClamp && features.depthBounds;
+    }
+
     /// Returns true when VK_EXT_vertex_input_dynamic_state is supported.
     bool IsVertexInputDynamicState() const {
         return vertex_input_dynamic_state;

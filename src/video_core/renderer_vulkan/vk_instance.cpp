@@ -295,6 +295,13 @@ bool Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
+        LOG_INFO(Render_Vulkan,
+                 "- extendedDynamicState3 depth clamp {}, polygon mode {}, blend enable {}, "
+                 "blend equation {}",
+                 dynamic_state_3_features.extendedDynamicState3DepthClampEnable,
+                 dynamic_state_3_features.extendedDynamicState3PolygonMode,
+                 dynamic_state_3_features.extendedDynamicState3ColorBlendEnable,
+                 dynamic_state_3_features.extendedDynamicState3ColorBlendEquation);
     }
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -477,6 +484,16 @@ bool Instance::CreateDevice() {
             .customBorderColorWithoutFormat = true,
         },
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
+            // nhlport (native IR): the translator sets depth clamp, polygon mode and blend
+            // state per record (DRAW_COMMANDS.md section 6), so these are enabled when present.
+            .extendedDynamicState3DepthClampEnable =
+                dynamic_state_3_features.extendedDynamicState3DepthClampEnable,
+            .extendedDynamicState3PolygonMode =
+                dynamic_state_3_features.extendedDynamicState3PolygonMode,
+            .extendedDynamicState3ColorBlendEnable =
+                dynamic_state_3_features.extendedDynamicState3ColorBlendEnable,
+            .extendedDynamicState3ColorBlendEquation =
+                dynamic_state_3_features.extendedDynamicState3ColorBlendEquation,
             .extendedDynamicState3ColorWriteMask =
                 dynamic_state_3_features.extendedDynamicState3ColorWriteMask,
         },

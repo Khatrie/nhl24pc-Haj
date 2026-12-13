@@ -410,6 +410,12 @@ public:
         this->on_submit = std::move(on_submit);
     }
 
+    /// nhlport (native IR): true between BeginRendering and EndRendering. The IR translator
+    /// asks before each draw, because the caches end rendering when they record uploads.
+    bool IsRendering() const noexcept {
+        return is_rendering;
+    }
+
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
         return render_state;

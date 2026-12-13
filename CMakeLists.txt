@@ -1181,6 +1181,13 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/liverpool_to_vk.cpp
                src/video_core/renderer_vulkan/native_ir/ir_format.h
                src/video_core/renderer_vulkan/native_ir/ir_tables.h
+               src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
+               src/video_core/renderer_vulkan/native_ir/ir_translator.h
+               src/video_core/renderer_vulkan/native_ir/layout_tracker.cpp
+               src/video_core/renderer_vulkan/native_ir/layout_tracker.h
+               src/video_core/renderer_vulkan/native_ir/native_backend.h
+               src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+               src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
                src/video_core/renderer_vulkan/native_ir/ir_verify.cpp
                src/video_core/renderer_vulkan/native_ir/ir_verify.h
                src/video_core/renderer_vulkan/liverpool_to_vk.h

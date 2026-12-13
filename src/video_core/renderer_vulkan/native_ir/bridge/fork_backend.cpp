@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <algorithm>
+#include <cstring>
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "core/libraries/kernel/time.h"
+#include "video_core/amdgpu/cb_db_extent.h"
+#include "video_core/amdgpu/regs_color.h"
+#include "video_core/amdgpu/regs_depth.h"
+#include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/texture_cache/texture_cache.h"
+
+namespace Vulkan::NativeIr {
+
+namespace {
+
+/// Upload ring for vertex stream tables: 16 bytes x 9 streams x 2,400 draws at peak is about
+/// 350 KB a frame, so 4 MB holds several frames in flight.
+constexpr u64 RingSize = 4_MB;
+
+/// Offsets inside the PRX's DB register block (0x34 bytes). +0x30 = w | h << 16 is C (spec
+/// 5.1). The rest is I: the block is assumed to hold the eight registers of AmdGpu::DepthBuffer
+/// (DB_Z_INFO .. DB_DEPTH_SLICE) first, then DB_DEPTH_VIEW and DB_HTILE_DATA_BASE.
+/// TODO(dump): log one DB block next to the DB_Z_INFO / DB_STENCIL_INFO values in run 7's
+/// BeginRenderPass emit log and fix these offsets if they differ.
+constexpr u32 DbOffDepthView = 0x20;
+constexpr u32 DbOffHtileBase = 0x24;
+constexpr u32 DbOffExtent = 0x30;
+/// The PRX's CB block is 0x40 bytes: the 15 CB_COLOR* registers in hardware order (C: +0 base,
+/// +0x10 CB_COLOR_INFO, which is AmdGpu::ColorBuffer's layout) then w | h << 16 at +0x3c (C).
+constexpr u32 CbOffExtent = 0x3c;
+static_assert(sizeof(AmdGpu::ColorBuffer) == CbOffExtent);
+static_assert(sizeof(AmdGpu::DepthBuffer) == DbOffDepthView);
+
+ImageHandle ToHandle(VideoCore::ImageId id) {
+    return ImageHandle{id.index} + 1; // 0 stays "none"
+}
+VideoCore::ImageId FromHandle(ImageHandle h) {
+    return VideoCore::ImageId{static_cast<u32>(h - 1)};
+}
+
+ImageRef MakeImageRef(VideoCore::ImageId id, const VideoCore::Image& image) {
+    return ImageRef{
+        .handle = ToHandle(id),
+        .image = image.GetImage(),
+        .format = image.info.pixel_format,
+        .aspect = image.aspect_mask,
+        .width = image.info.size.width,
+        .height = image.info.size.height,
+        .depth = std::max(image.info.size.depth, 1u),
+        .mips = std::max<u32>(image.info.resources.levels, 1u),
+        .layers = std::max<u32>(image.info.resources.layers, 1u),
+    };
+}
+
+SubRange ToSubRange(const VideoCore::SubresourceRange& r) {
+    return SubRange{r.base.level, r.extent.levels, r.base.layer, r.extent.layers};
+}
+
+vk::SampleCountFlagBits ToSamples(u32 n) {
+    return static_cast<vk::SampleCountFlagBits>(std::max(n, 1u));
+}
+
+} // Anonymous namespace
+
+ForkBackend::ForkBackend(const Instance& instance_, Rasterizer& rasterizer_,
+                         PipelineProvider& pipelines_, BindingSink& bindings_)
+    : instance{instance_}, rasterizer{rasterizer_}, pipelines{pipelines_}, bindings{bindings_},
+      ring{std::make_unique<VideoCore::StreamBuffer>(instance, rasterizer.GetScheduler(),
+                                                     VideoCore::MemoryType::Stream, RingSize)} {}
+
+ForkBackend::~ForkBackend() = default;
+
+bool ForkBackend::DeviceSupported(const Instance& instance) {
+    return instance.IsNativeIrDynamicStateSupported();
+}
+
+Backend ForkBackend::Get() noexcept {
+    return Backend{
+        .target = this,
+        .resolver = this,
+        .images = this,
+        .pipelines = &pipelines,
+        .bindings = &bindings,
+        .upload = this,
+        .host = this,
+    };
+}
+
+void ForkBackend::Execute(IrTranslator& translator, u64 list_object) {
+    Scheduler& scheduler = rasterizer.GetScheduler();
+    rasterizer.GetRuntime().FlushBarriers();
+    translator.TranslateList(list_object);
+    // The translator set dynamic state and bound pipelines directly; the fork's caches of both
+    // are stale now.
+    scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateBoundPipelines();
+}
+
+void ForkBackend::SetDescriptorPages(u32 heap, std::vector<u64> pages) {
+    ASSERT(heap < descriptor_pages.size());
+    descriptor_pages[heap] = std::move(pages);
+}
+
+// --- CommandTarget ---------------------------------------------------------------------------
+
+vk::CommandBuffer ForkBackend::Cmd() {
+    return rasterizer.GetScheduler().CommandBuffer();
+}
+
+bool ForkBackend::IsRendering() const {
+    return rasterizer.GetScheduler().IsRendering();
+}
+
+void ForkBackend::BeginRendering(const PassDesc& pass) {
+    RenderState state{};
+    state.width = static_cast<u16>(pass.width);
+    state.height = static_cast<u16>(pass.height);
+    state.num_layers = static_cast<u16>(std::max(pass.layers, 1u));
+    state.num_color_attachments = static_cast<u16>(pass.color_count);
+    for (u32 i = 0; i < pass.color_count; ++i) {
+        const PassColor& c = pass.color[i];
+        RenderAttachment& a = state.color_attachments[i];
+        if (!c.view) {
+            continue; // null view: VK_NULL_HANDLE attachment, writes discarded
+        }
+        a.image_view = c.view;
+        a.image_layout = c.layout;
+        a.clear_value = c.clear_value;
+        a.is_clear = c.clear ? 1u : 0u;
+    }
+    if (pass.depth.view) {
+        RenderAttachment& d = state.depth_stencil_attachment;
+        d.image_view = pass.depth.view;
+        d.image_layout = pass.depth.layout;
+        d.clear_value[0] = std::bit_cast<u32>(pass.depth.depth_value);
+        d.clear_value[1] = pass.depth.stencil_value;
+        d.has_depth = pass.depth.has_depth;
+        d.depth_clear = pass.depth.clear_depth;
+        d.has_stencil = pass.depth.has_stencil;
+        d.stencil_clear = pass.depth.clear_stencil;
+    }
+    rasterizer.GetScheduler().BeginRendering(state);
+}
+
+void ForkBackend::EndRendering() {
+    rasterizer.GetScheduler().EndRendering();
+}
+
+void ForkBackend::FlushPendingBarriers() {
+    rasterizer.GetRuntime().FlushBarriers();
+}
+
+// --- ResourceResolver ------------------------------------------------------------------------
+
+bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
+    AmdGpu::ColorBuffer cb;
+    std::memcpy(&cb, reinterpret_cast<const void*>(cb_block), sizeof(cb));
+    if (!cb) {
+        return false;
+    }
+    AmdGpu::CbDbExtent hint{};
+    hint.raw = RdGuest<u32>(cb_block, CbOffExtent);
+
+    auto& tc = rasterizer.GetTextureCache();
+    VideoCore::TextureCache::ImageDesc desc(cb, hint);
+    const VideoCore::ImageId id = tc.FindImage(desc);
+    if (!id) {
+        return false;
+    }
+    tc.UpdateImage(id);
+    VideoCore::Image& image = tc.GetImage(id);
+    rasterizer.GetRuntime().SetBackingSamples(&image, cb.NumSamples());
+    const VideoCore::ImageView& view = tc.FindRenderTarget(id, desc);
+    const u32 mip = view.info.range.base.level;
+    out.image = MakeImageRef(id, image);
+    out.range = ToSubRange(view.info.range);
+    out.view = *view.image_view;
+    out.format = view.info.format;
+    out.samples = ToSamples(cb.NumSamples());
+    out.width = std::max(image.info.size.width >> mip, 1u);
+    out.height = std::max(image.info.size.height >> mip, 1u);
+    out.layers = std::max<u32>(view.info.range.extent.layers, 1u);
+    image.usage.render_target = 1u;
+    image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    return true;
+}
+
+bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
+    AmdGpu::DepthBuffer db;
+    std::memcpy(&db, reinterpret_cast<const void*>(db_block), sizeof(db));
+    if (!db.DepthValid() && !db.StencilValid()) {
+        return false;
+    }
+    AmdGpu::DepthView view_reg;
+    std::memcpy(&view_reg, reinterpret_cast<const u8*>(db_block) + DbOffDepthView,
+                sizeof(view_reg));
+    const VAddr htile = VAddr{RdGuest<u32>(db_block, DbOffHtileBase)} << 8;
+    AmdGpu::CbDbExtent hint{};
+    hint.raw = RdGuest<u32>(db_block, DbOffExtent);
+    // A writable attachment: the IR's DepthStencilState decides per draw what is written.
+    AmdGpu::DepthControl ctl{};
+    ctl.depth_enable = 1;
+    ctl.depth_write_enable = 1;
+    ctl.stencil_enable = db.StencilValid() ? 1 : 0;
+
+    auto& tc = rasterizer.GetTextureCache();
+    VideoCore::TextureCache::ImageDesc desc(db, view_reg, ctl, htile, hint);
+    const VideoCore::ImageId id = tc.FindImage(desc);
+    if (!id) {
+        return false;
+    }
+    const VideoCore::ImageView& view = tc.FindDepthTarget(id, desc);
+    VideoCore::Image& image = tc.GetImage(id);
+    out.image = MakeImageRef(id, image);
+    out.range = ToSubRange(view.info.range);
+    out.view = *view.image_view;
+    out.format = view.info.format;
+    out.samples = ToSamples(image.info.num_samples);
+    out.width = image.info.size.width;
+    out.height = image.info.size.height;
+    out.layers = std::max<u32>(view.info.range.extent.layers, 1u);
+    out.has_depth = db.DepthValid();
+    out.has_stencil = image.info.props.has_stencil != 0;
+    image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    return true;
+}
+
+bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, BufferRef& out) {
+    if (!gpu_address || !size) {
+        return false;
+    }
+    const u32 bytes = static_cast<u32>(std::min<u64>(size, 0xffffffffu));
+    const auto [buffer, offset] =
+        rasterizer.GetBufferCache().ObtainBuffer(gpu_address, bytes, is_written);
+    if (!buffer) {
+        return false;
+    }
+    out.buffer = buffer->Handle();
+    out.offset = offset;
+    out.size = bytes;
+    out.device_address = buffer->BufferDeviceAddress() + offset;
+    // Let the Runtime's buffer hazard tracking see the access, as the rasterizer does for
+    // bound buffers; FlushPendingBarriers records what it queues.
+    rasterizer.GetRuntime().AccessBuffer(
+        buffer, offset, bytes, vk::PipelineStageFlagBits2::eAllGraphics,
+        is_written ? vk::AccessFlagBits2::eShaderWrite
+                   : vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eIndexRead);
+    return true;
+}
+
+ResourceRef ForkBackend::ResolveResource(u64 res, bool is_written) {
+    ResourceRef r{};
+    if (!res) {
+        return r;
+    }
+    if (RdGuest<u32>(res, Rc2Resource::OffKind) == 1) {
+        // Rc2Ps4Buffer: GPU address +0x108, size +0xc (C).
+        const u64 address = RdGuest<u64>(res, Rc2Resource::OffGpuAddress);
+        const u32 size = RdGuest<u32>(res, Rc2Resource::OffSize);
+        if (ResolveBuffer(address, size, is_written, r.buffer)) {
+            r.kind = ResourceRef::Kind::Buffer;
+        }
+        return r;
+    }
+    // Rc2Ps4Texture: GPU address +0x120 (C, slots 22/36). The texture cache is searched by
+    // address (I: an exact-address match is enough while each texture has its own memory;
+    // Stage 2's allocator will map the object to its VkImage directly).
+    constexpr u32 TextureOffGpuAddress = 0x120;
+    const u64 address = RdGuest<u64>(res, TextureOffGpuAddress);
+    auto& tc = rasterizer.GetTextureCache();
+    const VideoCore::ImageId id = tc.FindImageFromRange(address, 1, false);
+    if (!id) {
+        return r;
+    }
+    VideoCore::Image& image = tc.GetImage(id);
+    if (is_written) {
+        image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    }
+    r.kind = ResourceRef::Kind::Image;
+    r.image = MakeImageRef(id, image);
+    return r;
+}
+
+u64 ForkBackend::DescriptorPageAddress(u32 heap, u32 page) {
+    if (heap >= descriptor_pages.size() || page >= descriptor_pages[heap].size()) {
+        return 0;
+    }
+    return descriptor_pages[heap][page];
+}
+
+// --- ImageStates -----------------------------------------------------------------------------
+
+void ForkBackend::Transition(const ImageRef& ref, const SubRange& range, vk::ImageLayout layout,
+                             vk::AccessFlags2 access, vk::PipelineStageFlags2 stages,
+                             std::vector<vk::ImageMemoryBarrier2>& out) {
+    // The texture cache's own per-subresource state, so the fork's paths and the translator
+    // agree on every image's layout.
+    VideoCore::Image& image = rasterizer.GetTextureCache().GetImage(FromHandle(ref.handle));
+    std::optional<VideoCore::SubresourceRange> r;
+    if (range.base_mip != 0 || range.base_layer != 0 || range.mips != ~0u ||
+        range.layers != ~0u) {
+        const u32 mips = range.mips == ~0u ? ref.mips - std::min(range.base_mip, ref.mips - 1)
+                                           : range.mips;
+        const u32 layers = range.layers == ~0u
+                               ? ref.layers - std::min(range.base_layer, ref.layers - 1)
+                               : range.layers;
+        r = VideoCore::SubresourceRange{
+            .base = {static_cast<u16>(range.base_mip), static_cast<u16>(range.base_layer)},
+            .extent = {static_cast<u16>(mips), static_cast<u16>(layers)},
+        };
+    }
+    VideoCore::Image::Barriers barriers;
+    image.GetBarriers(barriers, layout, access, stages, r);
+    out.insert(out.end(), barriers.begin(), barriers.end());
+}
+
+// --- UploadRing / HostServices ---------------------------------------------------------------
+
+UploadSlice ForkBackend::Allocate(u32 size, u32 alignment) {
+    const auto [data, offset] = ring->Map(size, alignment);
+    if (!data) {
+        return {};
+    }
+    ring->Commit();
+    return UploadSlice{data, ring->BufferDeviceAddress() + offset};
+}
+
+u64 ForkBackend::ProcessTimeCounter() {
+    return Libraries::Kernel::sceKernelGetProcessTimeCounter();
+}
+
+} // namespace Vulkan::NativeIr

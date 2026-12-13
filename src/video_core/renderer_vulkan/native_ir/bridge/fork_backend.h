@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// nhlport (native IR, Stage 4): the translator's backend on the fork's existing renderer
+// (Scheduler, Runtime, BufferCache, TextureCache). This is the bring-up path: it lets the
+// translator run in the current build before Stage 2's native allocator owns images and
+// buffers. Pipelines and bindings (PipelineProvider, BindingSink) are Stage 3's and are passed in.
+
+#pragma once
+
+#include <array>
+#include <memory>
+#include <vector>
+
+#include "video_core/renderer_vulkan/native_ir/ir_translator.h"
+
+namespace VideoCore {
+struct StreamBuffer;
+}
+
+namespace Vulkan {
+class Instance;
+class Rasterizer;
+} // namespace Vulkan
+
+namespace Vulkan::NativeIr {
+
+class ForkBackend final : public CommandTarget,
+                          public ResourceResolver,
+                          public ImageStates,
+                          public UploadRing,
+                          public HostServices {
+public:
+    ForkBackend(const Instance& instance, Rasterizer& rasterizer, PipelineProvider& pipelines,
+                BindingSink& bindings);
+    ~ForkBackend() override;
+
+    /// False when the device lacks a dynamic state the translator sets (see
+    /// Instance::IsNativeIrDynamicStateSupported). The native path has no fallback that bakes
+    /// state into pipelines; on such a device the module can't run.
+    static bool DeviceSupported(const Instance& instance);
+
+    [[nodiscard]] Backend Get() noexcept;
+
+    /// Translates one submitted command list on the GPU thread, then tells the fork's own
+    /// state trackers that the translator recorded behind their back.
+    void Execute(IrTranslator& translator, u64 list_object);
+
+    /// Descriptor heap pages for op 36 (Stage 3 fills these when it creates the heaps; the PS4
+    /// kept them at encoder+0x958).
+    void SetDescriptorPages(u32 heap, std::vector<u64> pages);
+
+    // CommandTarget
+    vk::CommandBuffer Cmd() override;
+    bool IsRendering() const override;
+    void BeginRendering(const PassDesc& pass) override;
+    void EndRendering() override;
+    void FlushPendingBarriers() override;
+
+    // ResourceResolver
+    bool ResolveColorTarget(u64 cb_block, AttachmentRef& out) override;
+    bool ResolveDepthTarget(u64 db_block, AttachmentRef& out) override;
+    bool ResolveBuffer(u64 gpu_address, u64 size, bool is_written, BufferRef& out) override;
+    ResourceRef ResolveResource(u64 rc2_resource, bool is_written) override;
+    u64 DescriptorPageAddress(u32 heap, u32 page) override;
+
+    // ImageStates
+    void Transition(const ImageRef& image, const SubRange& range, vk::ImageLayout layout,
+                    vk::AccessFlags2 access, vk::PipelineStageFlags2 stages,
+                    std::vector<vk::ImageMemoryBarrier2>& out) override;
+
+    // UploadRing
+    UploadSlice Allocate(u32 size, u32 alignment) override;
+
+    // HostServices
+    u64 ProcessTimeCounter() override;
+
+private:
+    const Instance& instance;
+    Rasterizer& rasterizer;
+    PipelineProvider& pipelines;
+    BindingSink& bindings;
+    std::unique_ptr<VideoCore::StreamBuffer> ring;
+    std::array<std::vector<u64>, 2> descriptor_pages;
+};
+
+} // namespace Vulkan::NativeIr
