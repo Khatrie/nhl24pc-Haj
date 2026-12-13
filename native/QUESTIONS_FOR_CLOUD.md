@@ -1,0 +1,10 @@
+# Questions for the cloud side (PlatformPs4.prx / eboot static analysis)
+
+One question per line. Answers can go under each line or in a reply file.
+
+- Q1 (blocks the switchover): Queue slot 8 (execute command lists): which function walks the lists and calls the encoder handlers, and on which thread(s)? Does it encode lists in parallel on job threads into separate DCBs, or serially into one?
+- Q2 (blocks the switchover): The encoder writes PM4 into a Gnm DrawCommandBuffer at [encoder+0x900] (cursor at +0x10). Is that DCB the eboot's own per-frame DCB (the one passed to SubmitCommandBuffers / SubmitAndFlip), so RC2 PM4 sits inline between G4GPU packets, or a PRX-owned buffer the eboot reaches through an INDIRECT_BUFFER/CALL packet? Where is that DCB pointer stored into the encoder?
+- Q3: Is there a single place in slot 8 where we can skip the per-record encoding for a whole list (so the native translator takes the list instead) while keeping whatever side effects the eboot relies on: fences, label writes, list reset/recycle, Marker timestamps?
+- Q4: Op 36 (GraphicsLocalTables): what does the handler store in the range shadow at encoder+0xa28+8*i? Live data shows op 35 stores the raw value and op 37 stores [raw+0x48]. For op 36, is it [[encoder+0x958+8*heap] + 8*page] + offset (page = raw bits 13-24, offset = (raw>>36)&0xfffffe0 for heap 0, (raw>>37)&0x7fffff0 for heap 1)? Run 17 checks this live too.
+- Q5: Op 31 (VertexBufferTable, never seen live): [obj+0x48] is the prebuilt V# table; how many V#s does the handler copy (the pipeline's slot count at +0x210?) and does it patch offsets/word3 like op 29?
+- Q6: Encoder state the eboot reads back after slot 8 (anything besides the DCB cursor), so a native path that skips the handlers doesn't break it.
