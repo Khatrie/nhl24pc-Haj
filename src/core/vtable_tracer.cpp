@@ -535,7 +535,7 @@ void FlushEmit(u64 encoder) {
         return;
     }
     const u64 cursor = DcbCursor(encoder);
-    if (cursor <= emit.cursor || cursor - emit.cursor > 0x1000 ||
+    if (cursor < emit.cursor || cursor - emit.cursor > 0x1000 ||
         !Readable(emit.cursor, cursor - emit.cursor)) {
         return;
     }

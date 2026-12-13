@@ -1186,6 +1186,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/native_ir/layout_tracker.cpp
                src/video_core/renderer_vulkan/native_ir/layout_tracker.h
                src/video_core/renderer_vulkan/native_ir/native_backend.h
+               src/video_core/renderer_vulkan/native_ir/native_regs.cpp
+               src/video_core/renderer_vulkan/native_ir/native_regs.h
                src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
                src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
                src/video_core/renderer_vulkan/native_ir/ir_verify.cpp

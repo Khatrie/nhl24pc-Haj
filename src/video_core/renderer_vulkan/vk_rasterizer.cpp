@@ -850,7 +850,32 @@ void Rasterizer::ResolveImageDescs(const AmdGpu::Image& tsharp,
 }
 
 void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet) {
-    const auto& regs = liverpool->regs;
+    ResolveResources(pipeline, packet, liverpool->regs);
+}
+
+bool Rasterizer::PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
+    bind_res = &resource_packet;
+    ResolveResources(pipeline, resource_packet, regs);
+    if (!BindResources(pipeline)) {
+        return false;
+    }
+    native_packet.pipeline = pipeline;
+    native_packet.is_indexed = false;
+    ResolveVertexInputs(regs, native_packet);
+    const bool defer = std::exchange(defer_binds, true);
+    BindVertexBuffers(native_packet);
+    defer_binds = defer;
+    return true;
+}
+
+void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {
+    auto cmdbuf = scheduler.CommandBuffer();
+    RecordPendingBinds(cmdbuf);
+    pipeline->BindResources(cmdbuf, set_writes, push_data);
+}
+
+void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
+                                  const AmdGpu::Regs& regs) {
     packet.push_data = MakeUserData(regs);
     packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
     if (packet.clip_planes_enabled) {

@@ -16,11 +16,11 @@
 
 #include <array>
 #include <bitset>
-#include <unordered_map>
 #include <vector>
 
 #include "video_core/renderer_vulkan/native_ir/ir_format.h"
 #include "video_core/renderer_vulkan/native_ir/native_backend.h"
+#include "video_core/renderer_vulkan/native_ir/native_regs.h"
 
 namespace Vulkan::NativeIr {
 
@@ -79,7 +79,7 @@ private:
     // --- draws ------------------------------------------------------------------------------
     void Draw(const DrawRec& d, bool indexed);
     bool PreparePipeline();
-    bool PrepareVertexTable();
+    bool PrepareUserData();
     bool PrepareIndexBuffer();
     void SyncCommandBuffer();
     void InvalidateRecorded();
@@ -87,7 +87,6 @@ private:
 
     // --- state records ----------------------------------------------------------------------
     void SetVertexBufferViews(const u8* rec, u16 size);
-    void SetVertexBufferViewDescs(const u8* rec, u16 size);
     void SetBindRanges(const u8* rec, u16 size, Op op);
     void SetRasterizer(const u8* rec);
     void SetDepthStencil(const u8* rec);
@@ -127,20 +126,16 @@ private:
 
     // Pipeline.
     u64 rc2_pipeline = 0;
-    u64 key_pass_serial = ~0ull;
-    u64 key_pipeline = 0;
+    NativeRegs native_regs;
     const GraphicsPipelineInfo* pipeline_info = nullptr;
-    const GraphicsPipelineInfo* bound_info = nullptr;
-    std::unordered_map<GraphicsKey, const GraphicsPipelineInfo*, GraphicsKeyHash> pipeline_memo;
+    vk::Pipeline bound_pipeline{};
 
-    // Vertex streams (ops 29/30), by input slot.
-    static constexpr u32 MaxVertexStreams = 32;
-    std::array<VertexStreamRec, MaxVertexStreams> streams{};
-    u32 stream_count = 0;
-    std::array<VertexStreamEntry, MaxVertexStreams> table{}; ///< last table written
-    u32 table_count = ~0u;
-    u64 vertex_table_address = 0;
-    bool push_dirty = true;
+    // Vertex streams (ops 29/30): the last record, rebuilt into the V# table the fetch shader
+    // reads on every draw (the table depends on the bound pipeline's layout).
+    static constexpr u32 MaxVertexRecord = 0x400;
+    std::array<u8, MaxVertexRecord> vertex_rec{};
+    bool vertex_rec_valid = false;
+    std::array<VertexSharp, MaxVertexAttributes> vertex_sharps{};
 
     // Index buffer (ops 32/33). Resolved again on every indexed draw (the cache uploads CPU
     // writes on lookup), rebound only when the result changes.
@@ -160,8 +155,6 @@ private:
     // Bindings (ops 35-37 graphics, 38-40 compute).
     BindRanges ranges{};
     BindRanges compute_ranges{};
-    u32 ranges_dirty = ~0u;
-    bool bindings_full = true;
 
     // Dynamic state the IR asked for, flushed before each draw by dirty group.
     enum Dirty : u32 {

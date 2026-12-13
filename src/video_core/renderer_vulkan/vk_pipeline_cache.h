@@ -28,7 +28,8 @@ struct std::hash<vk::ShaderModule> {
 
 namespace AmdGpu {
 class Liverpool;
-}
+union Regs;
+} // namespace AmdGpu
 
 namespace Serialization {
 struct Archive;
@@ -109,6 +110,10 @@ public:
 
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
 
+    /// Looks up a graphics pipeline from a register state the caller filled, without PM4.
+    const GraphicsPipeline* GetGraphicsPipeline(const AmdGpu::Regs& regs,
+                                                const DrawIndirectParams params = {});
+
     const ComputePipeline* GetComputePipeline();
 
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
@@ -177,6 +182,8 @@ private:
     void BuildPendingPipelines();
     void MergePendingPipelines();
 
+    const AmdGpu::Regs& Regs() const;
+
     bool RefreshGraphicsKey();
     bool RefreshGraphicsStages();
     bool RefreshComputeKey();
@@ -237,6 +244,7 @@ private:
     const Instance& instance;
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;
+    const AmdGpu::Regs* regs_source{};
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
@@ -246,6 +254,7 @@ private:
     tsl::robin_map<size_t, std::unique_ptr<Program>> program_cache;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
+    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> native_pipelines;
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};

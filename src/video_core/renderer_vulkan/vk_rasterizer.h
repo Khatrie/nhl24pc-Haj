@@ -112,6 +112,13 @@ public:
         return pipeline_cache;
     }
 
+    /// nhlport (native IR, Stage 3): resolves a draw's resources and vertex inputs from a
+    /// register state the translator filled, with no PM4, and queues the buffer and texture
+    /// uploads. Records nothing. False when the draw must be skipped.
+    bool PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
+    /// Records the vertex inputs and descriptors PrepareNativeDraw resolved.
+    void RecordNativeBinds(const GraphicsPipeline* pipeline);
+
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
         const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
@@ -428,6 +435,8 @@ private:
     };
 
     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet);
+    void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
+                          const AmdGpu::Regs& regs);
     void ResolveImageDescs(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
                            StageResources& out);
     bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
@@ -589,6 +598,7 @@ private:
     bool defer_binds{true};
 
     DrawPacket draw_packet;
+    DrawPacket native_packet;
     bool draw_packet_enabled{};
     bool draw_packet_ab{};
     bool draw_packet_verify{};

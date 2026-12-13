@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// nhlport (native IR, Stage 3): the register state the fork's pipeline cache and binding code
+// read, filled from the RC2 pipeline object, the pass's CB/DB blocks and the per-draw user data.
+// No PM4 is built or parsed from the command stream.
+
+#pragma once
+
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "video_core/amdgpu/regs.h"
+#include "video_core/renderer_vulkan/native_ir/ir_format.h"
+
+namespace Vulkan::NativeIr {
+
+class NativeRegs {
+public:
+    NativeRegs();
+
+    void SetPipeline(u64 pipeline);
+    void SetPass(const BeginRenderPassRec& pass);
+    void SetColorTargetMask(u32 mask);
+    void SetPrimitive(u8 prim);
+    /// Runs the pipeline's ApplyResourceMeta program on the shadow ranges and writes the user
+    /// SGPR packets it yields. Returns false when the program can't be applied natively.
+    bool SetUserData(const u64* shadow);
+    /// Points the pipeline's vertex table user SGPRs at `table` (host-visible V#s).
+    void SetVertexTable(u64 table);
+
+    const AmdGpu::Regs& Get() const noexcept {
+        return *regs;
+    }
+    u64 Pipeline() const noexcept {
+        return pipeline;
+    }
+
+private:
+    void Write(u32 index, u32 value);
+    void WritePackets(std::span<const u32> pm4);
+
+    std::unique_ptr<AmdGpu::Regs> regs;
+    u64 pipeline = 0;
+    bool tessellated = false;
+    std::vector<u32> user_block;
+};
+
+/// Writes the SET_*_REG packets of a PM4 span into `regs`; other packets are skipped.
+void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs);
+
+} // namespace Vulkan::NativeIr

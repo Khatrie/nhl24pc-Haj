@@ -614,9 +614,10 @@ inline bool DecodeResourceMeta(u64 pipeline, ResourceMetaProgram& p) noexcept {
 /// Constant buffer V# from an op 35 range value (0x50500).
 inline std::array<u32, 4> MakeConstantSharp(u64 range) noexcept {
     const u64 address = range & 0xfffffffffff0ull;
-    const u32 size = static_cast<u32>(range >> 46) & ~3u;
-    return {static_cast<u32>(address), static_cast<u32>(address >> 32) | (16u << 16), size,
-            0x20077fac};
+    const u32 size_bytes = static_cast<u32>(range >> 46) & ~3u;
+    constexpr u32 Stride = 16;
+    return {static_cast<u32>(address), static_cast<u32>(address >> 32) | (Stride << 16),
+            size_bytes / Stride, 0x20077fac};
 }
 
 /// Writes the patched template and the table into `block` (total_dwords long). `table_address`

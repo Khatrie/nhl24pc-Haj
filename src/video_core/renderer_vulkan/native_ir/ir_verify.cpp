@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/native_ir/ir_format.h"
 #include "video_core/renderer_vulkan/native_ir/ir_tables.h"
 #include "video_core/renderer_vulkan/native_ir/ir_verify.h"
+#include "video_core/renderer_vulkan/native_ir/native_regs.h"
 
 namespace Vulkan::NativeIr {
 
@@ -28,6 +29,7 @@ constexpr u32 OpDrawIndex2 = 0x27;
 constexpr u32 OpDrawIndexAuto = 0x2d;
 constexpr u32 OpNumInstances = 0x2f;
 constexpr u32 OpIndexType = 0x2a;
+constexpr u32 MaxShadowRanges = 0x108 / 8;
 
 struct EmittedState {
     AmdGpu::Regs regs{};
@@ -376,6 +378,19 @@ void VerifyPipeline(const u8* r, const EmittedState& hw, Diff& diff) {
     check("baryc_cntl", 0xa1b8, ps.baryc_cntl);
     check("db_shader_control", 0xa203, ps.db_shader_control);
     check("cb_shader_mask", 0xa08f, ps.cb_shader_mask);
+
+    thread_local NativeRegs native;
+    native.SetPipeline(pipeline);
+    constexpr std::array<std::pair<u32, u32>, 2> NativeRanges{{
+        {0xa191, 32},
+        {0xa2d5, 1},
+    }};
+    for (const auto& [first, count] : NativeRanges) {
+        for (u32 reg = first; reg < first + count; ++reg) {
+            const std::string name = fmt::format("native{:#x}", reg);
+            check(name.c_str(), reg, native.Get().reg_array[reg]);
+        }
+    }
 }
 
 void VerifyBlock(const char* kind, u32 index, u64 block, u32 dword, u32 reg, const EmittedState& hw,
@@ -520,6 +535,34 @@ void VerifyResourceMeta(std::span<const u32> pm4, u64 pipeline, const u64* shado
     }
 }
 
+void VerifyBindShadow(const u8* r, u16 size, Op op, u64 encoder, const u64* shadow, Diff& diff) {
+    if (!shadow) {
+        return;
+    }
+    const BindRangesRec b = DecodeBindRanges(r);
+    const u32 count = std::min<u32>(b.count, size > 5 ? (size - 5u) / 8u : 0u);
+    for (u32 k = 0; k < count && b.first + k < MaxShadowRanges; ++k) {
+        const u64 raw = Rd<u64>(b.values, 8 * k);
+        u64 expected = raw;
+        std::string extra;
+        if (op == Op::GraphicsPermTables && raw) {
+            expected = RdGuest<u64>(raw, 0x48);
+        } else if (op == Op::GraphicsLocalTables) {
+            const u32 heap = static_cast<u32>(raw & 1);
+            const u32 page = static_cast<u32>((raw >> 13) & 0xfff);
+            const u64 offset = heap == 0 ? (raw >> 36) & 0xfffffe0ull : (raw >> 37) & 0x7fffff0ull;
+            const u64 pages = RdGuest<u64>(encoder, 0x958 + 8 * heap);
+            const u64 base = pages > 0x10000 ? RdGuest<u64>(pages, 8 * page) : 0;
+            expected = base ? base + offset : 0;
+            extra =
+                fmt::format(" heap={} page={} off={:#x} pages={:#x}", heap, page, offset, pages);
+        }
+        const std::string name = fmt::format("shadow[{}] op{} raw={:#x}{}", b.first + k,
+                                             static_cast<u32>(op), raw, extra);
+        diff.Int(name.c_str(), static_cast<s64>(expected), static_cast<s64>(shadow[b.first + k]));
+    }
+}
+
 void VerifyIndexType(bool index32, const EmittedState& hw, Diff& diff) {
     if (hw.index_type) {
         diff.Int("index32", index32, *hw.index_type == 1);
@@ -580,6 +623,11 @@ VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4,
     case Op::VertexBufferViews:
     case Op::VertexBufferViewDescs:
         VerifyVertexTable(r, pipeline, *state, diff);
+        break;
+    case Op::GraphicsLocalConstants:
+    case Op::GraphicsLocalTables:
+    case Op::GraphicsPermTables:
+        VerifyBindShadow(r, size, static_cast<Op>(r[0]), encoder, shadow, diff);
         break;
     case Op::IndexBufferView:
         VerifyIndexType(DecodeIndexBufferView(r).is_32bit, *state, diff);

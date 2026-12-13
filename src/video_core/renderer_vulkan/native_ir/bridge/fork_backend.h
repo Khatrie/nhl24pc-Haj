@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "video_core/renderer_vulkan/native_ir/ir_translator.h"
@@ -24,6 +25,23 @@ class Rasterizer;
 } // namespace Vulkan
 
 namespace Vulkan::NativeIr {
+
+/// Stage 3 on the fork: pipelines from the fork's PipelineCache and bindings through the
+/// Rasterizer's resource resolve, both fed from the translator's native register state.
+class ForkPipelines final : public PipelineProvider, public BindingSink {
+public:
+    explicit ForkPipelines(Rasterizer& rasterizer);
+    ~ForkPipelines() override;
+
+    const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key,
+                                            const AmdGpu::Regs& regs) override;
+    bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) override;
+    void Record(vk::CommandBuffer cmd, const GraphicsPipelineInfo& info) override;
+
+private:
+    Rasterizer& rasterizer;
+    std::unordered_map<const void*, GraphicsPipelineInfo> infos;
+};
 
 class ForkBackend final : public CommandTarget,
                           public ResourceResolver,

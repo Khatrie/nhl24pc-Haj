@@ -33,7 +33,7 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     const Shader::Gcn::FetchShaderData* fetch_shader_, std::span<const vk::ShaderModule> modules,
-    SerializationSupport& sdata, bool preloading)
+    SerializationSupport& sdata, bool preloading, bool all_dynamic)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_} {
     if (fetch_shader_) {
         fetch_shader = *fetch_shader_;
@@ -158,6 +158,13 @@ GraphicsPipeline::GraphicsPipeline(
     }
     if (instance.IsDynamicColorWriteMaskSupported()) {
         dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
+    }
+    if (all_dynamic) {
+        dynamic_states.push_back(vk::DynamicState::ePrimitiveTopology);
+        dynamic_states.push_back(vk::DynamicState::eDepthClampEnableEXT);
+        dynamic_states.push_back(vk::DynamicState::ePolygonModeEXT);
+        dynamic_states.push_back(vk::DynamicState::eColorBlendEnableEXT);
+        dynamic_states.push_back(vk::DynamicState::eColorBlendEquationEXT);
     }
     if (instance.IsVertexInputDynamicState()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);

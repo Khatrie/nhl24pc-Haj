@@ -17,6 +17,10 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
+namespace AmdGpu {
+union Regs;
+}
+
 namespace Vulkan::NativeIr {
 
 /// Opaque per-image handle the resolver hands out (0 = none). The bridge uses the texture
@@ -132,33 +136,18 @@ struct GraphicsKeyHash {
 struct GraphicsPipelineInfo {
     vk::Pipeline pipeline{};
     vk::PipelineLayout layout{};
-    /// Number of vertex input slots the fetch code reads (size of the vertex stream table).
-    u32 vertex_stream_count = 0;
-    /// Stages that see the vertex stream table push constant (VERTEX, or the LS stage's
-    /// Vulkan equivalent when the RC2 pipeline is tessellated).
-    vk::ShaderStageFlags vertex_table_stages = vk::ShaderStageFlagBits::eVertex;
+    const void* backend = nullptr; ///< the provider's own pipeline object
 };
 
-/// Push constant bytes [0, 16) are reserved for the translator: u64 device address of the
-/// vertex stream table at offset 0. Stage 3 layouts start their own push constants at 16.
-constexpr u32 VertexTablePushOffset = 0;
-constexpr u32 ReservedPushBytes = 16;
-
-/// One vertex stream table entry the recompiled fetch code reads by input slot
-/// (DRAW_COMMANDS.md 5.3 choice A). The shader applies the attribute's own offset and format.
-struct VertexStreamEntry {
-    u64 address; ///< buffer device address of the stream start
-    u32 stride;
-    u32 size_bytes; ///< for bounds checks in the fetch code; 0 = unbound slot
-};
-static_assert(sizeof(VertexStreamEntry) == 16);
-
-/// Compiles or finds pipelines. Stage 3 owns this (shader recompiler and pipeline cache).
+/// Compiles or finds pipelines from the native register state (shader permutations depend on
+/// the user data, so the lookup runs on every draw).
 class PipelineProvider {
 public:
     virtual ~PipelineProvider() = default;
-    /// Returns nullptr when the pipeline can't be built yet (the draw is skipped).
-    virtual const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key) = 0;
+    /// Returns nullptr when the pipeline can't be built yet (the draw is skipped). The pointer
+    /// stays valid for the provider's lifetime.
+    virtual const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key,
+                                                    const AmdGpu::Regs& regs) = 0;
 };
 
 /// One range of the bound pipeline's binding signature, as ops 35-37 set it
@@ -172,21 +161,15 @@ struct BindRange {
 constexpr u32 MaxBindRanges = 32;
 using BindRanges = std::array<BindRange, MaxBindRanges>;
 
-/// Applies the shadow binding array to the bound pipeline, the native ApplyResourceMeta
-/// (0x65aa0). Stage 3 owns this. `dirty` has bit i set when range i changed since the last
-/// draw, or all bits after a pipeline change.
+/// Resolves and records the draw's descriptors and vertex inputs from the native registers.
 class BindingSink {
 public:
     virtual ~BindingSink() = default;
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
-    /// must survive into the draw may be recorded here.
-    virtual void Prepare(u64 rc2_pipeline, const GraphicsPipelineInfo& info,
-                         const BindRanges& ranges, u32 dirty) = 0;
-    /// Records descriptor binds / push constants (offset >= ReservedPushBytes) for the draw.
-    /// `rebind_all` is set when the command buffer or the pipeline layout changed, so nothing
-    /// recorded earlier can be relied on.
-    virtual void Record(vk::CommandBuffer cmd, const GraphicsPipelineInfo& info,
-                        bool rebind_all) = 0;
+    /// must survive into the draw may be recorded here. False skips the draw.
+    virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;
+    /// Records the descriptors and vertex inputs Prepare resolved.
+    virtual void Record(vk::CommandBuffer cmd, const GraphicsPipelineInfo& info) = 0;
 };
 
 /// Small per-frame allocations the GPU reads by device address.

@@ -336,4 +336,35 @@ u64 ForkBackend::ProcessTimeCounter() {
     return Libraries::Kernel::sceKernelGetProcessTimeCounter();
 }
 
+// --- ForkPipelines ---------------------------------------------------------------------------
+
+ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} {}
+
+ForkPipelines::~ForkPipelines() = default;
+
+const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
+                                                       const AmdGpu::Regs& regs) {
+    const GraphicsPipeline* pipeline = rasterizer.GetPipelineCache().GetGraphicsPipeline(regs);
+    if (!pipeline) {
+        return nullptr;
+    }
+    const auto [it, is_new] = infos.try_emplace(pipeline);
+    if (is_new) {
+        it->second = GraphicsPipelineInfo{
+            .pipeline = pipeline->Handle(),
+            .layout = pipeline->GetLayout(),
+            .backend = pipeline,
+        };
+    }
+    return &it->second;
+}
+
+bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) {
+    return rasterizer.PrepareNativeDraw(static_cast<const GraphicsPipeline*>(info.backend), regs);
+}
+
+void ForkPipelines::Record(vk::CommandBuffer, const GraphicsPipelineInfo& info) {
+    rasterizer.RecordNativeBinds(static_cast<const GraphicsPipeline*>(info.backend));
+}
+
 } // namespace Vulkan::NativeIr

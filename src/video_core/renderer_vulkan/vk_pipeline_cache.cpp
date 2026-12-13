@@ -148,7 +148,7 @@ static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsO
 
 const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(HwStage stage, SwStage l_stage) {
     auto& info = runtime_infos[u32(l_stage)];
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     const auto BuildCommon = [&](const auto& program) {
         info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
         info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
@@ -775,7 +775,7 @@ void PipelineCache::SaveDriverCacheFile() {
 // is left out on purpose: its effect reaches the result only through the flattened user data and
 // the specialization, which TryReuseGraphicsPipeline checks per stage.
 void PipelineCache::InitGraphicsReuse() {
-    const auto& r = liverpool->regs;
+    const auto& r = Regs();
     const auto* base = reinterpret_cast<const u8*>(&r);
     const auto add = [&](const void* first, const void* last, size_t last_size) {
         const auto* b = static_cast<const u8*>(first);
@@ -812,7 +812,7 @@ void PipelineCache::InitGraphicsReuse() {
 }
 
 bool PipelineCache::SameReuseRegs(const ReuseMemo& memo) const {
-    const auto* base = reinterpret_cast<const u8*>(&liverpool->regs);
+    const auto* base = reinterpret_cast<const u8*>(&Regs());
     const u8* saved = memo.regs.data();
     for (const auto& span : p2g_spans) {
         if (std::memcmp(base + span.offset, saved, span.size) != 0) {
@@ -826,7 +826,7 @@ bool PipelineCache::SameReuseRegs(const ReuseMemo& memo) const {
 // nhlport (CP60-03): the entry whose registers and draw parameters match the current draw. Reads
 // only, so the verify path can snapshot the entry's infos before the reuse attempt mutates them.
 PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectParams params) {
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     bool any_valid = false;
     if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs) {
         for (auto& memo : p2g_memos) {
@@ -889,7 +889,7 @@ static void RecordFetchInputs(const Shader::Info& info, const Shader::Gcn::Fetch
 // base, user data span, flattened user data of the base and permutation infos).
 const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
                                                                 const DrawIndirectParams params) {
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     auto& scratch = SpecScratch();
     if (memo.scratch_owner != static_cast<const void*>(&scratch)) {
         ++p2g_stats.miss_program;
@@ -981,7 +981,7 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
 // nhlport (CP60-03): stores into the entry that matched the draw's registers, else into the least
 // recently used one.
 void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched) {
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs || !SpecReuseEnabled()) {
         ++p2g_stats.no_capture;
         return;
@@ -1184,6 +1184,37 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     return pipeline;
 }
 
+const AmdGpu::Regs& PipelineCache::Regs() const {
+    return regs_source ? *regs_source : liverpool->regs;
+}
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const AmdGpu::Regs& regs,
+                                                           const DrawIndirectParams params) {
+    WaitPipelines();
+    regs_source = &regs;
+    draw_indirect_params = params;
+    const bool refreshed = RefreshGraphicsKey();
+    regs_source = nullptr;
+    if (!refreshed) {
+        return nullptr;
+    }
+    auto [it, is_new] = native_pipelines.try_emplace(graphics_key);
+    if (is_new) {
+        const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
+        LOG_INFO(Render_Vulkan, "Compiling native graphics pipeline {:#x}", pipeline_hash);
+        const auto compile_start = std::chrono::steady_clock::now();
+        GraphicsPipeline::SerializationSupport sdata{};
+        it.value() = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
+            runtime_infos, fetch_shader, modules, sdata, false, true);
+        Diag::NotePipelineCompile(false, pipeline_hash,
+                                  std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - compile_start)
+                                      .count());
+    }
+    return it->second.get();
+}
+
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineFull(const DrawIndirectParams params) {
     draw_indirect_params = params;
     if (!RefreshGraphicsKey()) {
@@ -1277,7 +1308,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
 
 bool PipelineCache::RefreshGraphicsKey() {
     std::memset(&graphics_key, 0, sizeof(GraphicsPipelineKey));
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     auto& key = graphics_key;
 
     const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
@@ -1377,7 +1408,7 @@ bool PipelineCache::RefreshGraphicsKey() {
 }
 
 bool PipelineCache::RefreshGraphicsStages() {
-    const auto& regs = liverpool->regs;
+    const auto& regs = Regs();
     auto& key = graphics_key;
     fetch_shader = nullptr;
 

@@ -251,7 +251,7 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
         SetVertexBufferViews(rec, size);
         return;
     case Op::VertexBufferViewDescs:
-        SetVertexBufferViewDescs(rec, size);
+        SetVertexBufferViews(rec, size);
         return;
     case Op::VertexBufferTable:
         // TODO: [obj+0x48] is a prebuilt V# table; read stream_count V#s from it (the count is
@@ -285,6 +285,7 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
             return;
         }
         rc2_pipeline = p;
+        native_regs.SetPipeline(p);
         return;
     }
     case Op::GraphicsLocalConstants:
@@ -335,6 +336,7 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
         EndRenderPass();
     }
     const BeginRenderPassRec b = DecodeBeginRenderPass(rec);
+    native_regs.SetPass(b);
     if ((b.special[0] | b.special[1] | b.special[2]) != 0 && !pass.special_logged) {
         // Spec 8.3 (checkerboard / ID buffer). Run 7 saw it in none of 4,083 samples.
         pass.special_logged = true;
@@ -509,18 +511,13 @@ void IrTranslator::SyncCommandBuffer() {
     }
     recorded_cmd = cmd;
     dirty = DirtyAll;
-    bound_info = nullptr;
-    push_dirty = true;
-    bindings_full = true;
+    bound_pipeline = vk::Pipeline{};
     index.needs_bind = true;
 }
 
 bool IrTranslator::PreparePipeline() {
     if (!rc2_pipeline) {
         return false;
-    }
-    if (pipeline_info && key_pipeline == rc2_pipeline && key_pass_serial == pass.serial) {
-        return true;
     }
     GraphicsKey key{};
     key.pipeline = rc2_pipeline;
@@ -542,61 +539,24 @@ bool IrTranslator::PreparePipeline() {
             key.samples = pass.depth.samples;
         }
     }
-    const GraphicsPipelineInfo* info = nullptr;
-    if (const auto it = pipeline_memo.find(key); it != pipeline_memo.end()) {
-        info = it->second;
-    } else {
-        info = be.pipelines->GetGraphics(key);
-        if (info && info->pipeline) {
-            pipeline_memo.emplace(key, info); // provider pointers stay valid (contract)
-        }
-    }
-    key_pipeline = rc2_pipeline;
-    key_pass_serial = pass.serial;
-    if (info != pipeline_info) {
-        pipeline_info = info;
-        ranges_dirty = ~0u; // another signature
-        table_count = ~0u;  // another stream count
-    }
+    pipeline_info = be.pipelines->GetGraphics(key, native_regs.Get());
     return pipeline_info && pipeline_info->pipeline;
 }
 
-bool IrTranslator::PrepareVertexTable() {
-    const u32 n = std::min<u32>(std::max(pipeline_info->vertex_stream_count, stream_count),
-                                MaxVertexStreams);
-    // Resolve every draw: the cache uploads CPU writes on lookup.
-    std::array<VertexStreamEntry, MaxVertexStreams> entries{};
-    for (u32 i = 0; i < n && i < stream_count; ++i) {
-        const VertexStreamRec& s = streams[i];
-        if (!s.address || !s.size_bytes) {
-            continue;
-        }
-        BufferRef b{};
-        if (be.resolver->ResolveBuffer(s.address, s.size_bytes, false, b) && b.device_address) {
-            entries[i] = VertexStreamEntry{b.device_address, s.stride, s.size_bytes};
-        } else {
-            LOG_WARNING(Render_Vulkan, "native IR: vertex stream {} at {:#x} not resolvable", i,
-                        s.address);
-        }
+bool IrTranslator::PrepareUserData() {
+    std::array<u64, MaxBindRanges> shadow{};
+    for (u32 i = 0; i < MaxBindRanges; ++i) {
+        const BindRange& r = ranges[i];
+        shadow[i] = r.op == static_cast<u8>(Op::GraphicsLocalConstants) ? r.raw : r.address;
     }
-    if (n == table_count &&
-        std::memcmp(entries.data(), table.data(), sizeof(VertexStreamEntry) * n) == 0) {
-        return true;
+    if (!native_regs.SetUserData(shadow.data())) {
+        Stub(Op::Pipeline, "resource meta program with descriptor copies");
+        return false;
     }
-    if (n == 0) {
-        vertex_table_address = 0;
-    } else {
-        const UploadSlice slice = be.upload->Allocate(n * sizeof(VertexStreamEntry), 16);
-        if (!slice.cpu) {
-            return false;
-        }
-        std::memcpy(slice.cpu, entries.data(), n * sizeof(VertexStreamEntry));
-        vertex_table_address = slice.device_address;
-        ++stats.vertex_tables;
+    if (vertex_rec_valid) {
+        const u32 count = BuildVertexTable(vertex_rec.data(), rc2_pipeline, vertex_sharps);
+        native_regs.SetVertexTable(count ? reinterpret_cast<u64>(vertex_sharps.data()) : 0);
     }
-    table = entries;
-    table_count = n;
-    push_dirty = true;
     return true;
 }
 
@@ -636,18 +596,18 @@ void IrTranslator::Draw(const DrawRec& d, bool indexed) {
         }
         ds.topology = topology;
         ds.last_prim = d.prim;
+        native_regs.SetPrimitive(d.prim);
         dirty |= DirtyTopology;
     }
 
-    // 1. Everything that may touch the caches (and end rendering) first.
-    if (!PreparePipeline() || (indexed && !PrepareIndexBuffer()) || !PrepareVertexTable()) {
+    // 1. Everything that may touch the caches (and end rendering) first. Shader permutations
+    // depend on the user data, so it is built before the pipeline lookup.
+    if (!PrepareUserData() || !PreparePipeline() || (indexed && !PrepareIndexBuffer()) ||
+        !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
         ++stats.draws_skipped;
         return;
     }
     const GraphicsPipelineInfo& info = *pipeline_info;
-    if (ranges_dirty) {
-        be.bindings->Prepare(rc2_pipeline, info, ranges, ranges_dirty);
-    }
 
     be.target->FlushPendingBarriers();
 
@@ -658,25 +618,12 @@ void IrTranslator::Draw(const DrawRec& d, bool indexed) {
     }
     SyncCommandBuffer();
     const vk::CommandBuffer cmd = recorded_cmd;
-    if (bound_info != &info) {
+    if (bound_pipeline != info.pipeline) {
         cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, info.pipeline);
-        if (!bound_info || bound_info->layout != info.layout) {
-            push_dirty = true;
-            bindings_full = true;
-        }
-        bound_info = &info;
+        bound_pipeline = info.pipeline;
         ++stats.pipeline_binds;
     }
-    if (push_dirty) {
-        cmd.pushConstants(info.layout, info.vertex_table_stages, VertexTablePushOffset,
-                          sizeof(vertex_table_address), &vertex_table_address);
-        push_dirty = false;
-    }
-    if (ranges_dirty || bindings_full) {
-        be.bindings->Record(cmd, info, bindings_full);
-        ranges_dirty = 0;
-        bindings_full = false;
-    }
+    be.bindings->Record(cmd, info);
     if (indexed && index.needs_bind) {
         cmd.bindIndexBuffer(index.buffer, index.offset,
                             index.bound_32bit ? vk::IndexType::eUint32 : vk::IndexType::eUint16);
@@ -700,10 +647,10 @@ void IrTranslator::FlushDynamicState(vk::CommandBuffer cmd) {
         return;
     }
     if (dirty & DirtyViewport) {
-        cmd.setViewport(0, ds.viewport);
+        cmd.setViewportWithCount(ds.viewport);
     }
     if (dirty & DirtyScissor) {
-        cmd.setScissor(0, ds.scissor);
+        cmd.setScissorWithCount(ds.scissor);
     }
     if (dirty & DirtyRaster) {
         cmd.setCullMode(ds.cull);
@@ -748,6 +695,7 @@ void IrTranslator::FlushDynamicState(vk::CommandBuffer cmd) {
     if (dirty & DirtyFixed) {
         cmd.setRasterizerDiscardEnable(false);
         cmd.setPrimitiveRestartEnable(false);
+        cmd.setLineWidth(1.0f);
     }
     dirty = 0;
 }
@@ -757,21 +705,10 @@ void IrTranslator::FlushDynamicState(vk::CommandBuffer cmd) {
 // ---------------------------------------------------------------------------------------------
 
 void IrTranslator::SetVertexBufferViews(const u8* rec, u16 size) {
-    const u32 count = std::min(VertexBufferViewCount(size), MaxVertexStreams);
-    for (u32 i = 0; i < count; ++i) {
-        const u64 view = Rd<u64>(rec, 4 + 8 * i);
-        streams[i] = view ? DecodeVertexBufferView(view) : VertexStreamRec{};
+    vertex_rec_valid = size <= MaxVertexRecord;
+    if (vertex_rec_valid) {
+        std::memcpy(vertex_rec.data(), rec, size);
     }
-    stream_count = count;
-}
-
-void IrTranslator::SetVertexBufferViewDescs(const u8* rec, u16 size) {
-    const u32 by_size = size > VbDescOffset ? (size - VbDescOffset) / VbDescStride : 0u;
-    const u32 count = std::min({u32{rec[3]}, by_size, MaxVertexStreams});
-    for (u32 i = 0; i < count; ++i) {
-        streams[i] = DecodeVertexBufferDesc(rec, i);
-    }
-    stream_count = count;
 }
 
 void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
@@ -806,12 +743,7 @@ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
             r.address = r.raw ? RdGuest<u64>(r.raw, 0x48) : 0;
             break;
         }
-        if (dst[i].raw != r.raw || dst[i].op != r.op) {
-            dst[i] = r;
-            if (!compute) {
-                ranges_dirty |= 1u << i;
-            }
-        }
+        dst[i] = r;
     }
     if (compute) {
         // Kept so a compute path can start from them; nothing consumes them yet.
@@ -869,6 +801,11 @@ void IrTranslator::SetBlend(const u8* rec, u16 size) {
         // RGBA bits 0-3 match VkColorComponentFlags.
         ds.write_mask[i] = vk::ColorComponentFlags(e.write_mask & 0xf);
     }
+    u32 target_mask = 0;
+    for (u32 i = 0; i < 8; ++i) {
+        target_mask |= static_cast<u32>(ds.write_mask[i]) << (4 * i);
+    }
+    native_regs.SetColorTargetMask(target_mask);
     dirty |= DirtyBlend;
 }
 
