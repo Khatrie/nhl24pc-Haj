@@ -144,6 +144,11 @@ u64 sample_every{1000};
 std::FILE* out{};
 std::filesystem::path log_dir;
 std::mutex out_mutex;
+constexpr u32 DcbsLogged = 256;
+std::set<u64> dcbs_seen;
+u32 dcbs_logged{};
+constexpr u32 SubmitsLogged = 64;
+u32 submits_logged{};
 std::chrono::steady_clock::time_point start_time;
 std::atomic<u64> next_summary_ms{10000};
 std::atomic<u64> frame{};
@@ -529,6 +534,30 @@ u64 DcbCursor(u64 encoder) {
                                               : 0;
 }
 
+void NoteDcb(u64 encoder) {
+    if (!Readable(encoder + DcbOffset, 8)) {
+        return;
+    }
+    const u64 dcb = *reinterpret_cast<const u64*>(encoder + DcbOffset);
+    if (!Readable(dcb, 0x18)) {
+        return;
+    }
+    const auto* words = reinterpret_cast<const u64*>(dcb);
+    std::scoped_lock lock{out_mutex};
+    if (dcbs_logged >= DcbsLogged || !dcbs_seen.insert(dcb ^ (words[0] << 1)).second) {
+        return;
+    }
+    ++dcbs_logged;
+    std::fprintf(out,
+                 "{\"t\":%llu,\"frame\":%llu,\"k\":\"dcb\",\"encoder\":\"%#llx\",\"dcb\":\"%#llx\","
+                 "\"begin\":\"%#llx\",\"end\":\"%#llx\",\"cursor\":\"%#llx\"}\n",
+                 static_cast<unsigned long long>(Nanos()),
+                 static_cast<unsigned long long>(frame.load()),
+                 static_cast<unsigned long long>(encoder), static_cast<unsigned long long>(dcb),
+                 static_cast<unsigned long long>(words[0]), static_cast<unsigned long long>(words[1]),
+                 static_cast<unsigned long long>(words[2]));
+}
+
 void FlushEmit(u64 encoder) {
     const PendingEmit emit = std::exchange(pending_emit, {});
     if (emit.encoder != encoder || emit.cursor == 0) {
@@ -598,6 +627,7 @@ u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
     if (n < EmitsLoggedPerOpcode || n % EmitsVerifiedEvery == 0) {
         pending_emit = {regs->rdi, id, record, DcbCursor(regs->rdi), n < EmitsLoggedPerOpcode};
     }
+    NoteDcb(regs->rdi);
     const bool dense = op == 2 || op == 41;
     if (n < RecordsLoggedPerOpcode || n % (dense ? 100 : 100000) == 0) {
         std::scoped_lock lock{out_mutex};
@@ -749,6 +779,25 @@ void NoteGnmCall(const char* function, u64 return_address) {
           : fmt::format("{:#x}", return_address);
     std::scoped_lock lock{out_mutex};
     ++gnm_submits[fmt::format("{}@{}", function, caller)];
+}
+
+void NoteSubmit(u32 count, const u32* const* dcb_addrs, const u32* dcb_sizes) {
+    if (!IsActive() || !dcb_addrs || !dcb_sizes) {
+        return;
+    }
+    std::scoped_lock lock{out_mutex};
+    if (submits_logged >= SubmitsLogged) {
+        return;
+    }
+    ++submits_logged;
+    std::string list;
+    for (u32 i = 0; i < count; ++i) {
+        list += fmt::format("{}\"{:#x}+{:#x}\"", i ? "," : "",
+                            reinterpret_cast<u64>(dcb_addrs[i]), dcb_sizes[i]);
+    }
+    std::fprintf(out, "{\"t\":%llu,\"frame\":%llu,\"k\":\"submit\",\"dcbs\":[%s]}\n",
+                 static_cast<unsigned long long>(Nanos()),
+                 static_cast<unsigned long long>(frame.load()), list.c_str());
 }
 
 void InstallIfRequested(Module* module) {

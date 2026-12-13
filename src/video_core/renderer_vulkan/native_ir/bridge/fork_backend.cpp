@@ -35,6 +35,8 @@ constexpr u32 DbOffExtent = 0x30;
 /// The PRX's CB block is 0x40 bytes: the 15 CB_COLOR* registers in hardware order (C: +0 base,
 /// +0x10 CB_COLOR_INFO, which is AmdGpu::ColorBuffer's layout) then w | h << 16 at +0x3c (C).
 constexpr u32 CbOffExtent = 0x3c;
+/// The encoder's per-heap descriptor page arrays (op 36 shadow = page + offset; run 17).
+constexpr u32 EncoderDescriptorPages = 0x958;
 static_assert(sizeof(AmdGpu::ColorBuffer) == CbOffExtent);
 static_assert(sizeof(AmdGpu::DepthBuffer) == DbOffDepthView);
 
@@ -103,9 +105,8 @@ void ForkBackend::Execute(IrTranslator& translator, u64 list_object) {
     scheduler.InvalidateBoundPipelines();
 }
 
-void ForkBackend::SetDescriptorPages(u32 heap, std::vector<u64> pages) {
-    ASSERT(heap < descriptor_pages.size());
-    descriptor_pages[heap] = std::move(pages);
+void ForkBackend::SetEncoder(u64 rc2_encoder) {
+    encoder = rc2_encoder;
 }
 
 // --- CommandTarget ---------------------------------------------------------------------------
@@ -289,10 +290,11 @@ ResourceRef ForkBackend::ResolveResource(u64 res, bool is_written) {
 }
 
 u64 ForkBackend::DescriptorPageAddress(u32 heap, u32 page) {
-    if (heap >= descriptor_pages.size() || page >= descriptor_pages[heap].size()) {
+    if (!encoder || heap > 1) {
         return 0;
     }
-    return descriptor_pages[heap][page];
+    const u64 pages = RdGuest<u64>(encoder, EncoderDescriptorPages + 8 * heap);
+    return pages ? RdGuest<u64>(pages, 8 * page) : 0;
 }
 
 // --- ImageStates -----------------------------------------------------------------------------

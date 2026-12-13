@@ -64,9 +64,8 @@ public:
     /// state trackers that the translator recorded behind their back.
     void Execute(IrTranslator& translator, u64 list_object);
 
-    /// Descriptor heap pages for op 36 (Stage 3 fills these when it creates the heaps; the PS4
-    /// kept them at encoder+0x958).
-    void SetDescriptorPages(u32 heap, std::vector<u64> pages);
+    /// The RC2 encoder whose descriptor page arrays (encoder+0x958) op 36 ranges index.
+    void SetEncoder(u64 rc2_encoder);
 
     // CommandTarget
     vk::CommandBuffer Cmd() override;
@@ -99,7 +98,7 @@ private:
     PipelineProvider& pipelines;
     BindingSink& bindings;
     std::unique_ptr<VideoCore::StreamBuffer> ring;
-    std::array<std::vector<u64>, 2> descriptor_pages;
+    u64 encoder = 0;
 };
 
 } // namespace Vulkan::NativeIr
