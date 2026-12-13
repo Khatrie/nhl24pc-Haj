@@ -27,11 +27,8 @@ namespace {
 /// 350 KB a frame, so 4 MB holds several frames in flight.
 constexpr u64 RingSize = 4_MB;
 
-/// Offsets inside the PRX's DB register block (0x34 bytes). +0x30 = w | h << 16 is C (spec
-/// 5.1). The rest is I: the block is assumed to hold the eight registers of AmdGpu::DepthBuffer
-/// (DB_Z_INFO .. DB_DEPTH_SLICE) first, then DB_DEPTH_VIEW and DB_HTILE_DATA_BASE.
-/// TODO(dump): log one DB block next to the DB_Z_INFO / DB_STENCIL_INFO values in run 7's
-/// BeginRenderPass emit log and fix these offsets if they differ.
+/// Offsets inside the PRX's DB register block (0x34 bytes, verified live against op 2's emit):
+/// DB_Z_INFO .. DB_DEPTH_SLICE, then DB_DEPTH_VIEW, DB_HTILE_DATA_BASE and w | h << 16 at +0x30.
 constexpr u32 DbOffDepthView = 0x20;
 constexpr u32 DbOffHtileBase = 0x24;
 constexpr u32 DbOffExtent = 0x30;

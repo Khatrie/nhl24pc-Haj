@@ -25,6 +25,6 @@ struct VerifyOutcome {
     std::string detail;
 };
 
-VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4);
+VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4, u64 encoder);
 
 } // namespace Vulkan::NativeIr

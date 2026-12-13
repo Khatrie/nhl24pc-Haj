@@ -146,6 +146,14 @@ public:
         }
     }
 
+    bool Failed() const {
+        return !text.empty();
+    }
+
+    void Note(std::string_view note) {
+        text += note;
+    }
+
     VerifyOutcome Outcome() {
         return {checked, checked && text.empty(), coverage, std::move(text)};
     }
@@ -370,6 +378,148 @@ void VerifyPipeline(const u8* r, const EmittedState& hw, Diff& diff) {
     check("cb_shader_mask", 0xa08f, ps.cb_shader_mask);
 }
 
+void VerifyBlock(const char* kind, u32 index, u64 block, u32 dword, u32 reg, const EmittedState& hw,
+                 Diff& diff) {
+    if (!hw.written[reg]) {
+        return;
+    }
+    const std::string name = fmt::format("{}{}+{:#x}/{:#x}", kind, index, dword * 4, reg);
+    diff.Int(name.c_str(), RdGuest<u32>(block, dword * 4), hw.regs.reg_array[reg]);
+}
+
+std::string DescribeDbWrites(std::span<const u32> pm4) {
+    std::string out;
+    for (size_t i = 0; i < pm4.size();) {
+        const u32 header = pm4[i];
+        const u32 count = ((header >> 16) & 0x3fff) + 1;
+        const u32 opcode = (header >> 8) & 0xff;
+        if ((header >> 30) == 3 && opcode == 0x69 && i + 1 < pm4.size()) {
+            const u32 reg = (pm4[i + 1] & 0xffff) + 0xa000;
+            for (u32 k = 0; k + 1 < count && i + 2 + k < pm4.size(); ++k) {
+                const u32 r = reg + k;
+                if (r == 0xa010 || r == 0xa005 || r == 0xa000 || r == 0xa001) {
+                    out += fmt::format("{:#x}={:#x} ", r, pm4[i + 2 + k]);
+                }
+            }
+        } else if ((header >> 30) == 3 && opcode != 0x69 && opcode != 0x76 && opcode != 0x79 &&
+                   opcode != 0x10) {
+            out += fmt::format("pkt{:#x} ", opcode);
+        }
+        i += (header >> 30) == 3 ? count + 1 : 1;
+    }
+    return out;
+}
+
+void VerifyBeginRenderPass(const u8* r, std::span<const u32> pm4, const EmittedState& hw,
+                           Diff& diff) {
+    const BeginRenderPassRec b = DecodeBeginRenderPass(r);
+    for (u32 i = 0; i < std::min<u32>(b.color_count, 8); ++i) {
+        if (!b.color[i]) {
+            continue;
+        }
+        for (u32 k = 0; k < 15; ++k) {
+            VerifyBlock("cb", i, b.color[i], k, 0xa318 + 15 * i + k, hw, diff);
+        }
+    }
+    if (b.depth) {
+        constexpr u32 TileSurfaceEnable = 1u << 29;
+        const bool htile_dropped = hw.written[0xa010] &&
+                                   !(hw.regs.reg_array[0xa010] & TileSurfaceEnable) &&
+                                   (RdGuest<u32>(b.depth, 0) & TileSurfaceEnable);
+        if (htile_dropped) {
+            diff.Int("db0 z_info without htile", RdGuest<u32>(b.depth, 0) & ~TileSurfaceEnable,
+                     hw.regs.reg_array[0xa010]);
+        } else {
+            VerifyBlock("db", 0, b.depth, 0, 0xa010, hw, diff);
+        }
+        for (u32 k = 1; k < 8; ++k) {
+            VerifyBlock("db", 0, b.depth, k, 0xa010 + k, hw, diff);
+        }
+        VerifyBlock("db", 0, b.depth, 8, 0xa002, hw, diff);
+        if (!htile_dropped) {
+            VerifyBlock("db", 0, b.depth, 9, 0xa005, hw, diff);
+        }
+        VerifyBlock("db", 0, b.depth, 10, 0xa001, hw, diff);
+        VerifyBlock("db", 0, b.depth, 11, 0xa003, hw, diff);
+    }
+    if (diff.Failed()) {
+        diff.Note(
+            fmt::format("ds_clear={:#x} rt0={:#x} db_block=", b.ds_clear_flags, b.rt_flags[0]));
+        for (u32 k = 0; b.depth && k < 13; ++k) {
+            diff.Note(fmt::format("{:08x} ", RdGuest<u32>(b.depth, k * 4)));
+        }
+        diff.Note(fmt::format("writes: {}", DescribeDbWrites(pm4)));
+    }
+}
+
+void VerifyVertexTable(const u8* r, u64 pipeline, const EmittedState& hw, Diff& diff) {
+    if (!pipeline) {
+        return;
+    }
+    const bool tessellated = RdGuest<u8>(pipeline, Rc2Pipeline::OffTessellation) != 0xff;
+    const u32 sgpr = RdGuest<u8>(pipeline, Rc2Pipeline::OffVertexTableSgpr);
+    const u32 reg = (tessellated ? 0x2d4c : 0x2c4c) + sgpr;
+    if (!hw.written[reg] || !hw.written[reg + 1]) {
+        return;
+    }
+    const u64 table = hw.regs.reg_array[reg] | (u64{hw.regs.reg_array[reg + 1]} << 32);
+    std::array<VertexSharp, MaxVertexAttributes> sharps{};
+    const u32 count = BuildVertexTable(r, pipeline, sharps);
+    for (u32 i = 0; i < count; ++i) {
+        for (u32 k = 0; k < 4; ++k) {
+            const std::string name = fmt::format("v#{}.{}", i, k);
+            diff.Int(name.c_str(), sharps[i][k], RdGuest<u32>(table, 16 * i + 4 * k));
+        }
+    }
+}
+
+void VerifyResourceMeta(std::span<const u32> pm4, u64 pipeline, const u64* shadow, Diff& diff) {
+    ResourceMetaProgram p{};
+    if (!pipeline || !DecodeResourceMeta(pipeline, p) || p.desc_copies || p.fixed_descs ||
+        p.total_dwords > 0x400 || p.template_dwords == 0) {
+        return;
+    }
+    std::vector<bool> patched(p.template_dwords);
+    for (u32 i = 0; i < p.range_patches; ++i) {
+        const u32 a = RdGuest<u8>(p.RangePatches(), i);
+        patched[a] = patched[a + 1] = true;
+    }
+    for (u32 i = 0; i < p.table_patches; ++i) {
+        const u32 b = RdGuest<u8>(p.TablePatches(), i);
+        patched[b] = patched[b + 1] = true;
+    }
+    size_t at = pm4.size();
+    for (size_t i = 0; i + p.total_dwords <= pm4.size() && at == pm4.size(); ++i) {
+        bool same = true;
+        for (u32 k = 0; k < p.template_dwords && same; ++k) {
+            same = patched[k] || pm4[i + k] == RdGuest<u32>(p.Template(), 4 * k);
+        }
+        if (same) {
+            at = i;
+        }
+    }
+    if (at == pm4.size()) {
+        diff.Note("resource meta template not found; ");
+        return;
+    }
+    std::vector<u32> block(p.total_dwords);
+    const u64 table = reinterpret_cast<u64>(pm4.data() + at + p.template_dwords);
+    ApplyResourceMeta(p, shadow, block.data(), table);
+    for (u32 k = 0; k < p.template_dwords; ++k) {
+        if (patched[k]) {
+            const std::string name = fmt::format("ud[{}]", k);
+            diff.Int(name.c_str(), block[k], pm4[at + k]);
+        }
+    }
+    for (u32 i = 0; i < p.cb_sharps; ++i) {
+        const u32 off = p.template_dwords + RdGuest<u16>(p.CbSharps(), 4 * i);
+        for (u32 k = 0; k < 4; ++k) {
+            const std::string name = fmt::format("cb{}.{}", i, k);
+            diff.Int(name.c_str(), block[off + k], pm4[at + off + k]);
+        }
+    }
+}
+
 void VerifyIndexType(bool index32, const EmittedState& hw, Diff& diff) {
     if (hw.index_type) {
         diff.Int("index32", index32, *hw.index_type == 1);
@@ -378,7 +528,9 @@ void VerifyIndexType(bool index32, const EmittedState& hw, Diff& diff) {
 
 } // Anonymous namespace
 
-VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4) {
+VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4, u64 encoder) {
+    const u64 pipeline = encoder ? RdGuest<u64>(encoder, 0xb28) : 0;
+    const u64* shadow = encoder ? reinterpret_cast<const u64*>(encoder + 0xa28) : nullptr;
     if (record.size() < 3) {
         return {};
     }
@@ -395,9 +547,11 @@ VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4)
     switch (static_cast<Op>(r[0])) {
     case Op::DrawInstanced:
         VerifyDraw(DecodeDrawInstanced(r), *state, diff);
+        VerifyResourceMeta(pm4, pipeline, shadow, diff);
         break;
     case Op::DrawIndexedInstanced:
         VerifyDraw(DecodeDrawIndexedInstanced(r), *state, diff);
+        VerifyResourceMeta(pm4, pipeline, shadow, diff);
         break;
     case Op::StencilRef:
         VerifyStencilRef(r, *state, diff);
@@ -417,8 +571,15 @@ VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4)
     case Op::BlendState:
         VerifyBlend(r, size, *state, diff);
         break;
+    case Op::BeginRenderPass:
+        VerifyBeginRenderPass(r, pm4, *state, diff);
+        break;
     case Op::Pipeline:
         VerifyPipeline(r, *state, diff);
+        break;
+    case Op::VertexBufferViews:
+    case Op::VertexBufferViewDescs:
+        VerifyVertexTable(r, pipeline, *state, diff);
         break;
     case Op::IndexBufferView:
         VerifyIndexType(DecodeIndexBufferView(r).is_32bit, *state, diff);

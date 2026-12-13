@@ -545,7 +545,8 @@ void FlushEmit(u64 encoder) {
     const u8 op = static_cast<u8>(emit.id);
     const auto outcome = Vulkan::NativeIr::VerifyRecord(
         {reinterpret_cast<const u8*>(emit.record), record_size},
-        {reinterpret_cast<const u32*>(emit.cursor), (cursor - emit.cursor) / 4});
+        {reinterpret_cast<const u32*>(emit.cursor), (cursor - emit.cursor) / 4},
+        Readable(encoder + 0xa28, 0x108) ? encoder : 0);
     Opcode& o = opcodes[op];
     if (outcome.checked) {
         o.verified.fetch_add(1, std::memory_order_relaxed);

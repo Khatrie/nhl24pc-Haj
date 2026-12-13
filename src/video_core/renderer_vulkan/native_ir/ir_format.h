@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -331,6 +332,80 @@ inline u64 DecodeVertexBufferTable(const u8* r) noexcept {
     return obj ? RdGuest<u64>(obj, 0x48) : 0;
 }
 
+/// The vertex fetch table RC2 builds for ops 29 and 30 (handlers 0x64af0, 0x64be0): one V# per
+/// attribute of the bound pipeline's vertex layout (pipeline+0x208: u64 attribute array of
+/// 32-byte entries, u64 count), combined with the pipeline's slot table at +0x68 (12-byte
+/// entries: u32 stream, u32 byte offset, u32 word3 bits).
+constexpr u32 MaxVertexAttributes = 32;
+using VertexSharp = std::array<u32, 4>;
+
+/// Word 3 source bits by DXGI format (table at PRX 0x71b94, index format - 1).
+constexpr std::array<u32, 99> VertexFormatWords = {
+    0xfac70e, 0xfac70e, 0xfac40e, 0xfac50e, 0x3ac70d, 0x3ac70d, 0x1ac40d, 0x1ac50d, 0xfac70c,
+    0xfac70c, 0xfac00c, 0xfac40c, 0xfac10c, 0xfac50c, 0x22c70b, 0x22c70b, 0x2c40b,  0x2c50b,
+    0x0,      0x0,      0x0,      0x0,      0x0,      0xfac009, 0xfac409, 0x3ac706, 0x0,
+    0xfac00a, 0xfac90a, 0xfac40a, 0xfac10a, 0xfac50a, 0x22c705, 0x22c705, 0x22c005, 0x2c405,
+    0x22c105, 0x2c505,  0x204704, 0x204704, 0x204704, 0x4404,   0x4504,   0x0,      0x0,
+    0x0,      0x0,      0x0,      0x22c003, 0x2c403,  0x22c103, 0x2c503,  0x204702, 0x204702,
+    0x204002, 0x204002, 0x4402,   0x204102, 0x4502,   0x0,      0x204001, 0x4401,   0x204101,
+    0x4501,   0x800001, 0x20403b, 0x3ac722, 0x0,      0x0,      0x0,      0xfac023, 0xfac923,
+    0x0,      0xfac024, 0xfac924, 0x0,      0xfac025, 0xfac925, 0x0,      0x204026, 0x204126,
+    0x0,      0x22c027, 0x22c127, 0x32e010, 0xf2e011, 0xf2e00a, 0x32e00a, 0x0,      0x0,
+    0xf2e90a, 0xf2e00a, 0x32e90a, 0x3ac028, 0x3ac028, 0x3ac128, 0x0,      0xfac029, 0xfac929,
+};
+
+inline VertexSharp MakeVertexSharp(u64 address, u32 stride, u32 num_records, u32 format) noexcept {
+    u32 swizzle_bits = 0;
+    if (!(format & 0x800)) {
+        const u32 c = format & 0xff;
+        if (c - 1 <= 0xd) {
+            const u32 bits = (c & 0xf) << 15;
+            if ((format & 0xf00) == 0x700 || (c & 0xfe) != 6) {
+                swizzle_bits = bits;
+            }
+        }
+    }
+    return {static_cast<u32>(address),
+            static_cast<u32>((address >> 32) & 0xfff) | ((stride << 16) & 0x3fff0000), num_records,
+            ((format >> 12) & 0xfff) | ((format << 4) & 0x7000) | swizzle_bits | 0x20000000};
+}
+
+inline u32 BuildVertexTable(const u8* r, u64 pipeline,
+                            std::array<VertexSharp, MaxVertexAttributes>& out) noexcept {
+    const u64 attributes = RdGuest<u64>(pipeline, 0x208);
+    const u32 count = std::min<u32>(RdGuest<u32>(pipeline, 0x210), MaxVertexAttributes);
+    const u64 slots = RdGuest<u64>(pipeline, 0x68);
+    for (u32 i = 0; i < count; ++i) {
+        const u64 slot = slots + 12 * i;
+        const u32 offset = RdGuest<u32>(slot, 4);
+        const u32 word = RdGuest<u32>(slot, 8);
+        if (r[0] == static_cast<u8>(Op::VertexBufferViews)) {
+            const u64 view = Rd<u64>(r, 4 + 8 * RdGuest<u32>(slot, 0));
+            const u64 q0 = RdGuest<u64>(view, 0) + offset;
+            const u64 q1 = RdGuest<u64>(view, 8) | (u64{word} << 32);
+            out[i] = {static_cast<u32>(q0), static_cast<u32>(q0 >> 32), static_cast<u32>(q1),
+                      static_cast<u32>(q1 >> 32)};
+            continue;
+        }
+        const u64 attribute = attributes + 32 * i;
+        const u32 desc = 4 + VbDescStride * RdGuest<u32>(attribute, 0x10);
+        const u64 resource = Rd<u64>(r, desc);
+        u64 address = Rd<u64>(r, desc + 8);
+        const u32 size = Rd<u32>(r, desc + 0x10);
+        const u32 stride = Rd<u32>(r, desc + 0x14);
+        if (resource) {
+            address += RdGuest<u64>(resource, 0x108);
+        }
+        const u8 dxgi = RdGuest<u8>(attribute, 0xc);
+        const u32 format = dxgi - 1u < VertexFormatWords.size() ? VertexFormatWords[dxgi - 1] : 0;
+        VertexSharp v = MakeVertexSharp(address, stride, stride ? size / stride : 0, format);
+        v[0] += offset;
+        v[3] |= word;
+        out[i] = v;
+    }
+    return count;
+}
+
 /// Ops 35-40 (STAGE3_LAYOUTS_v2 section 2, C): +3 count, +4 first range, +5 u64 values.
 struct BindRangesRec {
     u8 count;
@@ -492,6 +567,87 @@ inline UpdateSubresourceRec DecodeUpdateSubresource(const u8* r) noexcept {
 /// is 0, string at +0x27 for kind 1.
 constexpr u32 MarkerTimestampOffset = 0xf;
 constexpr u32 MarkerStringOffset = 0x27;
+
+/// The pipeline's ApplyResourceMeta program (pipeline+0x60 .. +0x68, run 6: 64 of 64 parse).
+/// Per draw it yields the user-SGPR packets of every stage and the flattened table behind them.
+struct ResourceMetaProgram {
+    u64 base = 0;
+    u32 template_dwords = 0;
+    u32 range_patches = 0;
+    u32 table_patches = 0;
+    u32 cb_sharps = 0;
+    u32 desc_copies = 0;
+    u32 fixed_descs = 0;
+    u32 total_dwords = 0;
+    u32 table_bytes = 0;
+
+    u64 Template() const {
+        return base + 0xc;
+    }
+    u64 RangePatches() const {
+        return Template() + 4 * template_dwords;
+    }
+    u64 TablePatches() const {
+        return RangePatches() + range_patches;
+    }
+    u64 CbSharps() const {
+        return TablePatches() + table_patches;
+    }
+};
+
+inline bool DecodeResourceMeta(u64 pipeline, ResourceMetaProgram& p) noexcept {
+    p.base = RdGuest<u64>(pipeline, 0x60);
+    if (!p.base) {
+        return false;
+    }
+    p.template_dwords = RdGuest<u8>(p.base, 0);
+    p.range_patches = RdGuest<u8>(p.base, 1);
+    p.table_patches = RdGuest<u8>(p.base, 2);
+    p.cb_sharps = RdGuest<u8>(p.base, 3);
+    p.desc_copies = RdGuest<u8>(p.base, 4);
+    p.fixed_descs = RdGuest<u8>(p.base, 5);
+    p.total_dwords = RdGuest<u16>(p.base, 8);
+    p.table_bytes = RdGuest<u16>(p.base, 0xa);
+    return p.total_dwords >= p.template_dwords;
+}
+
+/// Constant buffer V# from an op 35 range value (0x50500).
+inline std::array<u32, 4> MakeConstantSharp(u64 range) noexcept {
+    const u64 address = range & 0xfffffffffff0ull;
+    const u32 size = static_cast<u32>(range >> 46) & ~3u;
+    return {static_cast<u32>(address), static_cast<u32>(address >> 32) | (16u << 16), size,
+            0x20077fac};
+}
+
+/// Writes the patched template and the table into `block` (total_dwords long). `table_address`
+/// is where block[template_dwords] will live for the GPU.
+inline void ApplyResourceMeta(const ResourceMetaProgram& p, const u64* shadow, u32* block,
+                              u64 table_address) noexcept {
+    for (u32 i = 0; i < p.total_dwords; ++i) {
+        block[i] = i < p.template_dwords ? RdGuest<u32>(p.Template(), 4 * i) : 0;
+    }
+    const auto patch = [&](u32 dword, u64 value) { std::memcpy(block + dword, &value, 8); };
+    const auto read = [&](u32 dword) {
+        u64 value;
+        std::memcpy(&value, block + dword, 8);
+        return value;
+    };
+    for (u32 i = 0; i < p.range_patches; ++i) {
+        const u32 a = RdGuest<u8>(p.RangePatches(), i);
+        const u64 q = read(a);
+        patch(a, shadow[q & 0xff] + (q >> 8));
+    }
+    for (u32 i = 0; i < p.table_patches; ++i) {
+        const u32 b = RdGuest<u8>(p.TablePatches(), i);
+        patch(b, read(b) + table_address);
+    }
+    for (u32 i = 0; i < p.cb_sharps; ++i) {
+        const u16 off = RdGuest<u16>(p.CbSharps(), 4 * i);
+        const u8 range = RdGuest<u8>(p.CbSharps(), 4 * i + 2);
+        const auto sharp = MakeConstantSharp(shadow[range]);
+        std::memcpy(block + p.template_dwords + off, sharp.data(), sizeof(sharp));
+    }
+}
 
 /// Op 34: +4 u64 Pipeline* (C).
 inline u64 DecodePipeline(const u8* r) noexcept {
