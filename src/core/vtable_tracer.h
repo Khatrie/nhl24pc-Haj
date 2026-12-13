@@ -16,6 +16,6 @@ namespace Core::VtableTracer {
 void InstallIfRequested(Module* module);
 
 bool IsActive();
-void NoteGnmSubmit(const char* function, u64 return_address);
+void NoteGnmCall(const char* function, u64 return_address);
 
 } // namespace Core::VtableTracer

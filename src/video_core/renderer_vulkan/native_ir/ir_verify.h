@@ -9,9 +9,19 @@
 
 namespace Vulkan::NativeIr {
 
+enum class Coverage : u32 {
+    Stencil = 1 << 0,
+    BackFaceStencil = 1 << 1,
+    DepthBias = 1 << 2,
+    IndependentBlend = 1 << 3,
+    SeparateAlpha = 1 << 4,
+};
+constexpr u32 CoverageBits = 5;
+
 struct VerifyOutcome {
     bool checked{};
     bool matched{};
+    u32 coverage{};
     std::string detail;
 };
 

@@ -11,6 +11,8 @@
 
 #include "video_core/amdgpu/regs.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/native_ir/ir_format.h"
+#include "video_core/renderer_vulkan/native_ir/ir_tables.h"
 #include "video_core/renderer_vulkan/native_ir/ir_verify.h"
 
 namespace Vulkan::NativeIr {
@@ -116,6 +118,11 @@ struct EmittedState {
 class Diff {
 public:
     bool checked{};
+    u32 coverage{};
+
+    void Cover(Coverage bit) {
+        coverage |= static_cast<u32>(bit);
+    }
 
     void Int(const char* name, s64 rec, s64 hw) {
         checked = true;
@@ -140,65 +147,12 @@ public:
     }
 
     VerifyOutcome Outcome() {
-        return {checked, checked && text.empty(), std::move(text)};
+        return {checked, checked && text.empty(), coverage, std::move(text)};
     }
 
 private:
     std::string text;
 };
-
-class Record {
-public:
-    explicit Record(std::span<const u8> bytes_) : bytes{bytes_} {}
-
-    template <typename T>
-    T At(size_t offset) const {
-        T value{};
-        if (offset + sizeof(T) <= bytes.size()) {
-            std::memcpy(&value, bytes.data() + offset, sizeof(T));
-        }
-        return value;
-    }
-
-    size_t Size() const {
-        return bytes.size();
-    }
-
-private:
-    std::span<const u8> bytes;
-};
-
-vk::BlendFactor RecordBlendFactor(u32 factor, bool alpha) {
-    static constexpr std::array<vk::BlendFactor, 17> Factors{
-        vk::BlendFactor::eZero,
-        vk::BlendFactor::eOne,
-        vk::BlendFactor::eSrcColor,
-        vk::BlendFactor::eOneMinusSrcColor,
-        vk::BlendFactor::eSrcAlpha,
-        vk::BlendFactor::eOneMinusSrcAlpha,
-        vk::BlendFactor::eDstColor,
-        vk::BlendFactor::eOneMinusDstColor,
-        vk::BlendFactor::eDstAlpha,
-        vk::BlendFactor::eOneMinusDstAlpha,
-        vk::BlendFactor::eSrcAlphaSaturate,
-        vk::BlendFactor::eConstantColor,
-        vk::BlendFactor::eOneMinusConstantColor,
-        vk::BlendFactor::eSrc1Color,
-        vk::BlendFactor::eOneMinusSrc1Color,
-        vk::BlendFactor::eSrc1Alpha,
-        vk::BlendFactor::eOneMinusSrc1Alpha,
-    };
-    if (factor >= Factors.size()) {
-        return vk::BlendFactor::eOne;
-    }
-    if (alpha && factor == 11) {
-        return vk::BlendFactor::eConstantAlpha;
-    }
-    if (alpha && factor == 12) {
-        return vk::BlendFactor::eOneMinusConstantAlpha;
-    }
-    return Factors[factor];
-}
 
 vk::BlendFactor HardwareBlendFactor(AmdGpu::BlendControl::BlendFactor factor, bool alpha) {
     const vk::BlendFactor result = LtoV::BlendFactor(factor);
@@ -211,188 +165,175 @@ vk::BlendFactor HardwareBlendFactor(AmdGpu::BlendControl::BlendFactor factor, bo
     return result;
 }
 
-void VerifyStencilRef(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyStencilRef(const u8* r, const EmittedState& hw, Diff& diff) {
     if (hw.Has(&hw.regs.stencil_ref_front)) {
-        diff.Int("ref_front", rec.At<u8>(3), hw.regs.stencil_ref_front.stencil_test_val);
+        diff.Int("ref_front", r[3], hw.regs.stencil_ref_front.stencil_test_val);
     }
     if (hw.Has(&hw.regs.stencil_ref_back)) {
-        diff.Int("ref_back", rec.At<u8>(3), hw.regs.stencil_ref_back.stencil_test_val);
+        diff.Int("ref_back", r[3], hw.regs.stencil_ref_back.stencil_test_val);
     }
 }
 
-void VerifyViewport(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyViewport(const u8* r, const EmittedState& hw, Diff& diff) {
     const auto& vp = hw.regs.viewports[0];
     if (!hw.Has(&vp.xscale) || !hw.Has(&vp.zoffset)) {
         return;
     }
-    const float x = rec.At<float>(3);
-    const float y = rec.At<float>(7);
-    const float w = rec.At<float>(0xb);
-    const float h = rec.At<float>(0xf);
-    diff.Float("x", x, vp.xoffset - vp.xscale);
-    diff.Float("y", y + h, vp.yoffset + vp.yscale - 2.0f * vp.yscale);
-    diff.Float("width", w, 2.0f * vp.xscale);
-    diff.Float("height", -h, 2.0f * vp.yscale);
-    diff.Float("min_depth", rec.At<float>(0x13), vp.zoffset);
-    diff.Float("max_depth", rec.At<float>(0x17), vp.zoffset + vp.zscale);
+    const ViewportRec v = DecodeViewport(r);
+    diff.Float("x", v.x, vp.xoffset - vp.xscale);
+    diff.Float("y", v.y + v.h, vp.yoffset - vp.yscale);
+    diff.Float("width", v.w, 2.0f * vp.xscale);
+    diff.Float("height", -v.h, 2.0f * vp.yscale);
+    diff.Float("min_depth", v.min_z, vp.zoffset);
+    diff.Float("max_depth", v.max_z, vp.zoffset + vp.zscale);
     if (hw.Has(&hw.regs.viewport_depths[0])) {
-        diff.Float("zmin", rec.At<float>(0x13), hw.regs.viewport_depths[0].zmin);
-        diff.Float("zmax", rec.At<float>(0x17), hw.regs.viewport_depths[0].zmax);
+        diff.Float("zmin", v.min_z, hw.regs.viewport_depths[0].zmin);
+        diff.Float("zmax", v.max_z, hw.regs.viewport_depths[0].zmax);
     }
 }
 
-void VerifyScissor(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyScissor(const u8* r, const EmittedState& hw, Diff& diff) {
     const auto& sc = hw.regs.window_scissor;
     if (!hw.Has(&sc)) {
         return;
     }
+    const ScissorRec s = DecodeScissor(r);
     const auto clamp = [](s32 v) { return std::clamp(v, 0, 0x4000); };
-    diff.Int("left", clamp(rec.At<s32>(3)), sc.top_left_x);
-    diff.Int("top", clamp(rec.At<s32>(7)), sc.top_left_y);
-    diff.Int("right", clamp(rec.At<s32>(0xb)), sc.bottom_right_x);
-    diff.Int("bottom", clamp(rec.At<s32>(0xf)), sc.bottom_right_y);
+    diff.Int("left", clamp(s.left), sc.top_left_x);
+    diff.Int("top", clamp(s.top), sc.top_left_y);
+    diff.Int("right", clamp(s.right), sc.bottom_right_x);
+    diff.Int("bottom", clamp(s.bottom), sc.bottom_right_y);
 }
 
-void VerifyRasterizer(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyRasterizer(const u8* r, const EmittedState& hw, Diff& diff) {
     const auto& pc = hw.regs.polygon_control;
     if (!hw.Has(&pc)) {
         return;
     }
-    const float slope = rec.At<float>(3);
-    const s16 bias = rec.At<s16>(7);
-    const u8 flags = rec.At<u8>(0xa);
-    const u32 cull_bits = (flags >> 1) & 3;
-    const vk::CullModeFlags cull = cull_bits == 0   ? vk::CullModeFlagBits::eNone
-                                   : cull_bits == 1 ? vk::CullModeFlagBits::eFront
-                                                    : vk::CullModeFlagBits::eBack;
-    diff.Enum("polygon_mode", (flags & 1) ? vk::PolygonMode::eLine : vk::PolygonMode::eFill,
+    const RasterizerRec rs = DecodeRasterizer(r);
+    diff.Enum("polygon_mode", (rs.flags & 1) ? vk::PolygonMode::eLine : vk::PolygonMode::eFill,
               LtoV::PolygonMode(pc.PolyMode()));
-    diff.Enum("cull_mode", cull, LtoV::CullMode(pc.CullingMode()));
+    diff.Enum("cull_mode", MapCull(rs.flags), LtoV::CullMode(pc.CullingMode()));
     diff.Enum("front_face",
-              (flags & 8) ? vk::FrontFace::eCounterClockwise : vk::FrontFace::eClockwise,
+              (rs.flags & 8) ? vk::FrontFace::eCounterClockwise : vk::FrontFace::eClockwise,
               LtoV::FrontFace(pc.front_face));
     if (hw.Has(&hw.regs.clipper_control)) {
-        diff.Int("depth_clamp", (flags & 0x10) == 0, !hw.regs.clipper_control.ZclipEnable());
+        diff.Int("depth_clamp", (rs.flags & 0x10) == 0, !hw.regs.clipper_control.ZclipEnable());
     }
-    diff.Int("depth_bias_enable", bias != 0 || slope != 0.0f, pc.NeedsBias());
+    diff.Int("depth_bias_enable", rs.depth_bias != 0 || rs.slope_scale != 0.0f, pc.NeedsBias());
     if (hw.Has(&hw.regs.poly_offset.front_offset)) {
-        diff.Float("depth_bias", static_cast<float>(bias), hw.regs.poly_offset.front_offset);
-        diff.Float("depth_bias_slope", slope * 16.0f, hw.regs.poly_offset.front_scale);
+        diff.Cover(Coverage::DepthBias);
+        diff.Float("depth_bias", static_cast<float>(rs.depth_bias),
+                   hw.regs.poly_offset.front_offset);
+        diff.Float("depth_bias_slope", rs.slope_scale * 16.0f, hw.regs.poly_offset.front_scale);
     }
 }
 
-struct RecordStencilFace {
-    vk::StencilOp fail;
-    vk::StencilOp depth_fail;
-    vk::StencilOp pass;
-    vk::CompareOp compare;
-};
-
-RecordStencilFace DecodeFace(u16 face) {
-    return {static_cast<vk::StencilOp>(face & 7), static_cast<vk::StencilOp>((face >> 3) & 7),
-            static_cast<vk::StencilOp>((face >> 8) & 7),
-            static_cast<vk::CompareOp>((face >> 11) & 7)};
-}
-
-void VerifyDepthStencil(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyDepthStencil(const u8* r, const EmittedState& hw, Diff& diff) {
     const auto& dc = hw.regs.depth_control;
     if (!hw.Has(&dc)) {
         return;
     }
-    const u8 flags = rec.At<u8>(3);
-    const bool depth_test = flags & 1;
-    const bool stencil_test = flags & 4;
+    const DepthStencilRec ds = DecodeDepthStencil(r);
+    const bool depth_test = ds.flags & 1;
+    const bool stencil_test = ds.flags & 4;
     diff.Int("depth_test", depth_test, dc.depth_enable);
-    diff.Int("depth_write", (flags & 2) != 0, dc.depth_write_enable);
+    diff.Int("depth_write", (ds.flags & 2) != 0, dc.depth_write_enable);
     if (depth_test) {
-        diff.Enum("depth_compare", static_cast<vk::CompareOp>((flags >> 3) & 7),
-                  LtoV::CompareOp(dc.depth_func));
+        diff.Enum("depth_compare", MapCompare(ds.flags >> 3), LtoV::CompareOp(dc.depth_func));
     }
     diff.Int("stencil_test", stencil_test, dc.stencil_enable);
     if (!stencil_test || !dc.stencil_enable) {
         return;
     }
-    const auto front = DecodeFace(rec.At<u16>(6));
-    const auto back = DecodeFace(rec.At<u16>(8));
-    diff.Enum("front_compare", front.compare, LtoV::CompareOp(dc.stencil_ref_func));
-    diff.Enum("back_compare", back.compare,
+    diff.Cover(Coverage::Stencil);
+    diff.Enum("front_compare", MapCompare(ds.front >> 11), LtoV::CompareOp(dc.stencil_ref_func));
+    diff.Enum("back_compare", MapCompare(ds.back >> 11),
               LtoV::CompareOp(dc.backface_enable ? dc.stencil_bf_func : dc.stencil_ref_func));
     if (hw.Has(&hw.regs.stencil_control)) {
         const auto& sc = hw.regs.stencil_control;
-        diff.Enum("front_fail", front.fail, LtoV::StencilOp(sc.stencil_fail_front));
-        diff.Enum("front_depth_fail", front.depth_fail, LtoV::StencilOp(sc.stencil_zfail_front));
-        diff.Enum("front_pass", front.pass, LtoV::StencilOp(sc.stencil_zpass_front));
+        diff.Enum("front_fail", MapStencilOp(ds.front), LtoV::StencilOp(sc.stencil_fail_front));
+        diff.Enum("front_depth_fail", MapStencilOp(ds.front >> 3),
+                  LtoV::StencilOp(sc.stencil_zfail_front));
+        diff.Enum("front_pass", MapStencilOp(ds.front >> 8),
+                  LtoV::StencilOp(sc.stencil_zpass_front));
         if (dc.backface_enable) {
-            diff.Enum("back_fail", back.fail, LtoV::StencilOp(sc.stencil_fail_back));
-            diff.Enum("back_depth_fail", back.depth_fail, LtoV::StencilOp(sc.stencil_zfail_back));
-            diff.Enum("back_pass", back.pass, LtoV::StencilOp(sc.stencil_zpass_back));
+            diff.Cover(Coverage::BackFaceStencil);
+            diff.Enum("back_fail", MapStencilOp(ds.back), LtoV::StencilOp(sc.stencil_fail_back));
+            diff.Enum("back_depth_fail", MapStencilOp(ds.back >> 3),
+                      LtoV::StencilOp(sc.stencil_zfail_back));
+            diff.Enum("back_pass", MapStencilOp(ds.back >> 8),
+                      LtoV::StencilOp(sc.stencil_zpass_back));
         }
     }
     if (hw.Has(&hw.regs.stencil_ref_front)) {
-        diff.Int("read_mask", rec.At<u8>(4), hw.regs.stencil_ref_front.stencil_mask);
-        diff.Int("write_mask", rec.At<u8>(5), hw.regs.stencil_ref_front.stencil_write_mask);
+        diff.Int("read_mask", ds.read_mask, hw.regs.stencil_ref_front.stencil_mask);
+        diff.Int("write_mask", ds.write_mask, hw.regs.stencil_ref_front.stencil_write_mask);
     }
 }
 
-void VerifyBlend(const Record& rec, const EmittedState& hw, Diff& diff) {
-    if (rec.Size() < 9) {
+void VerifyBlend(const u8* r, u16 size, const EmittedState& hw, Diff& diff) {
+    const u32 count = BlendEntryCount(size);
+    if (count == 0) {
         return;
     }
-    const bool independent = rec.At<u8>(3) & 0x40;
-    const u32 count = static_cast<u32>((rec.Size() - 4) / 5);
+    const bool independent = r[3] & BlendIndependentFlag;
+    if (independent) {
+        diff.Cover(Coverage::IndependentBlend);
+    }
     for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
         const u32 entry_index = independent ? i : 0;
         if (entry_index >= count) {
             break;
         }
-        const u32 entry = rec.At<u32>(4 + 5 * entry_index);
-        const u8 mask = rec.At<u8>(8 + 5 * entry_index);
+        const BlendEntryRec entry = DecodeBlendEntry(r, entry_index);
+        const u32 bits = entry.bits;
         const auto& bc = hw.regs.blend_control[i];
         const std::string prefix = fmt::format("rt{}_", i);
         if (hw.Has(&bc)) {
-            const bool enable = entry & 1;
+            const bool enable = bits & 1;
             diff.Int((prefix + "enable").c_str(), enable, bc.enable);
             if (enable && bc.enable) {
-                diff.Enum((prefix + "src_color").c_str(),
-                          RecordBlendFactor((entry >> 1) & 0x1f, false),
+                diff.Enum((prefix + "src_color").c_str(), MapBlendFactor((bits >> 1) & 0x1f, false),
                           HardwareBlendFactor(bc.color_src_factor, false));
-                diff.Enum((prefix + "dst_color").c_str(),
-                          RecordBlendFactor((entry >> 8) & 0x1f, false),
+                diff.Enum((prefix + "dst_color").c_str(), MapBlendFactor((bits >> 8) & 0x1f, false),
                           HardwareBlendFactor(bc.color_dst_factor, false));
-                diff.Enum((prefix + "color_op").c_str(),
-                          static_cast<vk::BlendOp>((entry >> 13) & 7),
+                diff.Enum((prefix + "color_op").c_str(), MapBlendOp((bits >> 13) & 7),
                           LtoV::BlendOp(bc.color_func));
                 if (bc.separate_alpha_blend) {
+                    diff.Cover(Coverage::SeparateAlpha);
                     diff.Enum((prefix + "src_alpha").c_str(),
-                              RecordBlendFactor((entry >> 16) & 0x1f, true),
+                              MapBlendFactor((bits >> 16) & 0x1f, true),
                               HardwareBlendFactor(bc.alpha_src_factor, true));
                     diff.Enum((prefix + "dst_alpha").c_str(),
-                              RecordBlendFactor((entry >> 24) & 0x1f, true),
+                              MapBlendFactor((bits >> 24) & 0x1f, true),
                               HardwareBlendFactor(bc.alpha_dst_factor, true));
-                    diff.Enum((prefix + "alpha_op").c_str(),
-                              static_cast<vk::BlendOp>((entry >> 29) & 7),
+                    diff.Enum((prefix + "alpha_op").c_str(), MapBlendOp((bits >> 29) & 7),
                               LtoV::BlendOp(bc.alpha_func));
                 }
             }
         }
         if (hw.Has(&hw.regs.color_target_mask)) {
-            const u32 hw_mask = (hw.regs.color_target_mask.raw >> (4 * i)) & 0xf;
+            const u32 hw_mask = hw.regs.color_target_mask.GetMask(i);
             if (hw_mask != 0) {
-                diff.Int((prefix + "write_mask").c_str(), mask & 0xf, hw_mask);
+                diff.Int((prefix + "write_mask").c_str(), entry.write_mask & 0xf, hw_mask);
             }
         }
     }
 }
 
-void VerifyDraw(const Record& rec, const EmittedState& hw, Diff& diff) {
+void VerifyDraw(const DrawRec& draw, const EmittedState& hw, Diff& diff) {
     if (hw.Has(&hw.regs.primitive_type)) {
-        diff.Int("primitive", rec.At<u8>(3), static_cast<s64>(hw.regs.primitive_type));
+        vk::PrimitiveTopology topology{};
+        diff.Int("primitive_mapped", MapPrimitive(draw.prim, topology), true);
+        diff.Enum("topology", topology,
+                  LtoV::PrimitiveType(static_cast<AmdGpu::PrimitiveType>(hw.regs.primitive_type)));
     }
     if (hw.draw_count) {
-        diff.Int("count", rec.At<u32>(4), *hw.draw_count);
+        diff.Int("count", draw.count, *hw.draw_count);
     }
     if (hw.num_instances) {
-        diff.Int("instances", rec.At<u32>(8), *hw.num_instances);
+        diff.Int("instances", draw.instance_count, *hw.num_instances);
     }
 }
 
@@ -408,39 +349,46 @@ VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4)
     if (record.size() < 3) {
         return {};
     }
+    const u8* r = record.data();
+    const u16 size = Rd<u16>(r, 1);
+    if (size != record.size() ||
+        (r[0] < NumOps && FixedRecordSize[r[0]] != 0 && FixedRecordSize[r[0]] != size)) {
+        return {};
+    }
     thread_local auto state = std::make_unique<EmittedState>();
     state->Reset();
     state->Parse(pm4);
-    const Record rec{record};
     Diff diff;
-    switch (record[0]) {
-    case 4:
-    case 6:
-        VerifyDraw(rec, *state, diff);
+    switch (static_cast<Op>(r[0])) {
+    case Op::DrawInstanced:
+        VerifyDraw(DecodeDrawInstanced(r), *state, diff);
         break;
-    case 22:
-        VerifyStencilRef(rec, *state, diff);
+    case Op::DrawIndexedInstanced:
+        VerifyDraw(DecodeDrawIndexedInstanced(r), *state, diff);
         break;
-    case 23:
-        VerifyViewport(rec, *state, diff);
+    case Op::StencilRef:
+        VerifyStencilRef(r, *state, diff);
         break;
-    case 24:
-        VerifyScissor(rec, *state, diff);
+    case Op::Viewports:
+        VerifyViewport(r, *state, diff);
         break;
-    case 25:
-        VerifyRasterizer(rec, *state, diff);
+    case Op::Scissors:
+        VerifyScissor(r, *state, diff);
         break;
-    case 26:
-        VerifyDepthStencil(rec, *state, diff);
+    case Op::RasterizerState:
+        VerifyRasterizer(r, *state, diff);
         break;
-    case 27:
-        VerifyBlend(rec, *state, diff);
+    case Op::DepthStencilState:
+        VerifyDepthStencil(r, *state, diff);
         break;
-    case 32:
-        VerifyIndexType(rec.At<u8>(3) & 1, *state, diff);
+    case Op::BlendState:
+        VerifyBlend(r, size, *state, diff);
         break;
-    case 33:
-        VerifyIndexType(rec.At<u32>(0x17) != 2, *state, diff);
+    case Op::IndexBufferView:
+        VerifyIndexType(DecodeIndexBufferView(r).is_32bit, *state, diff);
+        break;
+    case Op::IndexBufferViewDesc:
+        VerifyIndexType(DecodeIndexBufferViewDesc(r).format != 2, *state, diff);
         break;
     default:
         break;

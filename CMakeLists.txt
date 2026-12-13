@@ -1179,6 +1179,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/buffer_cache/region_definitions.h
                src/video_core/buffer_cache/region_manager.h
                src/video_core/renderer_vulkan/liverpool_to_vk.cpp
+               src/video_core/renderer_vulkan/native_ir/ir_format.h
+               src/video_core/renderer_vulkan/native_ir/ir_tables.h
                src/video_core/renderer_vulkan/native_ir/ir_verify.cpp
                src/video_core/renderer_vulkan/native_ir/ir_verify.h
                src/video_core/renderer_vulkan/liverpool_to_vk.h

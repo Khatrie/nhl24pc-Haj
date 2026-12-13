@@ -301,6 +301,8 @@ int PS4_SYSV_ABI sceGnmDestroyWorkloadStream() {
 }
 
 void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
+    Core::VtableTracer::NoteGnmCall("DingDong",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "vqid {}, offset_dw {}", gnm_vqid, next_offs_dw);
 
@@ -385,6 +387,8 @@ int PS4_SYSV_ABI sceGnmDisableMipStatsReport() {
 
 s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 threads_y,
                                       u32 threads_z, u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DispatchDirect",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 9) && ((s32)(threads_x | threads_y | threads_z) > -1)) {
@@ -401,6 +405,8 @@ s32 PS4_SYSV_ABI sceGnmDispatchDirect(u32* cmdbuf, u32 size, u32 threads_x, u32 
 }
 
 s32 PS4_SYSV_ABI sceGnmDispatchIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DispatchIndirect",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 7)) {
@@ -417,6 +423,8 @@ s32 PS4_SYSV_ABI sceGnmDispatchIndirect(u32* cmdbuf, u32 size, u32 data_offset, 
 }
 
 s32 PS4_SYSV_ABI sceGnmDispatchIndirectOnMec(u32* cmdbuf, u32 size, VAddr args, u32 modifier) {
+    Core::VtableTracer::NoteGnmCall("DispatchIndirectOnMec",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     if (cmdbuf != nullptr && size == 8 && args != 0 && ((args & 3u) == 0)) {
         cmdbuf[0] = 0xc0021602 | (modifier & 1u);
         *(VAddr*)(&cmdbuf[1]) = args;
@@ -464,6 +472,8 @@ u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
 
 s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr_t index_addr,
                                  u32 flags, u32 type) {
+    Core::VtableTracer::NoteGnmCall("DrawIndex",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 10) && (index_addr != 0) && (index_addr & 1) == 0 &&
@@ -484,6 +494,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
 }
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DrawIndexAuto",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 7) &&
@@ -500,6 +512,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
 s32 PS4_SYSV_ABI sceGnmDrawIndexIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 shader_stage,
                                          u32 vertex_sgpr_offset, u32 instance_sgpr_offset,
                                          u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DrawIndexIndirect",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 9) && (shader_stage < ShaderStages::Max) &&
@@ -597,6 +611,8 @@ int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced() {
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, u32 index_count,
                                        u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DrawIndexOffset",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 9)) {
@@ -614,6 +630,8 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
 
 s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 shader_stage,
                                     u32 vertex_sgpr_offset, u32 instance_sgpr_offset, u32 flags) {
+    Core::VtableTracer::NoteGnmCall("DrawIndirect",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 9) && (shader_stage < ShaderStages::Max) &&
@@ -2420,8 +2438,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, u32* dcb_gpu_addrs
                                                    u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
                                                    u32* ccb_sizes_in_bytes, u32 vo_handle,
                                                    u32 buf_idx, u32 flip_mode, s64 flip_arg) {
-    Core::VtableTracer::NoteGnmSubmit("SubmitAndFlip",
-                                      reinterpret_cast<u64>(__builtin_return_address(0)));
+    Core::VtableTracer::NoteGnmCall("SubmitAndFlip",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     return sceGnmSubmitAndFlipCommandBuffersForWorkload(
         count, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes,
         vo_handle, buf_idx, flip_mode, flip_arg);
@@ -2431,8 +2449,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
-    Core::VtableTracer::NoteGnmSubmit("SubmitAndFlipForWorkload",
-                                      reinterpret_cast<u64>(__builtin_return_address(0)));
+    Core::VtableTracer::NoteGnmCall("SubmitAndFlipForWorkload",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
 
     if (count != 0) {
         if (!dcb_gpu_addrs) {
@@ -2491,8 +2509,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
                                                        u32* ccb_sizes_in_bytes) {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
-    Core::VtableTracer::NoteGnmSubmit("SubmitForWorkload",
-                                      reinterpret_cast<u64>(__builtin_return_address(0)));
+    Core::VtableTracer::NoteGnmCall("SubmitForWorkload",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
 
     if (!dcb_gpu_addrs || !dcb_sizes_in_bytes) {
         LOG_ERROR(Lib_GnmDriver, "dcbGpuAddrs and dcbSizesInBytes must not be NULL");
@@ -2526,8 +2544,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
 s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[],
                                             u32* dcb_sizes_in_bytes, const u32* ccb_gpu_addrs[],
                                             u32* ccb_sizes_in_bytes) {
-    Core::VtableTracer::NoteGnmSubmit("Submit",
-                                      reinterpret_cast<u64>(__builtin_return_address(0)));
+    Core::VtableTracer::NoteGnmCall("Submit",
+                                    reinterpret_cast<u64>(__builtin_return_address(0)));
     return sceGnmSubmitCommandBuffersForWorkload(count, count, dcb_gpu_addrs, dcb_sizes_in_bytes,
                                                  ccb_gpu_addrs, ccb_sizes_in_bytes);
 }

@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
 #include <xbyak/xbyak.h>
 #include <xxhash.h>
 
@@ -124,6 +125,7 @@ struct Opcode {
     std::array<std::atomic<u64>, 256> byte3{};
     std::atomic<u64> verified{};
     std::atomic<u64> mismatched{};
+    std::array<std::atomic<u64>, Vulkan::NativeIr::CoverageBits> covered{};
 };
 
 std::vector<std::unique_ptr<Slot>> slots;
@@ -239,11 +241,17 @@ void WriteSummary() {
         std::fprintf(
             f,
             "%s{\"op\":%zu,\"count\":%llu,\"max_per_frame\":%llu,\"min_size\":%u,\"max_size\":%u,"
-            "\"verified\":%llu,\"mismatched\":%llu,\"byte3\":{",
+            "\"verified\":%llu,\"mismatched\":%llu,\"covered\":[%llu,%llu,%llu,%llu,%llu],"
+            "\"byte3\":{",
             first ? "" : ",\n", op, static_cast<unsigned long long>(count),
             static_cast<unsigned long long>(o.max_per_frame), o.min_size, o.max_size,
             static_cast<unsigned long long>(o.verified.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(o.mismatched.load(std::memory_order_relaxed)));
+            static_cast<unsigned long long>(o.mismatched.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.covered[0].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.covered[1].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.covered[2].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.covered[3].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(o.covered[4].load(std::memory_order_relaxed)));
         bool first_value = true;
         for (u32 v = 0; v < o.byte3.size(); ++v) {
             const u64 n = o.byte3[v].load(std::memory_order_relaxed);
@@ -541,6 +549,11 @@ void FlushEmit(u64 encoder) {
     Opcode& o = opcodes[op];
     if (outcome.checked) {
         o.verified.fetch_add(1, std::memory_order_relaxed);
+        for (u32 bit = 0; bit < o.covered.size(); ++bit) {
+            if (outcome.coverage & (1u << bit)) {
+                o.covered[bit].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
     const bool mismatch = outcome.checked && !outcome.matched;
     const bool log_mismatch = mismatch && o.mismatched.fetch_add(1, std::memory_order_relaxed) <
@@ -724,12 +737,17 @@ bool IsActive() {
     return active.load(std::memory_order_relaxed);
 }
 
-void NoteGnmSubmit(const char* function, u64 return_address) {
+void NoteGnmCall(const char* function, u64 return_address) {
     if (!IsActive()) {
         return;
     }
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    auto* m = linker->FindByAddress(return_address);
+    const std::string caller =
+        m ? fmt::format("{}+{:#x}", m->name, return_address - m->GetBaseAddress())
+          : fmt::format("{:#x}", return_address);
     std::scoped_lock lock{out_mutex};
-    ++gnm_submits[std::string(function) + "@" + Origin(return_address)];
+    ++gnm_submits[fmt::format("{}@{}", function, caller)];
 }
 
 void InstallIfRequested(Module* module) {
