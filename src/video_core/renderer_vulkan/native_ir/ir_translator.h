@@ -38,6 +38,17 @@ struct TranslateStats {
     u64 stubs_hit = 0;
 };
 
+/// A command list's record runs, copied when the game executes the list so the translator can
+/// run it later on the GPU thread after the game has recycled the list memory.
+struct ListSnapshot {
+    std::vector<u8> bytes;    ///< every run, each ending with its End record
+    std::vector<u32> runs;    ///< start offset of each run in `bytes`
+    u64 encoder = 0;          ///< the RC2 encoder the list was executed on
+};
+
+/// Copies the record runs of a list (chunk chain at [list+0xb8]). False when a run is malformed.
+bool SnapshotList(u64 list_object, ListSnapshot& out);
+
 class IrTranslator {
 public:
     explicit IrTranslator(const Backend& backend);
@@ -45,6 +56,9 @@ public:
     /// Translates the command list object an execute call receives. Its chunk chain starts at
     /// [list+0xb8] (C for called lists, 0x647f0; I that submitted lists use the same field).
     void TranslateList(u64 list_object);
+
+    /// Translates a list copied by SnapshotList.
+    void TranslateSnapshot(const ListSnapshot& snapshot);
 
     /// Translates a chain of nodes {u8* records +0, next +0x10}. Each node's records run until
     /// End (op 1), as in 0x33310; the u32 at +8 (chunk size in 3.6) is not read there, so it is

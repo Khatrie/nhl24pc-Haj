@@ -9,3 +9,7 @@ One question per line. Answers can go under each line or in a reply file.
   - ANSWERED live (run 17, 5,370 checks, 0 mismatches): yes, exactly that formula. No need to look.
 - Q5: Op 31 (VertexBufferTable, never seen live): [obj+0x48] is the prebuilt V# table; how many V#s does the handler copy (the pipeline's slot count at +0x210?) and does it patch offsets/word3 like op 29?
 - Q6: Encoder state the eboot reads back after slot 8 (anything besides the DCB cursor), so a native path that skips the handlers doesn't break it.
+
+- Q1 follow-up (local, run 18): slot 91 confirmed on Job0..Job5 threads (70 sampled calls). The native switch now starts a new list snapshot whenever the encoder's DCB cursor moved between two handlers (fn_33000 defaults, eboot packets), so the NOP lands in stream order inside the context DCB.
+- Q7: In the slot-91 path, which of the 55 handlers can call the DCB grow/callback (new chunk) mid-record, and does any handler read back PM4 it wrote earlier in the same list (e.g. patching op 34's NOP from a later record)? The switch rewinds the cursor after every handler, so any later write through a saved pointer would land on the next list's packets.
+- Q8: Do ops 0 and 1 (Nop/End) write any PM4 in the slot-91 path? Ops other than 0/1 are captured.

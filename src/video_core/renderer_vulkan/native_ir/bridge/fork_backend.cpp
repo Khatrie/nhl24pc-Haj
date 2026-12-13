@@ -95,10 +95,12 @@ Backend ForkBackend::Get() noexcept {
     };
 }
 
-void ForkBackend::Execute(IrTranslator& translator, u64 list_object) {
+void ForkBackend::Execute(IrTranslator& translator, const ListSnapshot& snapshot) {
     Scheduler& scheduler = rasterizer.GetScheduler();
     rasterizer.GetRuntime().FlushBarriers();
-    translator.TranslateList(list_object);
+    SetEncoder(snapshot.encoder);
+    translator.TranslateSnapshot(snapshot);
+    translator.FinishSubmit();
     // The translator set dynamic state and bound pipelines directly; the fork's caches of both
     // are stale now.
     scheduler.GetDynamicState().Invalidate();
@@ -367,6 +369,19 @@ bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs
 
 void ForkPipelines::Record(vk::CommandBuffer, const GraphicsPipelineInfo& info) {
     rasterizer.RecordNativeBinds(static_cast<const GraphicsPipeline*>(info.backend));
+}
+
+
+// --- NativeIrRunner --------------------------------------------------------------------------
+
+NativeIrRunner::NativeIrRunner(const Instance& instance, Rasterizer& rasterizer)
+    : pipelines{rasterizer}, backend{instance, rasterizer, pipelines, pipelines},
+      translator{backend.Get()} {}
+
+NativeIrRunner::~NativeIrRunner() = default;
+
+void NativeIrRunner::Execute(const ListSnapshot& snapshot) {
+    backend.Execute(translator, snapshot);
 }
 
 } // namespace Vulkan::NativeIr

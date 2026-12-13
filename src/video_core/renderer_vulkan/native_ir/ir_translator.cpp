@@ -81,6 +81,47 @@ void IrTranslator::TranslateList(u64 list_object) {
     TranslateChunks(RdGuest<u64>(list_object, ListFirstNode));
 }
 
+bool SnapshotList(u64 list_object, ListSnapshot& out) {
+    out.bytes.clear();
+    out.runs.clear();
+    if (!list_object) {
+        return true;
+    }
+    for (u64 node = RdGuest<u64>(list_object, ListFirstNode); node != 0;
+         node = RdGuest<u64>(node, ChunkView::OffNext)) {
+        const u64 records = RdGuest<u64>(node, ChunkView::OffBegin);
+        if (!records) {
+            continue;
+        }
+        const u8* begin = reinterpret_cast<const u8*>(records);
+        const u8* rec = begin;
+        for (u64 n = 0;; ++n) {
+            if (n == MaxRecordsPerNode) {
+                return false;
+            }
+            const u8 op = rec[0];
+            const u16 size = op == static_cast<u8>(Op::End) ? 3 : RecSize(rec);
+            if (op >= NumOps || size < 3) {
+                return false;
+            }
+            rec += size;
+            if (op == static_cast<u8>(Op::End)) {
+                break;
+            }
+        }
+        out.runs.push_back(static_cast<u32>(out.bytes.size()));
+        out.bytes.insert(out.bytes.end(), begin, rec);
+    }
+    return true;
+}
+
+void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
+    InvalidateRecorded();
+    for (const u32 run : snapshot.runs) {
+        TranslateRecords(snapshot.bytes.data() + run);
+    }
+}
+
 void IrTranslator::TranslateChunks(u64 first_chunk) {
     for (u64 node = first_chunk; node != 0; node = RdGuest<u64>(node, ChunkView::OffNext)) {
         const u64 records = RdGuest<u64>(node, ChunkView::OffBegin);

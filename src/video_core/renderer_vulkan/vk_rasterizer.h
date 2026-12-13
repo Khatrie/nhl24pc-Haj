@@ -42,6 +42,10 @@ class Runtime;
 namespace HostPasses {
 class DlssPass;
 }
+namespace NativeIr {
+struct ListSnapshot;
+class NativeIrRunner;
+} // namespace NativeIr
 
 class Rasterizer {
 public:
@@ -118,6 +122,9 @@ public:
     bool PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
     /// Records the vertex inputs and descriptors PrepareNativeDraw resolved.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
+    /// Runs a command list snapshot through the native IR translator, in order with the draws
+    /// queued before it.
+    void ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot);
 
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
@@ -599,6 +606,7 @@ private:
 
     DrawPacket draw_packet;
     DrawPacket native_packet;
+    std::unique_ptr<NativeIr::NativeIrRunner> native_ir;
     bool draw_packet_enabled{};
     bool draw_packet_ab{};
     bool draw_packet_verify{};

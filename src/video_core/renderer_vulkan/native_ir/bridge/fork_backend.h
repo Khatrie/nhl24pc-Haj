@@ -62,7 +62,7 @@ public:
 
     /// Translates one submitted command list on the GPU thread, then tells the fork's own
     /// state trackers that the translator recorded behind their back.
-    void Execute(IrTranslator& translator, u64 list_object);
+    void Execute(IrTranslator& translator, const ListSnapshot& snapshot);
 
     /// The RC2 encoder whose descriptor page arrays (encoder+0x958) op 36 ranges index.
     void SetEncoder(u64 rc2_encoder);
@@ -99,6 +99,21 @@ private:
     BindingSink& bindings;
     std::unique_ptr<VideoCore::StreamBuffer> ring;
     u64 encoder = 0;
+};
+
+/// The native IR path on the fork's renderer: one translator and its backend, run on the GPU
+/// thread for each list the game executes.
+class NativeIrRunner {
+public:
+    NativeIrRunner(const Instance& instance, Rasterizer& rasterizer);
+    ~NativeIrRunner();
+
+    void Execute(const ListSnapshot& snapshot);
+
+private:
+    ForkPipelines pipelines;
+    ForkBackend backend;
+    IrTranslator translator;
 };
 
 } // namespace Vulkan::NativeIr

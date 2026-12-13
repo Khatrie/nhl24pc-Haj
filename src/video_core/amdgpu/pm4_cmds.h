@@ -244,6 +244,7 @@ struct PM4CmdNop {
         DebugColorMarkerPush = 0x6875000eu, ///< Begin of GPU event scope with color
         PatchedFlip = 0x68750776u,          ///< Patched flip marker
         PatchedFlipEop = 0x68750775u,       ///< nhlport: patched flip that also raises GfxEop
+        NativeIrList = 0x68750900u,         ///< nhlport: a ListSnapshot* for the native IR path
         PrepareFlip = 0x68750777u,          ///< Flip marker
         PrepareFlipLabel = 0x68750778u,     ///< Flip marker with label address
         PrepareFlipInterrupt = 0x68750780u, ///< Flip marker with interrupt

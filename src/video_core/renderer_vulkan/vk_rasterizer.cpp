@@ -30,6 +30,7 @@
 #include <string>
 #include <unordered_set>
 #include "video_core/perf_counters.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -866,6 +867,19 @@ bool Rasterizer::PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGp
     BindVertexBuffers(native_packet);
     defer_binds = defer;
     return true;
+}
+
+void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot) {
+    RunOrdered([this, snapshot = std::move(snapshot)] {
+        if (!native_ir) {
+            if (!NativeIr::ForkBackend::DeviceSupported(instance)) {
+                LOG_CRITICAL(Render_Vulkan, "native IR: device lacks the dynamic state it needs");
+                return;
+            }
+            native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
+        }
+        native_ir->Execute(*snapshot);
+    });
 }
 
 void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {

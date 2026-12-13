@@ -18,6 +18,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/native_ir/ir_translator.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include <algorithm>
 #include <chrono>
@@ -469,6 +470,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 case PM4CmdNop::PayloadType::DebugMarkerPop: {
                     if (guest_markers_enabled) {
                         rasterizer->ScopeMarkerEnd(true);
+                    }
+                    break;
+                }
+                case PM4CmdNop::PayloadType::NativeIrList: {
+                    if (nop->header.count.Value() >= 2) {
+                        const u64 snapshot =
+                            nop->data_block[1] | (u64{nop->data_block[2]} << 32);
+                        rasterizer->ExecuteNativeIr(
+                            std::unique_ptr<Vulkan::NativeIr::ListSnapshot>(
+                                reinterpret_cast<Vulkan::NativeIr::ListSnapshot*>(snapshot)));
                     }
                     break;
                 }
