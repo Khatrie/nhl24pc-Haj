@@ -251,6 +251,39 @@ struct Rc2Pipeline {
     static constexpr u32 OffGdsSlot = 0x126;     // 0xff = no GDS counters
 };
 
+/// The VS and PS register blocks of an RC2 graphics pipeline, in Gnm stage-register order.
+struct Rc2VsRegs {
+    u32 pgm_lo;
+    u32 pgm_hi;
+    u32 rsrc1;
+    u32 rsrc2;
+    u32 vs_out_config;
+    u32 pos_format;
+    u32 vs_out_cntl;
+};
+struct Rc2PsRegs {
+    u32 pgm_lo;
+    u32 pgm_hi;
+    u32 rsrc1;
+    u32 rsrc2;
+    u32 z_format;
+    u32 col_format;
+    u32 input_ena;
+    u32 input_addr;
+    u32 in_control;
+    u32 baryc_cntl;
+    u32 db_shader_control;
+    u32 cb_shader_mask;
+};
+constexpr u32 Rc2PipelineVsRegs = 0xa8;
+constexpr u32 Rc2PipelinePsRegs = 0xe0;
+inline Rc2VsRegs DecodePipelineVs(u64 pipeline) noexcept {
+    return RdGuest<Rc2VsRegs>(pipeline, Rc2PipelineVsRegs);
+}
+inline Rc2PsRegs DecodePipelinePs(u64 pipeline) noexcept {
+    return RdGuest<Rc2PsRegs>(pipeline, Rc2PipelinePsRegs);
+}
+
 /// One vertex stream as the IR describes it, before address translation.
 struct VertexStreamRec {
     u64 address;

@@ -337,6 +337,39 @@ void VerifyDraw(const DrawRec& draw, const EmittedState& hw, Diff& diff) {
     }
 }
 
+void VerifyPipeline(const u8* r, const EmittedState& hw, Diff& diff) {
+    const u64 pipeline = DecodePipeline(r);
+    if (pipeline == 0 || RdGuest<u8>(pipeline, Rc2Pipeline::OffType) == 3) {
+        return;
+    }
+    const auto check = [&](const char* name, u32 index, u32 value) {
+        if (hw.written[index]) {
+            diff.Int(name, value, hw.regs.reg_array[index]);
+        }
+    };
+    const Rc2VsRegs vs = DecodePipelineVs(pipeline);
+    check("vs_pgm_lo", 0x2c48, vs.pgm_lo);
+    check("vs_pgm_hi", 0x2c49, vs.pgm_hi);
+    check("vs_rsrc1", 0x2c4a, vs.rsrc1);
+    check("vs_rsrc2", 0x2c4b, vs.rsrc2);
+    check("vs_out_config", 0xa1b1, vs.vs_out_config);
+    check("pos_format", 0xa1c3, vs.pos_format);
+    check("vs_out_cntl", 0xa207, vs.vs_out_cntl);
+    const Rc2PsRegs ps = DecodePipelinePs(pipeline);
+    check("ps_pgm_lo", 0x2c08, ps.pgm_lo);
+    check("ps_pgm_hi", 0x2c09, ps.pgm_hi);
+    check("ps_rsrc1", 0x2c0a, ps.rsrc1);
+    check("ps_rsrc2", 0x2c0b, ps.rsrc2);
+    check("z_format", 0xa1c4, ps.z_format);
+    check("col_format", 0xa1c5, ps.col_format);
+    check("input_ena", 0xa1b3, ps.input_ena);
+    check("input_addr", 0xa1b4, ps.input_addr);
+    check("in_control", 0xa1b6, ps.in_control);
+    check("baryc_cntl", 0xa1b8, ps.baryc_cntl);
+    check("db_shader_control", 0xa203, ps.db_shader_control);
+    check("cb_shader_mask", 0xa08f, ps.cb_shader_mask);
+}
+
 void VerifyIndexType(bool index32, const EmittedState& hw, Diff& diff) {
     if (hw.index_type) {
         diff.Int("index32", index32, *hw.index_type == 1);
@@ -383,6 +416,9 @@ VerifyOutcome VerifyRecord(std::span<const u8> record, std::span<const u32> pm4)
         break;
     case Op::BlendState:
         VerifyBlend(r, size, *state, diff);
+        break;
+    case Op::Pipeline:
+        VerifyPipeline(r, *state, diff);
         break;
     case Op::IndexBufferView:
         VerifyIndexType(DecodeIndexBufferView(r).is_32bit, *state, diff);
