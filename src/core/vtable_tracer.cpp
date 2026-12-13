@@ -50,9 +50,9 @@ constexpr u64 ResourceBuilderVtable = 0x2017a8;
 constexpr u64 ShaderVtable = 0x2020f8;
 constexpr u64 ShaderBaseVtable = 0x200d40;
 constexpr u32 FrameSlot = 8;
-constexpr u64 IrDispatcher = 0x2f640;
-constexpr u64 IrDispatcherSize = 0x25;
-constexpr std::array<u8, 8> IrDispatcherPrologue{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10};
+constexpr u64 GraphicsEncoderVtable = 0x201398;
+constexpr u64 ComputeEncoderVtable = 0x2013d0;
+constexpr u32 EncoderHandlers = 55;
 struct KnownVtable {
     u64 offset;
     u32 slots;
@@ -117,6 +117,11 @@ std::vector<std::unique_ptr<Slot>> slots;
 std::array<Opcode, OpcodeCount> opcodes;
 std::unique_ptr<Xbyak::CodeGenerator> code;
 u64 post_thunk{};
+std::unique_ptr<Xbyak::CodeGenerator> encoder_code;
+std::set<u64> patched_encoders;
+std::map<std::pair<u64, u64>, u64> handler_thunks;
+u64 exec_begin{};
+u64 exec_end{};
 u64 module_base{};
 u64 module_end{};
 u64 calls_logged_per_slot{64};
@@ -346,6 +351,8 @@ void DumpShaderLocked(u64 obj) {
         static_cast<unsigned long long>(size), fresh ? "true" : "false", name);
 }
 
+void PatchEncoderLocked(u64 encoder, u64 kind);
+
 u64 PS4_SYSV_ABI PreHook(u64 slot_id, const SavedRegs* regs, u64* return_slot) {
     Slot& slot = *slots[slot_id];
     const u64 n = slot.calls.fetch_add(1, std::memory_order_relaxed);
@@ -353,13 +360,19 @@ u64 PS4_SYSV_ABI PreHook(u64 slot_id, const SavedRegs* regs, u64* return_slot) {
     const bool is_frame_end = slot.vtable_offset == QueueVtable && slot.index == FrameSlot;
     const bool track = slot.kind != SlotKind::Plain;
     const bool logged = track || n < calls_logged_per_slot || n % sample_every == 0;
-    if (!logged && !is_frame_end) {
+    const bool is_encoder =
+        slot.vtable_offset == GraphicsEncoderVtable || slot.vtable_offset == ComputeEncoderVtable;
+    if (!logged && !is_frame_end && !is_encoder) {
         return 0;
     }
     {
         std::scoped_lock lock{out_mutex};
         if (is_frame_end) {
             EndFrameLocked();
+        }
+        if (slot.vtable_offset == GraphicsEncoderVtable ||
+            slot.vtable_offset == ComputeEncoderVtable) {
+            PatchEncoderLocked(regs->rdi, slot.vtable_offset == ComputeEncoderVtable);
         }
         if (logged) {
             const u64 ret = *return_slot;
@@ -427,26 +440,28 @@ u64 PS4_SYSV_ABI PostHook(u64 rax, u64 return_slot) {
     return entry.return_address;
 }
 
-u64 PS4_SYSV_ABI IrHook(u64, const SavedRegs* regs, u64*) {
+u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
+    const u8 op = static_cast<u8>(id);
     const u64 record = regs->rsi;
-    const u8 op = *reinterpret_cast<const u8*>(record);
-    const u16 size = *reinterpret_cast<const u16*>(record + 1);
+    const bool has_record = Readable(record, 3) && *reinterpret_cast<const u8*>(record) == op;
+    const u16 size = has_record ? *reinterpret_cast<const u16*>(record + 1) : 0;
     Opcode& o = opcodes[op];
     const u64 n = o.count.fetch_add(1, std::memory_order_relaxed);
-    if (size < o.min_size || size > o.max_size) {
+    if (has_record && (size < o.min_size || size > o.max_size)) {
         std::scoped_lock lock{out_mutex};
         o.min_size = std::min<u32>(o.min_size, size);
         o.max_size = std::max<u32>(o.max_size, size);
     }
     if (n < RecordsLoggedPerOpcode) {
         std::scoped_lock lock{out_mutex};
-        std::fprintf(
-            out,
-            "{\"t\":%llu,\"frame\":%llu,\"k\":\"ir\",\"op\":%u,\"size\":%u,\"encoder\":\"%#"
-            "llx\",\"bytes\":\"%s\"}\n",
-            static_cast<unsigned long long>(Nanos()), static_cast<unsigned long long>(frame.load()),
-            op, size, static_cast<unsigned long long>(regs->rdi - 8),
-            Hex(record, std::min<u64>(size, 0x400)).c_str());
+        const u64 logged = has_record && Readable(record, size) ? std::min<u64>(size, 0x400) : 0;
+        std::fprintf(out,
+                     "{\"t\":%llu,\"frame\":%llu,\"k\":\"ir\",\"op\":%u,\"compute\":%s,\"size\":%u,"
+                     "\"encoder\":\"%#llx\",\"ret\":\"%#llx\",\"bytes\":\"%s\"}\n",
+                     static_cast<unsigned long long>(Nanos()),
+                     static_cast<unsigned long long>(frame.load()), op,
+                     (id >> 8) ? "true" : "false", size, static_cast<unsigned long long>(regs->rdi),
+                     static_cast<unsigned long long>(regs->rsi), Hex(record, logged).c_str());
     }
     return 0;
 }
@@ -541,26 +556,23 @@ SlotKind KindOf(u64 vtable, u32 index) {
     return SlotKind::Plain;
 }
 
-void HookIrDispatcher() {
-    const u64 addr = module_base + IrDispatcher;
-    if (std::memcmp(reinterpret_cast<const void*>(addr), IrDispatcherPrologue.data(),
-                    IrDispatcherPrologue.size()) != 0) {
-        LOG_ERROR(Loader, "vtable tracer: IR dispatcher prologue differs, not hooked");
+void PatchEncoderLocked(u64 encoder, u64 kind) {
+    if (!patched_encoders.insert(encoder).second || !Readable(encoder + 8, EncoderHandlers * 8)) {
         return;
     }
-    const u64 relocated = reinterpret_cast<u64>(code->getCurr());
-    code->db(reinterpret_cast<const u8*>(addr), IrDispatcherSize);
-    const u64 thunk = EmitHookThunk(*code, reinterpret_cast<u64>(&IrHook), 0, relocated);
-    if (!Reprotect(addr, IrDispatcherSize, true, true)) {
-        LOG_ERROR(Loader, "vtable tracer: cannot write IR dispatcher");
-        return;
+    u64* table = reinterpret_cast<u64*>(encoder + 8);
+    for (u32 op = 0; op < EncoderHandlers; ++op) {
+        const u64 original = table[op];
+        if (original < exec_begin || original >= exec_end) {
+            continue;
+        }
+        const u64 id = (kind << 8) | op;
+        auto [it, fresh] = handler_thunks.try_emplace({id, original}, 0);
+        if (fresh) {
+            it->second = EmitHookThunk(*encoder_code, reinterpret_cast<u64>(&IrHook), id, original);
+        }
+        table[op] = it->second;
     }
-    std::array<u8, 12> jump{0x48, 0xb8};
-    std::memcpy(jump.data() + 2, &thunk, sizeof(thunk));
-    jump[10] = 0xff;
-    jump[11] = 0xe0;
-    std::memcpy(reinterpret_cast<void*>(addr), jump.data(), jump.size());
-    Reprotect(addr, IrDispatcherSize, false, true);
 }
 
 } // namespace
@@ -587,8 +599,8 @@ void InstallIfRequested(Module* module) {
     }
     module_base = module->GetBaseAddress();
     module_end = module_base + module->aligned_base_size;
-    u64 exec_begin = ~u64{0};
-    u64 exec_end = 0;
+    exec_begin = ~u64{0};
+    exec_end = 0;
     for (const auto& phdr : module->elf.GetProgramHeader()) {
         if (phdr.p_memsz == 0) {
             continue;
@@ -655,7 +667,7 @@ void InstallIfRequested(Module* module) {
         std::fprintf(out, "{\"k\":\"vtable\",\"vt\":\"%#llx\",\"slots\":%u,\"fn\":[%s]}\n",
                      static_cast<unsigned long long>(offset), count, fns.c_str());
     }
-    HookIrDispatcher();
+    encoder_code = std::make_unique<Xbyak::CodeGenerator>(Common::AlignUp(u64{256 * 400}, 4096));
     std::fflush(out);
     code->setProtectModeRE();
     active = true;
