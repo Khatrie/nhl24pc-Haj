@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <xbyak/xbyak.h>
@@ -56,6 +57,9 @@ constexpr u32 EncoderHandlers = 55;
 constexpr u64 BoundPipelineOffset = 0xb28;
 constexpr u64 RangeMapOffset = 0x70;
 constexpr u64 ShadowRangesOffset = 0xa28;
+constexpr u64 DcbOffset = 0x900;
+constexpr u64 DcbCursorOffset = 0x10;
+constexpr u64 EmitsLoggedPerOpcode = 64;
 struct KnownVtable {
     u64 offset;
     u32 slots;
@@ -114,6 +118,7 @@ struct Opcode {
     u64 max_per_frame{};
     u32 min_size{~0u};
     u32 max_size{};
+    std::array<std::atomic<u64>, 256> byte3{};
 };
 
 std::vector<std::unique_ptr<Slot>> slots;
@@ -228,9 +233,20 @@ void WriteSummary() {
         }
         std::fprintf(
             f,
-            "%s{\"op\":%zu,\"count\":%llu,\"max_per_frame\":%llu,\"min_size\":%u,\"max_size\":%u}",
+            "%s{\"op\":%zu,\"count\":%llu,\"max_per_frame\":%llu,\"min_size\":%u,\"max_size\":%u,"
+            "\"byte3\":{",
             first ? "" : ",\n", op, static_cast<unsigned long long>(count),
             static_cast<unsigned long long>(o.max_per_frame), o.min_size, o.max_size);
+        bool first_value = true;
+        for (u32 v = 0; v < o.byte3.size(); ++v) {
+            const u64 n = o.byte3[v].load(std::memory_order_relaxed);
+            if (n != 0) {
+                std::fprintf(f, "%s\"%u\":%llu", first_value ? "" : ",", v,
+                             static_cast<unsigned long long>(n));
+                first_value = false;
+            }
+        }
+        std::fprintf(f, "}}");
         first = false;
     }
     std::fprintf(f, "],\n\"gnm\":{");
@@ -479,9 +495,51 @@ u64 PS4_SYSV_ABI PostHook(u64 rax, u64 return_slot) {
     return entry.return_address;
 }
 
+struct PendingEmit {
+    u64 encoder;
+    u64 id;
+    u64 record;
+    u64 cursor;
+};
+
+thread_local PendingEmit pending_emit{};
+
+u64 DcbCursor(u64 encoder) {
+    if (!Readable(encoder + DcbOffset, 8)) {
+        return 0;
+    }
+    const u64 dcb = *reinterpret_cast<const u64*>(encoder + DcbOffset);
+    return Readable(dcb + DcbCursorOffset, 8) ? *reinterpret_cast<const u64*>(dcb + DcbCursorOffset)
+                                              : 0;
+}
+
+void FlushEmit(u64 encoder) {
+    const PendingEmit emit = std::exchange(pending_emit, {});
+    if (emit.encoder != encoder || emit.cursor == 0) {
+        return;
+    }
+    const u64 cursor = DcbCursor(encoder);
+    if (cursor <= emit.cursor || cursor - emit.cursor > 0x1000 ||
+        !Readable(emit.cursor, cursor - emit.cursor)) {
+        return;
+    }
+    const u16 size =
+        Readable(emit.record, 3) ? *reinterpret_cast<const u16*>(emit.record + 1) : u16{0};
+    std::scoped_lock lock{out_mutex};
+    std::fprintf(
+        out,
+        "{\"t\":%llu,\"frame\":%llu,\"k\":\"emit\",\"op\":%u,\"compute\":%s,"
+        "\"record\":\"%s\",\"pm4\":\"%s\"}\n",
+        static_cast<unsigned long long>(Nanos()), static_cast<unsigned long long>(frame.load()),
+        static_cast<u8>(emit.id), (emit.id >> 8) ? "true" : "false",
+        Hex(emit.record, Readable(emit.record, size) ? std::min<u64>(size, 0x400) : 0).c_str(),
+        Hex(emit.cursor, cursor - emit.cursor).c_str());
+}
+
 u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
     const u8 op = static_cast<u8>(id);
     const u64 record = regs->rsi;
+    FlushEmit(regs->rdi);
     const bool has_record = Readable(record, 3) && *reinterpret_cast<const u8*>(record) == op;
     const u16 size = has_record ? *reinterpret_cast<const u16*>(record + 1) : 0;
     Opcode& o = opcodes[op];
@@ -491,7 +549,14 @@ u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
         o.min_size = std::min<u32>(o.min_size, size);
         o.max_size = std::max<u32>(o.max_size, size);
     }
-    if (n < RecordsLoggedPerOpcode || n % 100000 == 0) {
+    if (has_record && size > 3) {
+        o.byte3[*reinterpret_cast<const u8*>(record + 3)].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (n < EmitsLoggedPerOpcode || n % 50000 == 0) {
+        pending_emit = {regs->rdi, id, record, DcbCursor(regs->rdi)};
+    }
+    const bool dense = op == 2 || op == 41;
+    if (n < RecordsLoggedPerOpcode || n % (dense ? 100 : 100000) == 0) {
         std::scoped_lock lock{out_mutex};
         const u64 logged = has_record && Readable(record, size) ? std::min<u64>(size, 0x400) : 0;
         std::string map;
