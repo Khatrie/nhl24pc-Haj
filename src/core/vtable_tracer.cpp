@@ -55,6 +55,7 @@ constexpr u64 ComputeEncoderVtable = 0x2013d0;
 constexpr u32 EncoderHandlers = 55;
 constexpr u64 BoundPipelineOffset = 0xb28;
 constexpr u64 RangeMapOffset = 0x70;
+constexpr u64 ShadowRangesOffset = 0xa28;
 struct KnownVtable {
     u64 offset;
     u32 slots;
@@ -456,8 +457,16 @@ u64 PS4_SYSV_ABI PostHook(u64 rax, u64 return_slot) {
         static_cast<unsigned long long>(entry.self), static_cast<unsigned long long>(rax));
     if (slot.kind == SlotKind::Pipeline && pipelines_dumped < 64 && Readable(entry.args[3], 8)) {
         ++pipelines_dumped;
-        DumpBytesLocked("PipelineObject", *reinterpret_cast<const u64*>(entry.args[3]), 0x220,
-                        static_cast<int>(slot.index));
+        const u64 pipeline = *reinterpret_cast<const u64*>(entry.args[3]);
+        DumpBytesLocked("PipelineObject", pipeline, 0x220, static_cast<int>(slot.index));
+        if (Readable(pipeline + 0x60, 16)) {
+            const u64 program = *reinterpret_cast<const u64*>(pipeline + 0x60);
+            const u64 program_end = *reinterpret_cast<const u64*>(pipeline + 0x68);
+            if (program_end > program && program_end - program <= 0x1000) {
+                DumpBytesLocked("ApplyResourceMeta", program, program_end - program,
+                                static_cast<int>(slot.index));
+            }
+        }
     }
     if (slot.kind == SlotKind::Shader) {
         DumpShaderLocked(rax);
@@ -486,6 +495,9 @@ u64 PS4_SYSV_ABI IrHook(u64 id, const SavedRegs* regs, u64*) {
         std::scoped_lock lock{out_mutex};
         const u64 logged = has_record && Readable(record, size) ? std::min<u64>(size, 0x400) : 0;
         std::string map;
+        if ((op == 4 || op == 6) && Readable(regs->rdi + ShadowRangesOffset, 32 * 8)) {
+            map = Hex(regs->rdi + ShadowRangesOffset, 32 * 8);
+        }
         if (op >= 35 && op <= 40 && Readable(regs->rdi + BoundPipelineOffset, 8)) {
             const u64 pipeline = *reinterpret_cast<const u64*>(regs->rdi + BoundPipelineOffset);
             if (Readable(pipeline + RangeMapOffset, 0x20)) {
