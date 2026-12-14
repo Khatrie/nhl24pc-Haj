@@ -237,6 +237,13 @@ void Rasterizer::DeferOp(Common::UniqueFunction<void>&& op, VAddr write_addr, u6
     PublishBindItem();
 }
 
+void Rasterizer::DiscardBindItem(BindItem& item, std::source_location site) {
+    item.kind = BindItem::Kind::Op;
+    item.op = Common::UniqueFunction<void>{[] {}};
+    item.site = site;
+    PublishBindItem();
+}
+
 bool Rasterizer::ForwardDword(VAddr addr, u32& value, bool& from_pending) {
     std::array<u8, sizeof(u32)> bytes;
     std::memcpy(bytes.data(), std::bit_cast<const void*>(addr), bytes.size());
@@ -854,9 +861,12 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
     ResolveResources(pipeline, packet, liverpool->regs);
 }
 
-bool Rasterizer::PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
+void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
     bind_res = &resource_packet;
     ResolveResources(pipeline, resource_packet, regs);
+}
+
+bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
     if (!BindResources(pipeline)) {
         return false;
     }
@@ -870,8 +880,8 @@ bool Rasterizer::PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGp
 }
 
 void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot) {
-    // The translator looks pipelines up, which the command thread does too: run it there.
-    const auto execute = [&] {
+    auto execute = [this, list = std::move(snapshot),
+                    seed = NativeIr::CaptureSeed(liverpool->regs)] {
         if (!native_ir) {
             if (!NativeIr::ForkBackend::DeviceSupported(instance)) {
                 LOG_CRITICAL(Render_Vulkan, "native IR: device lacks the dynamic state it needs");
@@ -879,19 +889,18 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
             }
             native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
         }
-        native_ir->Execute(*snapshot, liverpool->regs);
+        native_ir->Execute(*list, seed);
     };
+    // The list runs with the caches, in order with the draws queued before it.
     if (OnBindPrepare()) {
-        // The bind thread is idle until this returns: this thread streams to the recorder in
-        // its place, and the bind thread takes the stream back with its next draw.
-        DrainBind(BindDrain::FastPath);
-        const Diag::BindScope scope;
-        scheduler.ResetStreamProducer();
-        execute();
-        scheduler.ResetStreamProducer();
+        DeferOp(std::move(execute), 0, 0);
     } else {
         execute();
     }
+}
+
+std::unique_lock<std::mutex> Rasterizer::LockPipelineLookup() {
+    return std::unique_lock{pipeline_lookup_mutex};
 }
 
 void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {
@@ -1135,20 +1144,26 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
             DrainBind(BindDrain::Read);
         }
+        // Acquired before the lookup lock: a full queue waits for the bind thread, which may
+        // need the lock to finish a native list.
+        auto& item = AcquireBindItem(BindItem::Kind::Draw);
+        auto lookup_lock = LockPipelineLookup();
         const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
         if (!pipeline) {
+            lookup_lock.unlock();
+            DiscardBindItem(item);
             if (timing) {
                 VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
-        auto& item = AcquireBindItem(BindItem::Kind::Draw);
         item.draw.pipeline = pipeline;
         item.draw.is_indexed = is_indexed;
         item.index_offset = index_offset;
         item.cs = liverpool->GetCsRegs();
         ResolveDrawPacket(liverpool->regs, index_offset, item.draw);
         ResolveResources(pipeline, item.res);
+        lookup_lock.unlock();
         SaveGuestReads(pipeline, item);
         PublishBindItem();
         if (timing) {
@@ -1230,14 +1245,17 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
             .vertex_sgpr_offset = vertex_sgpr_offset,
             .instance_sgpr_offset = instance_sgpr_offset,
         };
+        auto& item = AcquireBindItem(BindItem::Kind::DrawIndirect);
+        auto lookup_lock = LockPipelineLookup();
         const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
         if (!pipeline) {
+            lookup_lock.unlock();
+            DiscardBindItem(item);
             if (timing) {
                 VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
-        auto& item = AcquireBindItem(BindItem::Kind::DrawIndirect);
         item.draw.pipeline = pipeline;
         item.draw.is_indexed = is_indexed;
         item.address = arg_address;
@@ -1248,6 +1266,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         item.cs = liverpool->GetCsRegs();
         ResolveDrawPacket(liverpool->regs, 0, item.draw);
         ResolveResources(pipeline, item.res);
+        lookup_lock.unlock();
         SaveGuestReads(pipeline, item);
         PublishBindItem();
         if (timing) {
@@ -1322,17 +1341,21 @@ void Rasterizer::DispatchDirect() {
         if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
             DrainBind(BindDrain::Read);
         }
+        auto& item = AcquireBindItem(BindItem::Kind::Dispatch);
+        auto lookup_lock = LockPipelineLookup();
         const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
         if (!pipeline) {
+            lookup_lock.unlock();
+            DiscardBindItem(item);
             if (Diag::Enabled()) {
                 VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
-        auto& item = AcquireBindItem(BindItem::Kind::Dispatch);
         item.compute = pipeline;
         item.cs = liverpool->GetCsRegs();
         ResolveResources(pipeline, item.res);
+        lookup_lock.unlock();
         SaveGuestReads(pipeline, item);
         PublishBindItem();
         return;
@@ -1370,20 +1393,24 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         if (bind_read_strict && PendingWriteOverlaps(0, ~0ULL)) {
             DrainBind(BindDrain::Read);
         }
+        auto& item = AcquireBindItem(BindItem::Kind::DispatchIndirect);
+        auto lookup_lock = LockPipelineLookup();
         const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
         if (!pipeline) {
+            lookup_lock.unlock();
+            DiscardBindItem(item);
             if (Diag::Enabled()) {
                 VideoCore::Perf::draw_skip_pipeline.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
-        auto& item = AcquireBindItem(BindItem::Kind::DispatchIndirect);
         item.compute = pipeline;
         item.address = address;
         item.offset = offset;
         item.size = size;
         item.cs = liverpool->GetCsRegs();
         ResolveResources(pipeline, item.res);
+        lookup_lock.unlock();
         SaveGuestReads(pipeline, item);
         PublishBindItem();
         return;

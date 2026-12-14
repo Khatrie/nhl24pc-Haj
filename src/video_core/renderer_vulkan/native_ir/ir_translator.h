@@ -67,8 +67,8 @@ public:
     /// Translates a list copied by SnapshotList.
     void TranslateSnapshot(const ListSnapshot& snapshot);
     /// Seeds the registers the IR never sets from the command stream's live state.
-    void SeedRegs(const AmdGpu::Regs& live) {
-        native_regs.Seed(live);
+    void SeedRegs(std::span<const u32> seed) {
+        native_regs.Seed(seed);
     }
 
     /// Translates a chain of nodes {u8* records +0, next +0x10}. Each node's records run until

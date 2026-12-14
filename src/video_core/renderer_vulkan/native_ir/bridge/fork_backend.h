@@ -10,6 +10,8 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +43,7 @@ public:
 private:
     Rasterizer& rasterizer;
     std::unordered_map<const void*, GraphicsPipelineInfo> infos;
+    std::unique_lock<std::mutex> lookup_lock;
 };
 
 class ForkBackend final : public CommandTarget,
@@ -112,7 +115,7 @@ public:
     NativeIrRunner(const Instance& instance, Rasterizer& rasterizer);
     ~NativeIrRunner();
 
-    void Execute(const ListSnapshot& snapshot, const AmdGpu::Regs& live);
+    void Execute(const ListSnapshot& snapshot, std::span<const u32> seed);
 
 private:
     ForkPipelines pipelines;

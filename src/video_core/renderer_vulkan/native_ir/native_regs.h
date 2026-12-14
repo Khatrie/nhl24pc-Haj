@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <span>
 #include <vector>
@@ -15,6 +16,16 @@
 #include "video_core/renderer_vulkan/native_ir/ir_format.h"
 
 namespace Vulkan::NativeIr {
+
+/// The graphics register ranges a list starts from: SH, context and uconfig.
+inline constexpr std::array<std::pair<u32, u32>, 3> SeedRanges{{
+    {AmdGpu::Regs::ShRegWordOffset, AmdGpu::Regs::ShRegWordOffset + 0x400},
+    {AmdGpu::Regs::ContextRegWordOffset, AmdGpu::Regs::ContextRegWordOffset + 0x400},
+    {AmdGpu::Regs::UconfigRegWordOffset, AmdGpu::Regs::UconfigRegWordOffset + 0x400},
+}};
+
+/// Copies the SeedRanges of the command stream's registers where a list runs.
+std::vector<u32> CaptureSeed(const AmdGpu::Regs& live);
 
 class NativeRegs {
 public:
@@ -31,9 +42,9 @@ public:
     bool SetUserData(const u64* shadow);
     /// Points the pipeline's vertex table user SGPRs at `table` (host-visible V#s).
     void SetVertexTable(u64 table);
-    /// Takes every register the native path has not written from `live`, the command stream's
-    /// state where the list runs.
-    void Seed(const AmdGpu::Regs& live);
+    /// Takes every register the native path has not written from `seed`, the command stream's
+    /// state where the list runs (CaptureSeed).
+    void Seed(std::span<const u32> seed);
 
     const AmdGpu::Regs& Get() const noexcept {
         return *regs;

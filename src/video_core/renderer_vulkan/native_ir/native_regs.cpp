@@ -101,16 +101,21 @@ void NativeRegs::Write(u32 index, u32 value) {
     owned[index] = true;
 }
 
-void NativeRegs::Seed(const AmdGpu::Regs& live) {
-    constexpr std::pair<u32, u32> GraphicsRanges[] = {
-        {AmdGpu::Regs::ShRegWordOffset, AmdGpu::Regs::ShRegWordOffset + 0x400},
-        {AmdGpu::Regs::ContextRegWordOffset, AmdGpu::Regs::ContextRegWordOffset + 0x400},
-        {AmdGpu::Regs::UconfigRegWordOffset, AmdGpu::Regs::UconfigRegWordOffset + 0x400},
-    };
-    for (const auto [first, last] : GraphicsRanges) {
-        for (u32 i = first; i < last; ++i) {
+std::vector<u32> CaptureSeed(const AmdGpu::Regs& live) {
+    std::vector<u32> seed;
+    seed.reserve(SeedRanges.size() * 0x400);
+    for (const auto [first, last] : SeedRanges) {
+        seed.insert(seed.end(), live.reg_array.begin() + first, live.reg_array.begin() + last);
+    }
+    return seed;
+}
+
+void NativeRegs::Seed(std::span<const u32> seed) {
+    const u32* value = seed.data();
+    for (const auto [first, last] : SeedRanges) {
+        for (u32 i = first; i < last; ++i, ++value) {
             if (!owned[i]) {
-                regs->reg_array[i] = live.reg_array[i];
+                regs->reg_array[i] = *value;
             }
         }
     }

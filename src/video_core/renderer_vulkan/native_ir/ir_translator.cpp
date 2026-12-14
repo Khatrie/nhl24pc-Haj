@@ -721,7 +721,7 @@ void IrTranslator::Draw(const DrawRec& d, bool indexed) {
 
     // 1. Everything that may touch the caches (and end rendering) first. Shader permutations
     // depend on the user data, so it is built before the pipeline lookup.
-    if (!PrepareUserData() || !PreparePipeline() || (indexed && !PrepareIndexBuffer()) ||
+    if (!PrepareUserData() || (indexed && !PrepareIndexBuffer()) || !PreparePipeline() ||
         !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
         ++stats.draws_skipped;
         return;

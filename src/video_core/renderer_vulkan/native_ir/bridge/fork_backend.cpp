@@ -393,8 +393,14 @@ ForkPipelines::~ForkPipelines() = default;
 
 const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
                                                        const AmdGpu::Regs& regs) {
+    // Held until Prepare has resolved the draw's resources: a lookup on the command thread
+    // rewrites the shader infos those are resolved from.
+    if (!lookup_lock.owns_lock()) {
+        lookup_lock = rasterizer.LockPipelineLookup();
+    }
     const GraphicsPipeline* pipeline = rasterizer.GetPipelineCache().GetGraphicsPipeline(regs);
-    if (!pipeline) {
+    if (!pipeline || !pipeline->Handle()) {
+        lookup_lock.unlock();
         return nullptr;
     }
     const auto [it, is_new] = infos.try_emplace(pipeline);
@@ -409,7 +415,12 @@ const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
 }
 
 bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) {
-    return rasterizer.PrepareNativeDraw(static_cast<const GraphicsPipeline*>(info.backend), regs);
+    const auto* pipeline = static_cast<const GraphicsPipeline*>(info.backend);
+    rasterizer.ResolveNativeDraw(pipeline, regs);
+    if (lookup_lock.owns_lock()) {
+        lookup_lock.unlock();
+    }
+    return rasterizer.BindNativeDraw(pipeline, regs);
 }
 
 void ForkPipelines::Record(const GraphicsPipelineInfo& info) {
@@ -425,8 +436,8 @@ NativeIrRunner::NativeIrRunner(const Instance& instance, Rasterizer& rasterizer)
 
 NativeIrRunner::~NativeIrRunner() = default;
 
-void NativeIrRunner::Execute(const ListSnapshot& snapshot, const AmdGpu::Regs& live) {
-    translator.SeedRegs(live);
+void NativeIrRunner::Execute(const ListSnapshot& snapshot, std::span<const u32> seed) {
+    translator.SeedRegs(seed);
     const u64 draws_before = translator.Stats().draws;
     backend.Execute(translator, snapshot);
     VideoCore::Perf::draws.fetch_add(translator.Stats().draws - draws_before,

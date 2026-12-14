@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <source_location>
 #include <thread>
@@ -116,15 +117,21 @@ public:
         return pipeline_cache;
     }
 
-    /// nhlport (native IR, Stage 3): resolves a draw's resources and vertex inputs from a
-    /// register state the translator filled, with no PM4, and queues the buffer and texture
-    /// uploads. Records nothing. False when the draw must be skipped.
-    bool PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
-    /// Records the vertex inputs and descriptors PrepareNativeDraw resolved.
+    /// nhlport (native IR, Stage 3): resolves a draw's resources from a register state the
+    /// translator filled, with no PM4. Under LockPipelineLookup, with the lookup that gave
+    /// `pipeline`.
+    void ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
+    /// Binds what ResolveNativeDraw resolved and the vertex inputs, and queues the buffer and
+    /// texture uploads. Records nothing. False when the draw must be skipped.
+    bool BindNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
+    /// Records the vertex inputs and descriptors BindNativeDraw bound.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
     /// Runs a command list snapshot through the native IR translator, in order with the draws
-    /// queued before it.
+    /// queued before it: on the bind thread when it runs.
     void ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot);
+    /// Pipeline lookups and the resource resolves that read the shader infos a lookup writes
+    /// run under this, as the command thread and native lists on the bind thread both look up.
+    std::unique_lock<std::mutex> LockPipelineLookup();
 
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
@@ -402,6 +409,9 @@ private:
     void UpdateBindMode();
     BindItem& AcquireBindItem(BindItem::Kind kind);
     void PublishBindItem();
+    /// Publishes an acquired item that turned out to have nothing to do.
+    void DiscardBindItem(BindItem& item,
+                         std::source_location site = std::source_location::current());
     void DrainBind(BindDrain reason);
     template <typename F>
     void RunDrained(F&& f) {
@@ -607,6 +617,7 @@ private:
     DrawPacket draw_packet;
     DrawPacket native_packet;
     std::unique_ptr<NativeIr::NativeIrRunner> native_ir;
+    std::mutex pipeline_lookup_mutex;
     bool draw_packet_enabled{};
     bool draw_packet_ab{};
     bool draw_packet_verify{};
