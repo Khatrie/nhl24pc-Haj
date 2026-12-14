@@ -563,7 +563,7 @@ void IrTranslator::Barrier(const vk::MemoryBarrier2* mem) {
         .imageMemoryBarrierCount = static_cast<u32>(scratch_barriers.size()),
         .pImageMemoryBarriers = scratch_barriers.data(),
     };
-    be.target->Cmd().pipelineBarrier2(dep);
+    Record([&](auto& cmd) { cmd.pipelineBarrier2(dep); });
     scratch_barriers.clear();
     ++stats.barriers;
 }
@@ -624,7 +624,7 @@ void IrTranslator::InvalidateRecorded() {
 }
 
 void IrTranslator::SyncCommandBuffer() {
-    const vk::CommandBuffer cmd = be.target->Cmd();
+    const vk::CommandBuffer cmd = be.target->CurrentCmd();
     if (cmd == recorded_cmd) {
         return;
     }
@@ -736,32 +736,36 @@ void IrTranslator::Draw(const DrawRec& d, bool indexed) {
         return;
     }
     SyncCommandBuffer();
-    const vk::CommandBuffer cmd = recorded_cmd;
-    if (bound_pipeline != info.pipeline) {
-        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, info.pipeline);
-        bound_pipeline = info.pipeline;
-        ++stats.pipeline_binds;
-    }
-    be.bindings->Record(cmd, info);
-    if (indexed && index.needs_bind) {
-        cmd.bindIndexBuffer(index.buffer, index.offset,
-                            index.bound_32bit ? vk::IndexType::eUint32 : vk::IndexType::eUint16);
-        index.needs_bind = false;
-    }
-    FlushDynamicState(cmd);
+    Record([&](auto& cmd) {
+        if (bound_pipeline != info.pipeline) {
+            cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, info.pipeline);
+            bound_pipeline = info.pipeline;
+            ++stats.pipeline_binds;
+        }
+        be.bindings->Record(info);
+        if (indexed && index.needs_bind) {
+            cmd.bindIndexBuffer(index.buffer, index.offset,
+                                index.bound_32bit ? vk::IndexType::eUint32
+                                                  : vk::IndexType::eUint16);
+            index.needs_bind = false;
+        }
+        FlushDynamicState(cmd);
 
-    // Real bases go to Vulkan; the recompiled shader reads gl_BaseVertex / gl_BaseInstance
-    // where GCN read the user SGPRs at pipeline+0x124/+0x125 (spec 5.2).
-    const u32 instances = d.instance_count ? d.instance_count : 1; // GCN treats 0 as 1
-    if (indexed) {
-        cmd.drawIndexed(d.count, instances, d.first, d.base_vertex, d.first_instance);
-    } else {
-        cmd.draw(d.count, instances, d.first, d.first_instance);
-    }
+        // Real bases go to Vulkan; the recompiled shader reads gl_BaseVertex / gl_BaseInstance
+        // where GCN read the user SGPRs at pipeline+0x124/+0x125 (spec 5.2).
+        const u32 instances = d.instance_count ? d.instance_count : 1; // GCN treats 0 as 1
+        if (indexed) {
+            cmd.drawIndexed(d.count, instances, d.first, d.base_vertex, d.first_instance);
+        } else {
+            cmd.draw(d.count, instances, d.first, d.first_instance);
+        }
+    });
+    be.target->EndDraw();
     ++stats.draws;
 }
 
-void IrTranslator::FlushDynamicState(vk::CommandBuffer cmd) {
+template <typename Cmd>
+void IrTranslator::FlushDynamicState(Cmd& cmd) {
     if (!dirty) {
         return;
     }

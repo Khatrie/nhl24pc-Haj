@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/types.h"
+#include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
 namespace AmdGpu {
@@ -168,8 +169,9 @@ public:
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
     /// must survive into the draw may be recorded here. False skips the draw.
     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;
-    /// Records the descriptors and vertex inputs Prepare resolved.
-    virtual void Record(vk::CommandBuffer cmd, const GraphicsPipelineInfo& info) = 0;
+    /// Records the descriptors and vertex inputs Prepare resolved, into the target's Stream()
+    /// when it has one.
+    virtual void Record(const GraphicsPipelineInfo& info) = 0;
 };
 
 /// Small per-frame allocations the GPU reads by device address.
@@ -216,6 +218,13 @@ public:
     /// The command buffer to record into now. It can change after a resolver call (a cache may
     /// submit); the translator re-emits its state when it does.
     virtual vk::CommandBuffer Cmd() = 0;
+    /// The command buffer recording goes into, without waiting for streamed commands.
+    virtual vk::CommandBuffer CurrentCmd() const = 0;
+    /// Where draws, barriers and rendering scopes are recorded: a recorder thread's stream,
+    /// which keeps Vulkan's recording cost off this thread, or null for Cmd().
+    virtual CommandStream::Writer* Stream() = 0;
+    /// Hands what was streamed for a draw to the recorder.
+    virtual void EndDraw() = 0;
     virtual bool IsRendering() const = 0;
     /// Whether the open rendering is the one pass began; the fork may have begun its own.
     virtual bool IsRenderingPass(const PassDesc& pass) const = 0;

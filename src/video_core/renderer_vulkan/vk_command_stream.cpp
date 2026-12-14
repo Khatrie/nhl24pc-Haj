@@ -839,6 +839,72 @@ void CommandStream::Writer::setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFl
     Call<F>(PacketType::SetAttachmentFeedbackLoopEnable, aspect_mask);
 }
 
+void CommandStream::Writer::setPolygonModeEXT(vk::PolygonMode polygon_mode) {
+    struct F {
+        void operator()(vk::CommandBuffer c, vk::PolygonMode mode) {
+            c.setPolygonModeEXT(mode);
+        }
+    };
+    Call<F>(PacketType::SetPolygonMode, polygon_mode);
+}
+
+void CommandStream::Writer::setDepthClampEnableEXT(vk::Bool32 enable) {
+    struct F {
+        void operator()(vk::CommandBuffer c, vk::Bool32 e) {
+            c.setDepthClampEnableEXT(e);
+        }
+    };
+    Call<F>(PacketType::SetDepthClampEnable, enable);
+}
+
+void CommandStream::Writer::setColorBlendEnableEXT(
+    u32 first_attachment, vk::ArrayProxy<const vk::Bool32> const& enables) {
+    struct alignas(8) Payload {
+        u32 first_attachment;
+        u32 count;
+    };
+    const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* data) {
+        const auto& p = *PayloadAt<Payload>(data, 0);
+        cmdbuf.setColorBlendEnableEXT(p.first_attachment, p.count,
+                                      PayloadAt<vk::Bool32>(data, sizeof(Payload)));
+    };
+    std::byte* data =
+        stream.Reserve(PacketType::SetColorBlendEnable, fn,
+                       sizeof(Payload) + ArrayBytes(enables.size(), sizeof(vk::Bool32)));
+    new (data) Payload{first_attachment, enables.size()};
+    size_t offset = sizeof(Payload);
+    CopyArray(data, offset, enables.data(), enables.size());
+}
+
+void CommandStream::Writer::setColorBlendEquationEXT(
+    u32 first_attachment, vk::ArrayProxy<const vk::ColorBlendEquationEXT> const& equations) {
+    struct alignas(8) Payload {
+        u32 first_attachment;
+        u32 count;
+    };
+    const RecordFn fn = [](vk::CommandBuffer cmdbuf, const std::byte* data) {
+        const auto& p = *PayloadAt<Payload>(data, 0);
+        cmdbuf.setColorBlendEquationEXT(
+            p.first_attachment, p.count,
+            PayloadAt<vk::ColorBlendEquationEXT>(data, sizeof(Payload)));
+    };
+    std::byte* data = stream.Reserve(
+        PacketType::SetColorBlendEquation, fn,
+        sizeof(Payload) + ArrayBytes(equations.size(), sizeof(vk::ColorBlendEquationEXT)));
+    new (data) Payload{first_attachment, equations.size()};
+    size_t offset = sizeof(Payload);
+    CopyArray(data, offset, equations.data(), equations.size());
+}
+
+void CommandStream::Writer::setPrimitiveTopology(vk::PrimitiveTopology topology) {
+    struct F {
+        void operator()(vk::CommandBuffer c, vk::PrimitiveTopology t) {
+            c.setPrimitiveTopology(t);
+        }
+    };
+    Call<F>(PacketType::SetPrimitiveTopology, topology);
+}
+
 void CommandStream::Writer::beginRendering(const vk::RenderingInfo& rendering_info) {
     ASSERT_MSG(rendering_info.pNext == nullptr, "T1 recorder: RenderingInfo with pNext");
     const u32 num_colors = rendering_info.colorAttachmentCount;

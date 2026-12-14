@@ -882,15 +882,24 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
         native_ir->Execute(*snapshot, liverpool->regs);
     };
     if (OnBindPrepare()) {
+        // The bind thread is idle until this returns: this thread streams to the recorder in
+        // its place, and the bind thread takes the stream back with its next draw.
         DrainBind(BindDrain::FastPath);
         const Diag::BindScope scope;
+        scheduler.ResetStreamProducer();
         execute();
+        scheduler.ResetStreamProducer();
     } else {
         execute();
     }
 }
 
 void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {
+    if (auto* writer = scheduler.TailWriter()) {
+        RecordPendingBinds(*writer);
+        pipeline->BindResources(*writer, set_writes, push_data);
+        return;
+    }
     auto cmdbuf = scheduler.CommandBuffer();
     RecordPendingBinds(cmdbuf);
     pipeline->BindResources(cmdbuf, set_writes, push_data);

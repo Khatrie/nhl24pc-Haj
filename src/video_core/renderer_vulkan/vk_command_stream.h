@@ -73,6 +73,11 @@ public:
         SetColorWriteMask,
         SetLineWidth,
         SetAttachmentFeedbackLoopEnable,
+        SetPolygonMode,
+        SetDepthClampEnable,
+        SetColorBlendEnable,
+        SetColorBlendEquation,
+        SetPrimitiveTopology,
         BeginRendering,
         EndRendering,
         BindPipeline,
@@ -149,6 +154,13 @@ public:
                                   vk::ArrayProxy<const vk::ColorComponentFlags> const& masks);
         void setLineWidth(float line_width);
         void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspect_mask);
+        void setPolygonModeEXT(vk::PolygonMode polygon_mode);
+        void setDepthClampEnableEXT(vk::Bool32 enable);
+        void setColorBlendEnableEXT(u32 first_attachment,
+                                    vk::ArrayProxy<const vk::Bool32> const& enables);
+        void setColorBlendEquationEXT(
+            u32 first_attachment, vk::ArrayProxy<const vk::ColorBlendEquationEXT> const& equations);
+        void setPrimitiveTopology(vk::PrimitiveTopology topology);
 
         void beginRendering(const vk::RenderingInfo& rendering_info);
         void endRendering();

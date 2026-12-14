@@ -108,7 +108,18 @@ private:
     bool PrepareIndexBuffer();
     void SyncCommandBuffer();
     void InvalidateRecorded();
-    void FlushDynamicState(vk::CommandBuffer cmd);
+    template <typename Cmd>
+    void FlushDynamicState(Cmd& cmd);
+    /// Calls record with the target's stream, or with its command buffer when it has none.
+    template <typename F>
+    void Record(F&& record) {
+        if (auto* stream = be.target->Stream()) {
+            record(*stream);
+        } else {
+            vk::CommandBuffer cmd = be.target->Cmd();
+            record(cmd);
+        }
+    }
 
     // --- state records ----------------------------------------------------------------------
     void SetVertexBufferViews(const u8* rec, u16 size);

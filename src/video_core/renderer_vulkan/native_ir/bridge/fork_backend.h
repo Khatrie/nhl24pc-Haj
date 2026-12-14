@@ -36,7 +36,7 @@ public:
     const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key,
                                             const AmdGpu::Regs& regs) override;
     bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) override;
-    void Record(vk::CommandBuffer cmd, const GraphicsPipelineInfo& info) override;
+    void Record(const GraphicsPipelineInfo& info) override;
 
 private:
     Rasterizer& rasterizer;
@@ -69,6 +69,9 @@ public:
 
     // CommandTarget
     vk::CommandBuffer Cmd() override;
+    vk::CommandBuffer CurrentCmd() const override;
+    CommandStream::Writer* Stream() override;
+    void EndDraw() override;
     bool IsRendering() const override;
     bool IsRenderingPass(const PassDesc& pass) const override;
     void BeginRendering(const PassDesc& pass) override;

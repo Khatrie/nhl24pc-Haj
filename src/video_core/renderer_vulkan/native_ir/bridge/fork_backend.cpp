@@ -102,6 +102,9 @@ void ForkBackend::Execute(IrTranslator& translator, const ListSnapshot& snapshot
     SetEncoder(snapshot.encoder);
     translator.TranslateSnapshot(snapshot);
     translator.FinishSubmit();
+    if (Stream()) {
+        scheduler.PublishStream();
+    }
     // The translator set dynamic state and bound pipelines directly; the fork's caches of both
     // are stale now.
     scheduler.GetDynamicState().Invalidate();
@@ -116,6 +119,20 @@ void ForkBackend::SetEncoder(u64 rc2_encoder) {
 
 vk::CommandBuffer ForkBackend::Cmd() {
     return rasterizer.GetScheduler().CommandBuffer();
+}
+
+vk::CommandBuffer ForkBackend::CurrentCmd() const {
+    return rasterizer.GetScheduler().CurrentCommandBuffer();
+}
+
+CommandStream::Writer* ForkBackend::Stream() {
+    return rasterizer.GetScheduler().TailWriter();
+}
+
+void ForkBackend::EndDraw() {
+    if (Stream()) {
+        rasterizer.GetScheduler().EndTail();
+    }
 }
 
 bool ForkBackend::IsRendering() const {
@@ -167,15 +184,25 @@ void ForkBackend::BeginRendering(const PassDesc& pass) {
         d.has_stencil = pass.depth.has_stencil;
         d.stencil_clear = pass.depth.clear_stencil;
     }
-    rasterizer.GetScheduler().BeginRendering(state);
+    Scheduler& scheduler = rasterizer.GetScheduler();
+    if (auto* stream = Stream()) {
+        scheduler.BeginRendering(*stream, state);
+    } else {
+        scheduler.BeginRendering(state);
+    }
 }
 
 void ForkBackend::EndRendering() {
-    rasterizer.GetScheduler().EndRendering();
+    Scheduler& scheduler = rasterizer.GetScheduler();
+    if (auto* stream = Stream()) {
+        scheduler.EndRendering(*stream);
+    } else {
+        scheduler.EndRendering();
+    }
 }
 
 void ForkBackend::FlushPendingBarriers() {
-    rasterizer.GetRuntime().FlushBarriers();
+    rasterizer.GetRuntime().FlushBarriers(Stream());
 }
 
 // --- ResourceResolver ------------------------------------------------------------------------
@@ -385,7 +412,7 @@ bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs
     return rasterizer.PrepareNativeDraw(static_cast<const GraphicsPipeline*>(info.backend), regs);
 }
 
-void ForkPipelines::Record(vk::CommandBuffer, const GraphicsPipelineInfo& info) {
+void ForkPipelines::Record(const GraphicsPipelineInfo& info) {
     rasterizer.RecordNativeBinds(static_cast<const GraphicsPipeline*>(info.backend));
 }
 

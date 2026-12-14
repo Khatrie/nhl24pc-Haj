@@ -438,6 +438,12 @@ public:
         return sessions.back().primary;
     }
 
+    /// The command buffer recording goes into, without waiting for streamed commands. Only for
+    /// telling command buffers apart, never for recording.
+    vk::CommandBuffer CurrentCommandBuffer() const noexcept {
+        return sessions.back().primary;
+    }
+
     /// nhlport (CP60-01): starts the recorder thread (on by default, NHLPORT_T1_RECORDER=0 disables).
     void EnableCommandStream(std::string_view reason);
 
