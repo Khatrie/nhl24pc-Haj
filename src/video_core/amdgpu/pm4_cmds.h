@@ -249,6 +249,7 @@ struct PM4CmdNop {
         PrepareFlipLabel = 0x68750778u,     ///< Flip marker with label address
         PrepareFlipInterrupt = 0x68750780u, ///< Flip marker with interrupt
         PrepareFlipInterruptLabel = 0x68750781u, ///< Flip marker with interrupt and label
+        NativeG4Batch = 0x68750790u, ///< nhlport: native G4GPU op batch (id lo, id hi, gen)
     };
 };
 
