@@ -331,7 +331,7 @@ private:
     std::array<ReuseMemo, ReuseMemoEntries> p2g_memos{};
     /// Entries of the native IR's lookups, which alternate with the command stream's, in sets of
     /// ReuseMemoEntries picked by the register hash.
-    static constexpr size_t NativeReuseSets = 64;
+    static constexpr size_t NativeReuseSets = 256;
     std::vector<ReuseMemo> p2g_native_memos =
         std::vector<ReuseMemo>(NativeReuseSets * ReuseMemoEntries);
     std::span<ReuseMemo> Memos() {
