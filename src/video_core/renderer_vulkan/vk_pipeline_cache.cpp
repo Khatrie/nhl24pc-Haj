@@ -806,29 +806,31 @@ void PipelineCache::InitGraphicsReuse() {
         total += span.size;
     }
     p2g_regs_size = total;
-    for (auto* memos : {&p2g_memos, &p2g_native_memos}) {
-        for (auto& memo : *memos) {
-            memo.regs.resize(total);
-        }
+    p2g_regs_scratch.resize(total);
+    for (auto& memo : p2g_memos) {
+        memo.regs.resize(total);
+    }
+    for (auto& memo : p2g_native_memos) {
+        memo.regs.resize(total);
     }
 }
 
-bool PipelineCache::SameReuseRegs(const ReuseMemo& memo) const {
+void PipelineCache::GatherReuseRegs(const DrawIndirectParams params) {
     const auto* base = reinterpret_cast<const u8*>(&Regs());
-    const u8* saved = memo.regs.data();
+    u8* out = p2g_regs_scratch.data();
     for (const auto& span : p2g_spans) {
-        if (std::memcmp(base + span.offset, saved, span.size) != 0) {
-            return false;
-        }
-        saved += span.size;
+        std::memcpy(out, base + span.offset, span.size);
+        out += span.size;
     }
-    return true;
+    const u64 seed = params.vertex_sgpr_offset | u64{params.instance_sgpr_offset} << 16;
+    p2g_regs_hash = XXH3_64bits_withSeed(p2g_regs_scratch.data(), p2g_regs_size, seed);
 }
 
 // nhlport (CP60-03): the entry whose registers and draw parameters match the current draw. Reads
 // only, so the verify path can snapshot the entry's infos before the reuse attempt mutates them.
 PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectParams params) {
     const auto& regs = Regs();
+    GatherReuseRegs(params);
     bool any_valid = false;
     if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs) {
         for (auto& memo : Memos()) {
@@ -836,9 +838,10 @@ PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectPar
                 continue;
             }
             any_valid = true;
-            if (params.vertex_sgpr_offset == memo.params.vertex_sgpr_offset &&
+            if (memo.regs_hash == p2g_regs_hash &&
+                params.vertex_sgpr_offset == memo.params.vertex_sgpr_offset &&
                 params.instance_sgpr_offset == memo.params.instance_sgpr_offset &&
-                SameReuseRegs(memo)) {
+                std::memcmp(memo.regs.data(), p2g_regs_scratch.data(), p2g_regs_size) == 0) {
                 return &memo;
             }
         }
@@ -850,10 +853,11 @@ PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectPar
 }
 
 void PipelineCache::InvalidateGraphicsReuse() {
-    for (auto* memos : {&p2g_memos, &p2g_native_memos}) {
-        for (auto& memo : *memos) {
-            memo.valid = false;
-        }
+    for (auto& memo : p2g_memos) {
+        memo.valid = false;
+    }
+    for (auto& memo : p2g_native_memos) {
+        memo.valid = false;
     }
 }
 
@@ -1020,12 +1024,8 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, Reuse
                               st.fetch_words, st.fetch_vsharps);
         }
     }
-    const auto* base = reinterpret_cast<const u8*>(&regs);
-    u8* saved = memo.regs.data();
-    for (const auto& span : p2g_spans) {
-        std::memcpy(saved, base + span.offset, span.size);
-        saved += span.size;
-    }
+    std::memcpy(memo.regs.data(), p2g_regs_scratch.data(), p2g_regs_size);
+    memo.regs_hash = p2g_regs_hash;
     memo.params = draw_indirect_params;
     memo.infos = infos;
     memo.modules = modules;

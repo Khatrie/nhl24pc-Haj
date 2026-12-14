@@ -7,6 +7,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -195,7 +196,7 @@ private:
     const GraphicsPipeline* TryReuseGraphicsPipeline(ReuseMemo& memo,
                                                      const DrawIndirectParams params);
     void InitGraphicsReuse();
-    bool SameReuseRegs(const ReuseMemo& memo) const;
+    void GatherReuseRegs(const DrawIndirectParams params);
     ReuseMemo* FindGraphicsReuse(const DrawIndirectParams params);
     void InvalidateGraphicsReuse();
     void CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched);
@@ -291,6 +292,7 @@ private:
     struct ReuseMemo {
         bool valid{};
         u64 last_use{}; // nhlport (CP60-03): replacement order among the entries
+        u64 regs_hash{};
         const GraphicsPipeline* pipeline{};
         DrawIndirectParams params{};
         std::vector<u8> regs{};
@@ -327,11 +329,20 @@ private:
     // nhlport (CP60-03): several memos, so draws alternating between states keep their entries.
     static constexpr size_t ReuseMemoEntries = 8;
     std::array<ReuseMemo, ReuseMemoEntries> p2g_memos{};
-    /// Entries of the native IR's lookups, which alternate with the command stream's.
-    std::array<ReuseMemo, ReuseMemoEntries> p2g_native_memos{};
-    std::array<ReuseMemo, ReuseMemoEntries>& Memos() {
-        return regs_source ? p2g_native_memos : p2g_memos;
+    /// Entries of the native IR's lookups, which alternate with the command stream's, in sets of
+    /// ReuseMemoEntries picked by the register hash.
+    static constexpr size_t NativeReuseSets = 64;
+    std::vector<ReuseMemo> p2g_native_memos =
+        std::vector<ReuseMemo>(NativeReuseSets * ReuseMemoEntries);
+    std::span<ReuseMemo> Memos() {
+        if (!regs_source) {
+            return p2g_memos;
+        }
+        return std::span{p2g_native_memos}.subspan(
+            (p2g_regs_hash % NativeReuseSets) * ReuseMemoEntries, ReuseMemoEntries);
     }
+    std::vector<u8> p2g_regs_scratch;
+    u64 p2g_regs_hash{};
     u64 p2g_use_clock{};
     size_t p2g_regs_size{};
     ReuseStats p2g_stats{};
