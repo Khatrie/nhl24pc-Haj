@@ -12,7 +12,7 @@ namespace Vulkan {
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata);
 void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
-                          GraphicsPipeline::SerializationSupport& sdata);
+                          GraphicsPipeline::SerializationSupport& sdata, bool native = false);
 void RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash, size_t perm_idx);

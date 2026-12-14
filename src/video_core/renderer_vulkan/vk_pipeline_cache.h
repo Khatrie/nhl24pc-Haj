@@ -105,7 +105,7 @@ public:
     void Sync();
 
     bool LoadComputePipeline(Serialization::Archive& ar);
-    bool LoadGraphicsPipeline(Serialization::Archive& ar);
+    bool LoadGraphicsPipeline(Serialization::Archive& ar, bool native);
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage);
     void ResetPreloadState();
 
@@ -158,6 +158,7 @@ private:
         std::array<vk::ShaderModule, MaxShaderStages> modules{};
         GraphicsPipeline::SerializationSupport sdata;
         std::unique_ptr<GraphicsPipeline> pipeline;
+        bool native{};
         std::atomic<u8> state{};
     };
     struct PendingCompute {
@@ -232,9 +233,11 @@ private:
     std::atomic<bool> warmup_stop{false};
     std::jthread warmup_thread;
     bool defer_creates{};
+    bool preload_native_pipelines{};
     bool pending_merged{true};
     std::atomic<bool> preload_done{true};
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<PendingGraphics>> pending_graphics;
+    tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<PendingGraphics>> pending_native_graphics;
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<PendingCompute>> pending_compute;
     std::vector<PendingGraphics*> pending_graphics_order;
     std::vector<PendingCompute*> pending_compute_order;

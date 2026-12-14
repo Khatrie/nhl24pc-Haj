@@ -18,6 +18,7 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 10u; // nhlport: PS4 Pro 16-bit semantics
 static constexpr u32 ShaderMetaVersion = 8u; // nhlport: drop caches with broken preloads
 static constexpr u32 PipelineKeyVersion = 3u;
+static constexpr u32 NativePipelineKeyVersion = 4u;
 } // namespace Serialization
 
 namespace Vulkan {
@@ -42,7 +43,7 @@ void RegisterPipelineData(const ComputePipelineKey& key,
 }
 
 void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
-                          GraphicsPipeline::SerializationSupport& sdata) {
+                          GraphicsPipeline::SerializationSupport& sdata, bool native) {
     if (!Storage::DataBase::Instance().IsOpened()) {
         return;
     }
@@ -50,14 +51,16 @@ void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
     Serialization::Archive ar{};
     Serialization::Writer pldata{ar};
 
-    pldata.Write(Serialization::PipelineKeyVersion);
+    pldata.Write(native ? Serialization::NativePipelineKeyVersion :
+                         Serialization::PipelineKeyVersion);
     pldata.Write(u32{0}); // graphics
 
     key.Serialize(ar);
     sdata.Serialize(ar);
 
     Storage::DataBase::Instance().Save(Storage::BlobType::PipelineKey,
-                                       fmt::format("g_{:#018x}", hash), ar.TakeOff());
+                                       fmt::format("{}_{:#018x}", native ? 'n' : 'g', hash),
+                                       ar.TakeOff());
 }
 
 void RegisterShaderMeta(const Shader::Info& info,
@@ -240,7 +243,7 @@ void PipelineCache::ResetPreloadState() {
     }
 }
 
-bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, bool native) {
     ResetPreloadState();
     graphics_key.Deserialize(ar);
 
@@ -313,10 +316,12 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     }
 
     if (defer_creates) {
-        const auto [it, is_new] = pending_graphics.try_emplace(graphics_key);
+        auto& pending_map = native ? pending_native_graphics : pending_graphics;
+        const auto [it, is_new] = pending_map.try_emplace(graphics_key);
         ASSERT(is_new);
         auto pending = std::make_unique<PendingGraphics>();
         pending->key = graphics_key;
+        pending->native = native;
         for (int stage_idx = 0; stage_idx < MaxShaderStages; ++stage_idx) {
             pending->infos[stage_idx] = infos[stage_idx];
             pending->build_infos[stage_idx] = SnapshotInfo(infos[stage_idx]);
@@ -335,12 +340,13 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         return true;
     }
 
-    const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    auto& pipelines = native ? native_pipelines : graphics_pipelines;
+    const auto [it, is_new] = pipelines.try_emplace(graphics_key);
     ASSERT(is_new);
 
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
-        runtime_infos, fetch_shader, modules, sdata, true);
+        runtime_infos, fetch_shader, modules, sdata, true, native);
 
     infos.fill(nullptr);
     modules.fill(nullptr);
@@ -489,14 +495,17 @@ void PipelineCache::WarmUp() {
             if (warmup_stop.load(std::memory_order_relaxed)) {
                 return;
             }
-            ++num_total_pipelines;
-
             Serialization::Archive ar{std::move(data)};
             Serialization::Reader pldata{ar};
 
             u32 version{};
             pldata.Read(version);
-            if (version != Serialization::PipelineKeyVersion) {
+            const bool native = version == Serialization::NativePipelineKeyVersion;
+            if (native && !preload_native_pipelines) {
+                return;
+            }
+            ++num_total_pipelines;
+            if (version != Serialization::PipelineKeyVersion && !native) {
                 return;
             }
 
@@ -504,10 +513,10 @@ void PipelineCache::WarmUp() {
             pldata.Read(is_compute);
 
             bool result{};
-            if (is_compute) {
+            if (is_compute == 1 && !native) {
                 result = LoadComputePipeline(ar);
-            } else {
-                result = LoadGraphicsPipeline(ar);
+            } else if (!is_compute) {
+                result = LoadGraphicsPipeline(ar, native);
             }
 
             if (result) {

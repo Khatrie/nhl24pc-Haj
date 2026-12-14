@@ -403,6 +403,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(created.result));
     pipeline_cache = std::move(created.value);
+    preload_native_pipelines = EnvFlagOn("NHLPORT_NATIVE_PIPELINE_WARMUP");
 
     // nhlport (CP60-18): unless NHLPORT_ASYNC_PIPELINE_WARMUP=0, load the saved pipelines on a worker
     // while the game boots; every lookup waits until it is done.
@@ -517,7 +518,7 @@ bool PipelineCache::ClaimAndBuild(PendingGraphics& pending, bool on_demand) {
     pending.pipeline = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, pending.key, *pipeline_cache, pending.build_infos,
         pending.runtime_infos, pending.fetch_shader ? &*pending.fetch_shader : nullptr,
-        pending.modules, pending.sdata, true);
+        pending.modules, pending.sdata, true, pending.native);
     for (u32 stage = 0; stage < MaxShaderStages; ++stage) {
         pending.pipeline->SetStageInfo(stage, pending.infos[stage]);
     }
@@ -643,6 +644,11 @@ void PipelineCache::MergePendingPipelines() {
             graphics_pipelines.try_emplace(key, std::move(pending->pipeline));
         }
     }
+    for (const auto& [key, pending] : pending_native_graphics) {
+        if (pending->pipeline) {
+            native_pipelines.try_emplace(key, std::move(pending->pipeline));
+        }
+    }
     for (const auto& [key, pending] : pending_compute) {
         if (pending->pipeline) {
             compute_pipelines.try_emplace(key, std::move(pending->pipeline));
@@ -651,6 +657,7 @@ void PipelineCache::MergePendingPipelines() {
     pending_graphics_order.clear();
     pending_compute_order.clear();
     pending_graphics.clear();
+    pending_native_graphics.clear();
     pending_compute.clear();
     info_snapshots.clear();
     pending_merged = true;
@@ -1284,6 +1291,13 @@ const GraphicsPipeline* PipelineCache::GetNativeGraphicsPipelineFull(
         return nullptr;
     }
     auto [it, is_new] = native_pipelines.try_emplace(graphics_key);
+    if (is_new && !pending_merged) {
+        if (const auto pending = pending_native_graphics.find(graphics_key);
+            pending != pending_native_graphics.end() && TakePending(*pending->second)) {
+            it.value() = std::move(pending->second->pipeline);
+            return it->second.get();
+        }
+    }
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling native graphics pipeline {:#x}", pipeline_hash);
@@ -1292,6 +1306,9 @@ const GraphicsPipeline* PipelineCache::GetNativeGraphicsPipelineFull(
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
             runtime_infos, fetch_shader, modules, sdata, false, true);
+        if (preload_native_pipelines) {
+            RegisterPipelineData(graphics_key, pipeline_hash, sdata, true);
+        }
         Diag::NotePipelineCompile(false, pipeline_hash,
                                   std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - compile_start)
