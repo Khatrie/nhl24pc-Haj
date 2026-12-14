@@ -956,7 +956,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                         Core::Memory::Instance()->TryReplaceBacking(address, expected, value);
                     };
-                    held_eos.emplace(Common::UniqueFunction<void>{store}, address, value, gds);
+                    held_eos.emplace(
+                        Common::UniqueFunction<void>{std::decay_t<decltype(store)>{store}},
+                        address, value, gds);
                 } else if (into_next_wait) {
                     release_eos();
                     held_eos.emplace(
