@@ -102,9 +102,16 @@ void NativeRegs::Write(u32 index, u32 value) {
 }
 
 void NativeRegs::Seed(const AmdGpu::Regs& live) {
-    for (u32 i = 0; i < AmdGpu::Regs::NumRegs; ++i) {
-        if (!owned[i]) {
-            regs->reg_array[i] = live.reg_array[i];
+    constexpr std::pair<u32, u32> GraphicsRanges[] = {
+        {AmdGpu::Regs::ShRegWordOffset, AmdGpu::Regs::ShRegWordOffset + 0x400},
+        {AmdGpu::Regs::ContextRegWordOffset, AmdGpu::Regs::ContextRegWordOffset + 0x400},
+        {AmdGpu::Regs::UconfigRegWordOffset, AmdGpu::Regs::UconfigRegWordOffset + 0x400},
+    };
+    for (const auto [first, last] : GraphicsRanges) {
+        for (u32 i = first; i < last; ++i) {
+            if (!owned[i]) {
+                regs->reg_array[i] = live.reg_array[i];
+            }
         }
     }
 }

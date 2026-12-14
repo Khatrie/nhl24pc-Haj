@@ -237,7 +237,6 @@ void IrTranslator::TranslateRecords(const u8* records) {
 }
 
 void IrTranslator::FinishSubmit() {
-    LeaveRendering();
     InvalidateRecorded();
 }
 
