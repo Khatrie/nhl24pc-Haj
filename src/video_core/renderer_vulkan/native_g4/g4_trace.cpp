@@ -100,11 +100,12 @@ void OnFlip() {
     LOG_INFO(Render_Vulkan,
              "native G4GPU trace @{} flips: batches {} ops {} reclaimed {} stale {} | run {} "
              "unsupported {} blocked {} unknown {} | dispatch {} indirect {} barrier {} "
-             "wait_idle {} decompress_skipped {} user_srt {} record_failed {}",
+             "wait_idle {} decompress_skipped {} user_srt {} record_failed {} | srv tracker added {} "
+             "srv decompress {}",
              g_flips, pool.batches_opened, pool.ops, pool.reclaimed, pool.stale_nops,
              exec.ops_run, exec.ops_unsupported, exec.blocked, exec.unknown, slots.dispatch,
              slots.dispatch_indirect, slots.barrier, slots.wait_idle, slots.decompress_skipped,
-             slots.user_srt, slots.record_failed);
+             slots.user_srt, slots.record_failed, slots.tracker_added, slots.srv_decompress);
     for (u32 v = 0; v < 2; ++v) {
         std::string line;
         for (u32 s = 0; s < Layout::ContextSlots; ++s) {

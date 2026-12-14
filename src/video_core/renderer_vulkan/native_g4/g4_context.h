@@ -65,7 +65,7 @@ void FlushPendingBarriers(u64 ctx);
 /// Native ops appended so far per slot (bring-up coverage report).
 struct SlotCounters {
     u64 dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{},
-        user_srt{}, record_failed{};
+        user_srt{}, record_failed{}, tracker_added{}, srv_decompress{};
 };
 SlotCounters GetSlotCounters();
 
