@@ -89,7 +89,6 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     if (opt_on("NHLPORT_OPT_TEX_INFO_MEMO")) {
         tex_info_memo_enabled = true;
-        tex_info_memo.resize(TEX_INFO_MEMO_ENTRIES);
         LOG_INFO(Render_Vulkan, "T# image info cache enabled (NHLPORT_OPT_TEX_INFO_MEMO=0 disables)");
     }
     // nhlport (CP60-10 step 1): resolve each graphics draw into a DrawPacket before binding,
@@ -831,12 +830,13 @@ void Rasterizer::ResolveImageDescs(const AmdGpu::Image& tsharp,
             u64 h = key[0] * 0x9E3779B97F4A7C15ULL ^ key[1] ^ (key[2] << 1) ^ (key[3] << 2) ^
                     is_depth;
             h ^= h >> 29;
+            thread_local std::vector<TexInfoMemo> tex_info_memo(TEX_INFO_MEMO_ENTRIES);
             auto& memo = tex_info_memo[h & (TEX_INFO_MEMO_ENTRIES - 1)];
             if (!memo.valid || memo.is_depth != is_depth || memo.tsharp != key) {
                 memo.tsharp = key;
                 memo.is_depth = is_depth;
                 memo.info = VideoCore::ImageInfo{tsharp, image_desc};
-                memo.info_serial = ++tex_info_serial;
+                memo.info_serial = tex_info_serial.fetch_add(1, std::memory_order_relaxed) + 1;
                 memo.valid = true;
             }
             desc.info = memo.info;
