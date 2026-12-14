@@ -871,8 +871,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferFull(VAddr device_addr, u
 
 // nhlport (CP60-09a): the cached branch of ObtainBuffer, skipped for a repeat of an earlier call
 // with the same range and access while no generation moved: no page of the range changed CPU or
-// GPU state, no download, arena or residency change happened, and nothing wrote through the
-// backing view. The full path would upload nothing then and return the same arena and offset;
+// GPU state, and no download, arena or residency change happened. A write through the backing
+// view leaves the CPU-modified state alone, so the full path ignores it too. It would upload
+// nothing then and return the same arena and offset;
 // a written repeat in a new tick still records the GPU write tick.
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u32 size,
                                                             bool is_written) {
@@ -882,11 +883,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
         obtain_memo_next_log = stats.lookups + OBTAIN_MEMO_LOG_INTERVAL;
         LOG_INFO(Render,
                  "CP60-09a obtain memo: {} lookups, {} hits ({:.1f}%); repeats lost to region "
-                 "{} / cache {} / backing {}; verified {} mismatches {} raced {}",
+                 "{} / cache {}; verified {} mismatches {} raced {}",
                  stats.lookups, stats.hits,
                  100.0 * static_cast<double>(stats.hits + stats.verified) /
                      static_cast<double>(stats.lookups),
-                 stats.miss_region, stats.miss_cache, stats.miss_backing, stats.verified,
+                 stats.miss_region, stats.miss_cache, stats.verified,
                  stats.mismatches, stats.raced);
     }
     const u64 tick = scheduler.CurrentTick();
@@ -901,8 +902,6 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
         } else if (entry.cache_generation !=
                    obtain_memo_generation.load(std::memory_order_acquire)) {
             ++stats.miss_cache;
-        } else if (entry.backing_generation != memory->BackingWriteGeneration()) {
-            ++stats.miss_backing;
         } else {
             hit = true;
         }
@@ -950,7 +949,6 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
                  .tick = tick,
                  .region_generation = region_generation,
                  .cache_generation = obtain_memo_generation.load(std::memory_order_acquire),
-                 .backing_generation = memory->BackingWriteGeneration(),
                  .arena = static_cast<const Buffer*>(arena),
                  .size = size,
                  .is_written = is_written};

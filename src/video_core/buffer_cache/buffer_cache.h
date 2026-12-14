@@ -363,7 +363,6 @@ private:
         u64 tick{};
         u64 region_generation{};
         u64 cache_generation{};
-        u64 backing_generation{};
         const Buffer* arena{};
         u32 size{};
         bool is_written{};
@@ -373,7 +372,6 @@ private:
         u64 hits{};
         u64 miss_region{};
         u64 miss_cache{};
-        u64 miss_backing{};
         u64 verified{};
         u64 mismatches{};
         u64 raced{};
