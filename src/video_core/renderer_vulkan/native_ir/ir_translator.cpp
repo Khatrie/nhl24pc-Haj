@@ -401,8 +401,12 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
     }
     case Op::Pipeline: {
         const u64 p = DecodePipeline(rec);
-        if (p && RdGuest<u8>(p, Rc2Pipeline::OffType) == 3) {
+        const u8 type = p ? RdGuest<u8>(p, Rc2Pipeline::OffType) : 0;
+        if (type == 3) {
             Stub(op, "compute pipeline on the graphics encoder");
+            return;
+        }
+        if (type != 1 && type != 2) {
             return;
         }
         rc2_pipeline = p;
