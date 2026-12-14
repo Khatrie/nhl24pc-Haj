@@ -372,6 +372,24 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
+/// nhlport: inside a list the native IR draws, every packet but the draws still runs.
+static bool KeptWhileNative(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndexMultiAuto:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+        return false;
+    default:
+        return true;
+    }
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
 
@@ -410,6 +428,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             VideoCore::Perf::current_pm4 = static_cast<u32>(opcode);
+            if (native_skip) {
+                const bool end = opcode == PM4ItOpcode::Nop && count >= 1 &&
+                                 reinterpret_cast<const PM4CmdNop*>(header)->data_block[0] ==
+                                     PM4CmdNop::PayloadType::NativeIrListEnd;
+                native_skip = !end;
+                if (end || !KeptWhileNative(opcode)) {
+                    dcb = NextPacket(dcb, count + 1);
+                    continue;
+                }
+            }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
@@ -477,6 +505,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (nop->header.count.Value() >= 2) {
                         const u64 snapshot =
                             nop->data_block[1] | (u64{nop->data_block[2]} << 32);
+                        native_skip = nop->header.count.Value() >= 3 && nop->data_block[3] != 0;
                         rasterizer->ExecuteNativeIr(
                             std::unique_ptr<Vulkan::NativeIr::ListSnapshot>(
                                 reinterpret_cast<Vulkan::NativeIr::ListSnapshot*>(snapshot)));

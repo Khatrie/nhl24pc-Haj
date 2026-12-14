@@ -43,7 +43,8 @@ constexpr u64 DcbCallback = 0x18;
 constexpr u64 DcbCallbackData = 0x20;
 constexpr u64 ChunkHeadroom = 0x800;
 
-constexpr u32 NopDwords = 4;
+constexpr u32 NopDwords = 5;
+constexpr u32 EndNopDwords = 2;
 constexpr u32 NopHeader = (3u << 30) | ((NopDwords - 2) << 16) | (0x10u << 8);
 constexpr std::array<u8, 3> EndRecord = {static_cast<u8>(Op::End), 3, 0};
 
@@ -54,6 +55,9 @@ struct Segment {
     u64 cursor = 0;
     u64 pending = 0;
     u32 depth = 0;
+    bool in_list = false;
+    bool emulated = false;
+    bool split = false;
     ListSnapshot* snapshot = nullptr;
 };
 
@@ -65,6 +69,11 @@ std::unique_ptr<Xbyak::CodeGenerator> handler_code;
 u64 exec_begin{};
 u64 exec_end{};
 u32 chunk_switches{};
+u64 module_base{};
+u32 native_mask = ~0u;
+bool skip_mode{};
+u64 excluded_signature = ~0ull;
+std::unordered_map<u64, u32> signatures;
 
 template <typename T>
 T& At(u64 address) {
@@ -107,9 +116,23 @@ bool BeginSegment(u64 dcb, Segment& segment) {
     nop[1] = AmdGpu::PM4CmdNop::PayloadType::NativeIrList;
     nop[2] = static_cast<u32>(pointer);
     nop[3] = static_cast<u32>(pointer >> 32);
+    nop[4] = skip_mode ? 1 : 0;
     At<u64>(dcb + DcbCursor) = cursor + NopDwords * 4;
     segment.snapshot = snapshot.release();
     return true;
+}
+
+/// Skip mode: marks where the PM4 of a natively drawn list ends.
+void EndSegment(u64 dcb) {
+    const u64 cursor = At<u64>(dcb + DcbCursor);
+    if (cursor + EndNopDwords * 4 > At<u64>(dcb + DcbEnd)) {
+        LOG_ERROR(Render_Vulkan, "native RC2: no room for the list end NOP");
+        return;
+    }
+    u32* nop = reinterpret_cast<u32*>(cursor);
+    nop[0] = (3u << 30) | ((EndNopDwords - 2) << 16) | (0x10u << 8);
+    nop[1] = AmdGpu::PM4CmdNop::PayloadType::NativeIrListEnd;
+    At<u64>(dcb + DcbCursor) = cursor + EndNopDwords * 4;
 }
 
 /// Moves the packets of [begin, end) that write memory or synchronise to the front of the range and
@@ -152,8 +175,52 @@ u64 KeepSideEffects(u64 begin, u64 end) {
 }
 
 bool Captured(u8 op) {
-    return op != static_cast<u8>(Op::Nop) && op != static_cast<u8>(Op::End) &&
-           op != static_cast<u8>(Op::CallCommandList);
+    switch (static_cast<Op>(op)) {
+    case Op::Nop:
+    case Op::End:
+    case Op::CallCommandList:
+    case Op::GenerateMipmaps:
+    case Op::CopyResource:
+    case Op::CopySubresource:
+    case Op::UpdateSubresource:
+    case Op::ResolveSubresource:
+        return false;
+    default:
+        return true;
+    }
+}
+
+/// Bisect aid: whether a list goes native, by a hash of its first render target (or pipeline)
+/// against NHLPORT_NATIVE_IR_MASK (32 buckets).
+bool NativeForList(const u8* first) {
+    if (!skip_mode || (native_mask == ~0u && excluded_signature == ~0ull)) {
+        return true;
+    }
+    u64 signature = 0;
+    u32 info = 0;
+    const u8* rec = first;
+    for (u32 n = 0; n < 100000 && rec[0] != static_cast<u8>(Op::End); ++n) {
+        if (rec[0] == static_cast<u8>(Op::BeginRenderPass)) {
+            const u64 color = *reinterpret_cast<const u64*>(rec + 0x13);
+            const u64 depth = *reinterpret_cast<const u64*>(rec + 0x53);
+            const u64 block = rec[0xf] && color ? color : depth;
+            if (block) {
+                signature = At<u32>(block);
+                info = At<u32>(block + 16);
+            }
+            break;
+        }
+        if (rec[0] == static_cast<u8>(Op::Pipeline) && !signature) {
+            signature = *reinterpret_cast<const u64*>(rec + 4);
+        }
+        rec += *reinterpret_cast<const u16*>(rec + 1);
+    }
+    const u32 bucket = static_cast<u32>((signature * 0x9E3779B97F4A7C15ull) >> 59);
+    if (signatures.size() < 256 && signatures.try_emplace(signature, bucket).second) {
+        LOG_INFO(Render_Vulkan, "native RC2 list bucket {:2} sig {:#x} info {:#x}", bucket,
+                 signature, info);
+    }
+    return signature != excluded_signature && ((native_mask >> bucket) & 1);
 }
 
 /// Runs before every handler. Handlers chain to the next record with a tail jump, so this is also
@@ -177,6 +244,10 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
         segment.pending = 0;
         segment.cursor = At<u64>(dcb + DcbCursor);
     }
+    if (!segment.in_list) {
+        segment.in_list = true;
+        segment.emulated = !NativeForList(record);
+    }
     const u8 op = record[0];
     if (op == static_cast<u8>(Op::CallCommandList)) {
         ++segment.depth;
@@ -184,14 +255,26 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
         if (segment.depth > 0) {
             --segment.depth;
         } else {
+            if (skip_mode && segment.snapshot) {
+                EndSegment(dcb);
+            }
             segment.snapshot = nullptr;
+            segment.in_list = false;
         }
     }
+    if (segment.emulated) {
+        return;
+    }
     if (!Captured(op)) {
+        segment.split = op != static_cast<u8>(Op::Nop) && op != static_cast<u8>(Op::End);
+        if (skip_mode && segment.split && segment.snapshot) {
+            EndSegment(dcb);
+            segment.snapshot = nullptr;
+        }
         segment.cursor = At<u64>(dcb + DcbCursor);
         return;
     }
-    if (At<u64>(dcb + DcbEnd) - At<u64>(dcb + DcbCursor) < ChunkHeadroom) {
+    if (!skip_mode && At<u64>(dcb + DcbEnd) - At<u64>(dcb + DcbCursor) < ChunkHeadroom) {
         const auto chunk_full =
             reinterpret_cast<bool(PS4_SYSV_ABI*)(u64, u32, u64)>(At<u64>(dcb + DcbCallback));
         lock.unlock();
@@ -205,7 +288,9 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     const u64 begin = At<u64>(dcb + DcbBegin);
     const u64 end = At<u64>(dcb + DcbEnd);
     const u64 cursor = At<u64>(dcb + DcbCursor);
-    const bool continues = segment.snapshot && segment.cursor == cursor;
+    const bool continues =
+        segment.snapshot && (skip_mode ? !segment.split : segment.cursor == cursor);
+    segment.split = false;
     if (!continues && !BeginSegment(dcb, segment)) {
         LOG_ERROR(Render_Vulkan, "native RC2: no room for the list NOP, record kept as PM4");
         segment = {};
@@ -217,7 +302,7 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     segment.snapshot->encoder = encoder;
     AppendRecord(*segment.snapshot, record, *reinterpret_cast<const u16*>(record + 1), encoder);
     segment.cursor = At<u64>(dcb + DcbCursor);
-    segment.pending = segment.cursor;
+    segment.pending = skip_mode ? 0 : segment.cursor;
 }
 
 /// Calls BeforeHandler(encoder, record) and jumps to the original handler with the arguments
@@ -301,10 +386,19 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
 
 void InstallIfEnabled(Module* module) {
     const char* enabled = std::getenv("NHLPORT_NATIVE_IR");
-    if (!enabled || std::strcmp(enabled, "1") != 0 || module->name != ModuleName || slot_code) {
+    if (!enabled || (std::strcmp(enabled, "1") != 0 && std::strcmp(enabled, "2") != 0) ||
+        module->name != ModuleName || slot_code) {
         return;
     }
+    skip_mode = std::strcmp(enabled, "2") == 0;
     const u64 base = module->GetBaseAddress();
+    module_base = base;
+    if (const char* mask = std::getenv("NHLPORT_NATIVE_IR_MASK")) {
+        native_mask = static_cast<u32>(std::strtoul(mask, nullptr, 16));
+    }
+    if (const char* exclude = std::getenv("NHLPORT_NATIVE_IR_EXCLUDE")) {
+        excluded_signature = std::strtoull(exclude, nullptr, 16);
+    }
     exec_begin = ~u64{0};
     exec_end = 0;
     for (const auto& phdr : module->elf.GetProgramHeader()) {

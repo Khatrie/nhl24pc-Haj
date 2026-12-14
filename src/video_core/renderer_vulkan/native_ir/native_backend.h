@@ -217,6 +217,8 @@ public:
     /// submit); the translator re-emits its state when it does.
     virtual vk::CommandBuffer Cmd() = 0;
     virtual bool IsRendering() const = 0;
+    /// Whether the open rendering is the one pass began; the fork may have begun its own.
+    virtual bool IsRenderingPass(const PassDesc& pass) const = 0;
     virtual void BeginRendering(const PassDesc& pass) = 0;
     virtual void EndRendering() = 0;
     /// Records barriers the caches queued while resolving (the fork's Runtime batches buffer

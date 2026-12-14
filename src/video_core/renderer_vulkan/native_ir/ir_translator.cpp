@@ -237,10 +237,7 @@ void IrTranslator::TranslateRecords(const u8* records) {
 }
 
 void IrTranslator::FinishSubmit() {
-    if (pass.open) {
-        LOG_WARNING(Render_Vulkan, "native IR: pass still open at submit, closing it");
-        EndRenderPass();
-    }
+    LeaveRendering();
     InvalidateRecorded();
 }
 
@@ -456,10 +453,7 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
 // ---------------------------------------------------------------------------------------------
 
 void IrTranslator::BeginRenderPass(const u8* rec) {
-    if (pass.open) {
-        LOG_WARNING(Render_Vulkan, "native IR: BeginRenderPass while a pass is open");
-        EndRenderPass();
-    }
+    EndRenderPass();
     const BeginRenderPassRec b = DecodeBeginRenderPass(rec);
     native_regs.SetPass(b);
     if ((b.special[0] | b.special[1] | b.special[2]) != 0 && !pass.special_logged) {
@@ -605,9 +599,10 @@ bool IrTranslator::EnsureRendering() {
     if (!pass.open || pass.desc.width == 0) {
         return false;
     }
-    if (be.target->IsRendering()) {
+    if (be.target->IsRenderingPass(pass.desc)) {
         return true;
     }
+    LeaveRendering();
     SyncCommandBuffer();
     TransitionAttachments();
     be.target->BeginRendering(pass.desc);
@@ -900,6 +895,7 @@ void IrTranslator::SetDepthStencil(const u8* rec) {
     ds.stencil_write_mask = r.write_mask;
     ds.front = DecodeFace(r.front);
     ds.back = DecodeFace(r.back);
+    native_regs.SetDepthStencilEnabled((r.flags & 7) != 0);
     dirty |= DirtyDepthStencil;
 }
 

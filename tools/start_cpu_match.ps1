@@ -11,7 +11,8 @@ param(
     [string]$GamePath,
     [switch]$FrameDiagnostics,
     [int]$MatchSeconds = 0,
-    [switch]$CpSample
+    [switch]$CpSample,
+    [int]$ShotEverySec = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $Roots $Name
@@ -102,7 +103,12 @@ if ($onIce -eq $false) {
 if ($onIce) { T 'match on ice' }
 if (-not $p.HasExited) { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Shot (Join-Path $Roots "start_cpu_match_$Name.png") -WaitMs 500 | Out-Null; if (!$LASTEXITCODE) { T 'screenshot saved' } }
 if ($MatchSeconds -gt 0 -and !$p.HasExited) {
-    if (!$p.WaitForExit(1000 * [Math]::Max(0, $MatchSeconds - 20))) {
+    $left = [Math]::Max(0, $MatchSeconds - 20)
+    for ($i = 2; $ShotEverySec -gt 0 -and $left -gt $ShotEverySec -and !$p.WaitForExit(1000 * $ShotEverySec); $i++) {
+        $left -= $ShotEverySec
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Shot (Join-Path $Roots "start_cpu_match_$($Name)_$i.png") -WaitMs 500 | Out-Null
+    }
+    if (!$p.WaitForExit(1000 * $left)) {
         [void]$p.CloseMainWindow()
         if (!$p.WaitForExit(30000)) { throw "Match finished but game PID $($p.Id) did not close" }
     }

@@ -879,7 +879,7 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
             }
             native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
         }
-        native_ir->Execute(*snapshot);
+        native_ir->Execute(*snapshot, liverpool->regs);
     };
     if (OnBindPrepare()) {
         DrainBind(BindDrain::FastPath);

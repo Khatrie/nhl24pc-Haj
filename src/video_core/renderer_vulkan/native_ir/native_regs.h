@@ -23,12 +23,17 @@ public:
     void SetPipeline(u64 pipeline);
     void SetPass(const BeginRenderPassRec& pass);
     void SetColorTargetMask(u32 mask);
+    /// RC2 drops HTILE while the bound depth-stencil state enables neither test.
+    void SetDepthStencilEnabled(bool enabled);
     void SetPrimitive(u8 prim);
     /// Runs the pipeline's ApplyResourceMeta program on the shadow ranges and writes the user
     /// SGPR packets it yields. Returns false when the program can't be applied natively.
     bool SetUserData(const u64* shadow);
     /// Points the pipeline's vertex table user SGPRs at `table` (host-visible V#s).
     void SetVertexTable(u64 table);
+    /// Takes every register the native path has not written from `live`, the command stream's
+    /// state where the list runs.
+    void Seed(const AmdGpu::Regs& live);
 
     const AmdGpu::Regs& Get() const noexcept {
         return *regs;
@@ -41,10 +46,15 @@ private:
     void Write(u32 index, u32 value);
     void WriteVsPointer(u32 sgpr, u64 address);
     void WritePackets(std::span<const u32> pm4);
+    void WriteHtile();
 
     std::unique_ptr<AmdGpu::Regs> regs;
+    std::vector<bool> owned;
     u64 pipeline = 0;
     bool tessellated = false;
+    bool depth_stencil_enabled = false;
+    u32 z_info = 0;
+    u32 htile_base = 0;
     std::vector<u32> user_block;
 };
 

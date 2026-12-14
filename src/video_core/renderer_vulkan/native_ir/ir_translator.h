@@ -66,6 +66,10 @@ public:
 
     /// Translates a list copied by SnapshotList.
     void TranslateSnapshot(const ListSnapshot& snapshot);
+    /// Seeds the registers the IR never sets from the command stream's live state.
+    void SeedRegs(const AmdGpu::Regs& live) {
+        native_regs.Seed(live);
+    }
 
     /// Translates a chain of nodes {u8* records +0, next +0x10}. Each node's records run until
     /// End (op 1), as in 0x33310; the u32 at +8 (chunk size in 3.6) is not read there, so it is
@@ -75,8 +79,8 @@ public:
     /// Translates one run of records until End.
     void TranslateRecords(const u8* records);
 
-    /// Ends an open pass (the IR should have closed it) and forgets per-command-buffer state.
-    /// Call when the caller is about to submit the command buffer.
+    /// Leaves rendering and forgets per-command-buffer state. An open pass stays open: a list may
+    /// continue it, and the next draw resumes it.
     void FinishSubmit();
 
     [[nodiscard]] const TranslateStats& Stats() const noexcept {

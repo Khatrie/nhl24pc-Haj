@@ -70,6 +70,7 @@ public:
     // CommandTarget
     vk::CommandBuffer Cmd() override;
     bool IsRendering() const override;
+    bool IsRenderingPass(const PassDesc& pass) const override;
     void BeginRendering(const PassDesc& pass) override;
     void EndRendering() override;
     void FlushPendingBarriers() override;
@@ -108,7 +109,7 @@ public:
     NativeIrRunner(const Instance& instance, Rasterizer& rasterizer);
     ~NativeIrRunner();
 
-    void Execute(const ListSnapshot& snapshot);
+    void Execute(const ListSnapshot& snapshot, const AmdGpu::Regs& live);
 
 private:
     ForkPipelines pipelines;

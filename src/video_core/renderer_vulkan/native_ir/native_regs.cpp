@@ -17,6 +17,8 @@ constexpr u32 RegVsPgmLo = 0x2c48;
 constexpr u32 RegVsUserData = 0x2c4c;
 constexpr u32 RegLsUserData = 0x2d4c;
 constexpr u32 RegPsPgmLo = 0x2c08;
+constexpr u32 RegPsUserData = 0x2c0c;
+constexpr u32 UserDataRegs = 16;
 constexpr u32 RegCbShaderMask = 0xa08f;
 constexpr u32 RegCbTargetMask = 0xa08e;
 constexpr u32 RegPsInputCntl = 0xa191;
@@ -33,6 +35,9 @@ constexpr u32 RegDbShaderControl = 0xa203;
 constexpr u32 RegVsOutCntl = 0xa207;
 constexpr u32 RegStagesEn = 0xa2d5;
 constexpr u32 RegCbColor0 = 0xa318;
+constexpr u32 RegDbZInfo = 0xa010;
+constexpr u32 RegDbHtileBase = 0xa005;
+constexpr u32 ZInfoTileSurfaceEnable = 1u << 29;
 constexpr u32 RegPrimitiveType = 0xc242;
 
 constexpr u32 ColorControlNormalCopy = (1u << 4) | (0xccu << 16);
@@ -83,13 +88,25 @@ void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
     }
 }
 
-NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()} {
+NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()}, owned(AmdGpu::Regs::NumRegs) {
+    for (const u32 base : {RegVsUserData, RegLsUserData, RegPsUserData}) {
+        std::fill_n(owned.begin() + base, UserDataRegs, true);
+    }
     Write(RegColorControl, ColorControlNormalCopy);
     Write(RegPrimitiveType, static_cast<u32>(AmdGpu::PrimitiveType::TriangleList));
 }
 
 void NativeRegs::Write(u32 index, u32 value) {
     regs->reg_array[index] = value;
+    owned[index] = true;
+}
+
+void NativeRegs::Seed(const AmdGpu::Regs& live) {
+    for (u32 i = 0; i < AmdGpu::Regs::NumRegs; ++i) {
+        if (!owned[i]) {
+            regs->reg_array[i] = live.reg_array[i];
+        }
+    }
 }
 
 void NativeRegs::SetPipeline(u64 rc2_pipeline) {
@@ -137,8 +154,7 @@ void NativeRegs::SetPass(const BeginRenderPassRec& pass) {
             Write(RegCbColor0 + 15 * i + k, block ? RdGuest<u32>(block, 4 * k) : 0);
         }
     }
-    constexpr std::array<std::pair<u32, u32>, 12> DbLayout{{
-        {0, 0xa010},
+    constexpr std::array<std::pair<u32, u32>, 8> DbLayout{{
         {1, 0xa011},
         {2, 0xa012},
         {3, 0xa013},
@@ -147,13 +163,23 @@ void NativeRegs::SetPass(const BeginRenderPassRec& pass) {
         {6, 0xa016},
         {7, 0xa017},
         {8, 0xa002},
-        {9, 0xa005},
-        {10, 0xa001},
-        {11, 0xa003},
     }};
     for (const auto& [dword, reg] : DbLayout) {
         Write(reg, pass.depth ? RdGuest<u32>(pass.depth, 4 * dword) : 0);
     }
+    z_info = pass.depth ? RdGuest<u32>(pass.depth, 0) : 0;
+    htile_base = pass.depth ? RdGuest<u32>(pass.depth, 4 * 9) : 0;
+    WriteHtile();
+}
+
+void NativeRegs::SetDepthStencilEnabled(bool enabled) {
+    depth_stencil_enabled = enabled;
+    WriteHtile();
+}
+
+void NativeRegs::WriteHtile() {
+    Write(RegDbZInfo, depth_stencil_enabled ? z_info : z_info & ~ZInfoTileSurfaceEnable);
+    Write(RegDbHtileBase, depth_stencil_enabled ? htile_base : 0);
 }
 
 void NativeRegs::SetColorTargetMask(u32 mask) {

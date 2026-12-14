@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_set>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -123,6 +122,23 @@ bool ForkBackend::IsRendering() const {
     return rasterizer.GetScheduler().IsRendering();
 }
 
+bool ForkBackend::IsRenderingPass(const PassDesc& pass) const {
+    const Scheduler& scheduler = rasterizer.GetScheduler();
+    if (!scheduler.IsRendering()) {
+        return false;
+    }
+    const RenderState& state = scheduler.GetRenderState();
+    if (state.num_color_attachments != pass.color_count ||
+        state.depth_stencil_attachment.image_view != pass.depth.view) {
+        return false;
+    }
+    for (u32 i = 0; i < pass.color_count; ++i) {
+        if (state.color_attachments[i].image_view != pass.color[i].view) {
+            return false;
+        }
+    }
+    return true;
+}
 void ForkBackend::BeginRendering(const PassDesc& pass) {
     RenderState state{};
     state.width = static_cast<u16>(pass.width);
@@ -350,16 +366,6 @@ ForkPipelines::~ForkPipelines() = default;
 
 const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
                                                        const AmdGpu::Regs& regs) {
-    const u32* r = regs.reg_array.data();
-    const u64 vs = (u64{r[0x2c48]} | (u64{r[0x2c49]} << 32)) << 8;
-    static std::unordered_set<u64> logged;
-    if (logged.size() < 96 && logged.insert(vs).second) {
-        LOG_INFO(Render_Vulkan,
-                 "native pipeline vs={:#x} stages={:#x} ud={:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} "
-                 "ls_pgm={:#x}",
-                 vs, r[0xa2d5], r[0x2c4c], r[0x2c4d], r[0x2c4e], r[0x2c4f], r[0x2c50], r[0x2c51],
-                 r[0x2c52], r[0x2c53], r[0x2d48]);
-    }
     const GraphicsPipeline* pipeline = rasterizer.GetPipelineCache().GetGraphicsPipeline(regs);
     if (!pipeline) {
         return nullptr;
@@ -392,7 +398,8 @@ NativeIrRunner::NativeIrRunner(const Instance& instance, Rasterizer& rasterizer)
 
 NativeIrRunner::~NativeIrRunner() = default;
 
-void NativeIrRunner::Execute(const ListSnapshot& snapshot) {
+void NativeIrRunner::Execute(const ListSnapshot& snapshot, const AmdGpu::Regs& live) {
+    translator.SeedRegs(live);
     const u64 draws_before = translator.Stats().draws;
     backend.Execute(translator, snapshot);
     VideoCore::Perf::draws.fetch_add(translator.Stats().draws - draws_before,
