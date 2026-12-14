@@ -107,16 +107,14 @@ private:
     std::unique_ptr<VideoCore::StreamBuffer> ring;
     u64 encoder = 0;
 
-    /// Stage 2 (NHLPORT_STAGE2_ALLOC=1): op 2's attachment, kept per CB/DB register block (the
-    /// block lives in the RTV/DSV view object, so the block pointer stands for the view). Reused
-    /// while the block bytes, the texture cache's image set and the image's VkImage are unchanged;
-    /// otherwise FindImage runs as before.
+    /// FreezeRecord copies CB/DB blocks into temporary snapshot storage.
     struct TargetMemo {
         std::array<u8, 0x40> block{};
         u64 generation = ~0ull;
         vk::Image vk_image{};
         u32 image_index = 0;
         u32 samples = 0;
+        u32 block_size = 0;
         AttachmentRef ref{};
     };
     std::unordered_map<u64, TargetMemo> target_memo;

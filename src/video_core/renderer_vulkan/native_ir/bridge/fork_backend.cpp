@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include <xxhash.h>
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/libraries/kernel/time.h"
@@ -299,7 +301,8 @@ bool ForkBackend::ReplayTarget(u64 block, u32 block_size, bool depth, Attachment
     if (!Core::NativeRc2::Stage2Enabled()) {
         return false;
     }
-    const auto it = target_memo.find(block);
+    const auto* data = reinterpret_cast<const void*>(block);
+    const auto it = target_memo.find(XXH3_64bits(data, block_size));
     if (it == target_memo.end()) {
         ++target_memo_misses;
         return false;
@@ -308,7 +311,7 @@ bool ForkBackend::ReplayTarget(u64 block, u32 block_size, bool depth, Attachment
     auto& tc = rasterizer.GetTextureCache();
     const VideoCore::ImageId id{m.image_index};
     if (m.generation != tc.ImageSetGeneration() || !tc.IsImageRegistered(id) ||
-        std::memcmp(m.block.data(), reinterpret_cast<const void*>(block), block_size) != 0) {
+        m.block_size != block_size || std::memcmp(m.block.data(), data, block_size) != 0) {
         target_memo.erase(it);
         ++target_memo_misses;
         return false;
@@ -343,12 +346,13 @@ void ForkBackend::KeepTarget(u64 block, u32 block_size, u32 image_index, u32 sam
     const VideoCore::ImageId id{image_index};
     TargetMemo m{};
     std::memcpy(m.block.data(), reinterpret_cast<const void*>(block), block_size);
+    m.block_size = block_size;
     m.generation = tc.ImageSetGeneration();
     m.vk_image = tc.GetImage(id).GetImage();
     m.image_index = image_index;
     m.samples = samples;
     m.ref = ref;
-    target_memo.insert_or_assign(block, m);
+    target_memo.insert_or_assign(XXH3_64bits(m.block.data(), block_size), m);
 }
 
 bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, BufferRef& out) {
