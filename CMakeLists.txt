@@ -1195,6 +1195,27 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/native_ir/native_regs.h
                src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
                src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
+               src/video_core/renderer_vulkan/native_g4/g4_guest.h
+               src/video_core/renderer_vulkan/native_g4/g4_layout.h
+               src/video_core/renderer_vulkan/native_g4/g4_ops.h
+               src/video_core/renderer_vulkan/native_g4/g4_shader.h
+               src/video_core/renderer_vulkan/native_g4/g4_shader.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_pass_table.inc
+               src/video_core/renderer_vulkan/native_g4/g4_passes.h
+               src/video_core/renderer_vulkan/native_g4/g4_lcue.h
+               src/video_core/renderer_vulkan/native_g4/g4_lcue.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_recorder.h
+               src/video_core/renderer_vulkan/native_g4/g4_recorder.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_context.h
+               src/video_core/renderer_vulkan/native_g4/g4_context.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_exec.h
+               src/video_core/renderer_vulkan/native_g4/g4_exec.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_install.h
+               src/video_core/renderer_vulkan/native_g4/g4_install.cpp
+               src/video_core/renderer_vulkan/native_g4/g4_trace.h
+               src/video_core/renderer_vulkan/native_g4/g4_trace.cpp
+               src/video_core/renderer_vulkan/native_g4/bridge/fork_g4_device.h
+               src/video_core/renderer_vulkan/native_g4/bridge/fork_g4_device.cpp
                src/video_core/renderer_vulkan/native_ir/ir_verify.cpp
                src/video_core/renderer_vulkan/native_ir/ir_verify.h
                src/video_core/renderer_vulkan/liverpool_to_vk.h

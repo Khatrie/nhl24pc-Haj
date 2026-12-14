@@ -19,6 +19,10 @@
 #include "video_core/perf_counters.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/native_ir/ir_translator.h"
+#include "video_core/renderer_vulkan/native_g4/bridge/fork_g4_device.h"
+#include "video_core/renderer_vulkan/native_g4/g4_context.h"
+#include "video_core/renderer_vulkan/native_g4/g4_recorder.h"
+#include "video_core/renderer_vulkan/native_g4/g4_trace.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include <algorithm>
 #include <array>
@@ -542,6 +546,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 case PM4CmdNop::PayloadType::PatchedFlipEop: {
+                    Vulkan::NativeG4::BatchPool::Instance().Reclaim(
+                        Vulkan::NativeG4::EngineFrame());
+                    Vulkan::NativeG4::Trace::OnFlip();
                     // nhlport: on real hardware the flip is driven by an end-of-pipe interrupt
                     // that is also delivered to every equeue registered for kEqEventGfxEop.
                     // NHL 24 (Frostbite) writes all of its GPU fences without interrupts and
@@ -576,6 +583,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             }
                         },
                         0, ~0ULL);
+                    break;
+                }
+                case PM4CmdNop::PayloadType::NativeG4Batch: {
+                    // nhlport: native G4GPU ops recorded where the engine used to write packets.
+                    // A batch that waits on a label resumes here after the yield.
+                    u64 id{};
+                    u32 gen{};
+                    if (rasterizer && Vulkan::NativeG4::ParseBatchNop(
+                                          {nop->data_block, nop->header.count.Value() + 1u}, id,
+                                          gen)) {
+                        Vulkan::NativeG4::ForkDevice device{*this, *rasterizer};
+                        while (Vulkan::NativeG4::RunNativeBatch(id, gen, device) ==
+                               Vulkan::NativeG4::RunResult::Blocked) {
+                            YIELD_GFX();
+                        }
+                    }
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
@@ -1400,6 +1423,18 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         switch (opcode) {
         case PM4ItOpcode::Nop: {
             const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+            u64 id{};
+            u32 gen{};
+            // nhlport: native G4GPU batch recorded by the engine's compute context.
+            if (rasterizer && nop->header.count.Value() != 0 &&
+                Vulkan::NativeG4::ParseBatchNop({nop->data_block, nop->header.count.Value() + 1u},
+                                                id, gen)) {
+                Vulkan::NativeG4::ForkDevice device{*this, *rasterizer};
+                while (Vulkan::NativeG4::RunNativeBatch(id, gen, device) ==
+                       Vulkan::NativeG4::RunResult::Blocked) {
+                    YIELD_ASC(vqid);
+                }
+            }
             break;
         }
         case PM4ItOpcode::IndirectBuffer: {

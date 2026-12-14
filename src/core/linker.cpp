@@ -26,6 +26,8 @@
 #include "core/linker.h"
 #include "core/native_rc2.h"
 #include "core/vtable_tracer.h"
+#include "video_core/renderer_vulkan/native_g4/g4_install.h"
+#include "video_core/renderer_vulkan/native_g4/g4_trace.h"
 #include "core/memory.h"
 #include "core/tls.h"
 #include "ipc/ipc.h"
@@ -94,6 +96,15 @@ void Linker::Execute(const std::vector<std::string>& args) {
 
     // Relocate all modules
     RelocateAllImports();
+
+    // nhlport: native G4GPU slots (dispatch, barriers, waits, user SRT) replace the engine's
+    // packet writers. Every slot is checked against eboot 1.00 first; a mismatch changes nothing.
+    {
+        const auto r = Vulkan::NativeG4::Install(module->GetBaseAddress());
+        LOG_INFO(Core_Linker, "native G4GPU: {} slots patched, {} mismatched", r.patched,
+                 r.mismatched);
+        Vulkan::NativeG4::Trace::Install();
+    }
 
     // libkernel entry is responsible for initializing malloc-related elements of libSceLibcInternal
     // this is done through calling _malloc_init, and sceLibcInternalMemoryMutexEnable.
