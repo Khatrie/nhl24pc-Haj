@@ -17,6 +17,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/perf_counters.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -76,6 +77,14 @@ SubRange ToSubRange(const VideoCore::SubresourceRange& r) {
 
 vk::SampleCountFlagBits ToSamples(u32 n) {
     return static_cast<vk::SampleCountFlagBits>(std::max(n, 1u));
+}
+
+bool ConsumeAttachmentClear(VideoCore::TextureCache& cache, VAddr address, u32 slice) {
+    if (!address || slice >= 32 || !cache.IsMetaCleared(address, slice)) {
+        return false;
+    }
+    cache.TouchMeta(address, slice, false);
+    return true;
 }
 
 } // Anonymous namespace
@@ -217,11 +226,17 @@ void ForkBackend::FlushPendingBarriers() {
 // --- ResourceResolver ------------------------------------------------------------------------
 
 bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
-    if (ReplayTarget(cb_block, CbBlockSize, false, out)) {
-        return true;
-    }
     AmdGpu::ColorBuffer cb;
     std::memcpy(&cb, reinterpret_cast<const void*>(cb_block), sizeof(cb));
+    if (ReplayTarget(cb_block, CbBlockSize, false, out)) {
+        out.pending_clear =
+            ConsumeAttachmentClear(rasterizer.GetTextureCache(), cb.CmaskAddress(),
+                                   out.range.base_layer);
+        if (out.pending_clear) {
+            out.pending_color = LiverpoolToVK::ColorBufferClearValue(cb).color.uint32;
+        }
+        return true;
+    }
     if (!cb) {
         return false;
     }
@@ -250,11 +265,18 @@ bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
     image.usage.render_target = 1u;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
     KeepTarget(cb_block, CbBlockSize, id.index, cb.NumSamples(), out);
+    out.pending_clear = ConsumeAttachmentClear(tc, cb.CmaskAddress(), out.range.base_layer);
+    if (out.pending_clear) {
+        out.pending_color = LiverpoolToVK::ColorBufferClearValue(cb).color.uint32;
+    }
     return true;
 }
 
 bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
+    const VAddr htile = VAddr{RdGuest<u32>(db_block, DbOffHtileBase)} << 8;
     if (ReplayTarget(db_block, DbBlockSize, true, out)) {
+        out.pending_clear =
+            ConsumeAttachmentClear(rasterizer.GetTextureCache(), htile, out.range.base_layer);
         return true;
     }
     AmdGpu::DepthBuffer db;
@@ -265,7 +287,6 @@ bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
     AmdGpu::DepthView view_reg;
     std::memcpy(&view_reg, reinterpret_cast<const u8*>(db_block) + DbOffDepthView,
                 sizeof(view_reg));
-    const VAddr htile = VAddr{RdGuest<u32>(db_block, DbOffHtileBase)} << 8;
     AmdGpu::CbDbExtent hint{};
     hint.raw = RdGuest<u32>(db_block, DbOffExtent);
     // A writable attachment: the IR's DepthStencilState decides per draw what is written.
@@ -294,6 +315,7 @@ bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
     out.has_stencil = image.info.props.has_stencil != 0;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
     KeepTarget(db_block, DbBlockSize, id.index, 0, out);
+    out.pending_clear = ConsumeAttachmentClear(tc, htile, out.range.base_layer);
     return true;
 }
 

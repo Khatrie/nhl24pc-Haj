@@ -67,6 +67,8 @@ struct AttachmentRef {
     u32 layers = 1;
     bool has_depth = false;   ///< depth attachments only
     bool has_stencil = false; ///< depth attachments only
+    bool pending_clear = false;
+    std::array<u32, 4> pending_color{};
 };
 
 /// A resource object referenced by copies and transitions (Rc2Ps4Buffer / Rc2Ps4Texture).

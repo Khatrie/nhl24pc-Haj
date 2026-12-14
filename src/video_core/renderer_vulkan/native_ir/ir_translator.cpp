@@ -482,11 +482,12 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
             continue;
         }
         pass.color_valid[i] = true;
+        const bool explicit_clear = (b.rt_flags[i] & 1) != 0;
         d.color[i] = PassColor{
             .view = pass.color[i].view,
             .layout = vk::ImageLayout::eColorAttachmentOptimal,
-            .clear = (b.rt_flags[i] & 1) != 0,
-            .clear_value = b.clear_color[i],
+            .clear = explicit_clear || pass.color[i].pending_clear,
+            .clear_value = explicit_clear ? b.clear_color[i] : pass.color[i].pending_color,
         };
         if (!have_size) {
             d.width = pass.color[i].width;
@@ -498,14 +499,15 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
     if (b.depth && be.resolver->ResolveDepthTarget(b.depth, pass.depth)) {
         pass.depth_valid = true;
         const AttachmentRef& z = pass.depth;
+        const bool explicit_clear = (b.ds_clear_flags & DsClearDepth) != 0;
         d.depth = PassDepth{
             .view = z.view,
             .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
             .has_depth = z.has_depth,
             .has_stencil = z.has_stencil,
-            .clear_depth = z.has_depth && (b.ds_clear_flags & DsClearDepth) != 0,
+            .clear_depth = z.has_depth && (explicit_clear || z.pending_clear),
             .clear_stencil = z.has_stencil && (b.ds_clear_flags & DsClearStencil) != 0,
-            .depth_value = b.clear_depth,
+            .depth_value = explicit_clear ? b.clear_depth : native_regs.Get().depth_clear,
             .stencil_value = b.clear_stencil,
         };
         if (!have_size) {
