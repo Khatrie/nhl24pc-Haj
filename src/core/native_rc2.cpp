@@ -39,6 +39,9 @@ constexpr u64 EncoderDcb = 0x900;
 constexpr u64 DcbBegin = 0;
 constexpr u64 DcbEnd = 8;
 constexpr u64 DcbCursor = 0x10;
+constexpr u64 DcbCallback = 0x18;
+constexpr u64 DcbCallbackData = 0x20;
+constexpr u64 ChunkHeadroom = 0x800;
 
 constexpr u32 NopDwords = 4;
 constexpr u32 NopHeader = (3u << 30) | ((NopDwords - 2) << 16) | (0x10u << 8);
@@ -61,7 +64,7 @@ std::unique_ptr<Xbyak::CodeGenerator> slot_code;
 std::unique_ptr<Xbyak::CodeGenerator> handler_code;
 u64 exec_begin{};
 u64 exec_end{};
-bool chunk_switch_logged{};
+u32 chunk_switches{};
 
 template <typename T>
 T& At(u64 address) {
@@ -158,28 +161,22 @@ bool Captured(u8 op) {
 /// run is copied into the encoder's snapshot instead.
 void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     const u64 dcb = At<u64>(encoder + EncoderDcb);
-    const u64 begin = At<u64>(dcb + DcbBegin);
-    const u64 end = At<u64>(dcb + DcbEnd);
-    std::scoped_lock lock{mutex};
+    std::unique_lock lock{mutex};
     Segment& segment = segments[encoder];
     if (segment.pending) {
-        if (segment.dcb == dcb && segment.begin == begin && segment.end == end) {
+        if (segment.dcb == dcb && segment.begin == At<u64>(dcb + DcbBegin) &&
+            segment.end == At<u64>(dcb + DcbEnd)) {
             At<u64>(dcb + DcbCursor) = KeepSideEffects(segment.pending, At<u64>(dcb + DcbCursor));
-            segment.cursor = At<u64>(dcb + DcbCursor);
         } else {
-            if (!chunk_switch_logged) {
-                chunk_switch_logged = true;
-                LOG_WARNING(Render_Vulkan, "native RC2: DCB chunk switched inside a record");
+            if (chunk_switches++ < 8) {
+                LOG_WARNING(Render_Vulkan, "native RC2: DCB chunk switched inside op {} record",
+                            record[0]);
             }
-            At<u64>(dcb + DcbCursor) = begin;
-            segment.dcb = dcb;
-            segment.begin = begin;
-            segment.end = end;
-            segment.cursor = begin;
+            At<u64>(dcb + DcbCursor) = At<u64>(dcb + DcbBegin);
         }
         segment.pending = 0;
+        segment.cursor = At<u64>(dcb + DcbCursor);
     }
-    const u64 cursor = At<u64>(dcb + DcbCursor);
     const u8 op = record[0];
     if (op == static_cast<u8>(Op::CallCommandList)) {
         ++segment.depth;
@@ -191,12 +188,25 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
         }
     }
     if (!Captured(op)) {
-        segment.cursor = cursor;
+        segment.cursor = At<u64>(dcb + DcbCursor);
         return;
     }
-    const bool moved = !segment.snapshot || segment.dcb != dcb || segment.begin != begin ||
-                       segment.end != end || segment.cursor != cursor;
-    if (moved && !BeginSegment(dcb, segment)) {
+    if (At<u64>(dcb + DcbEnd) - At<u64>(dcb + DcbCursor) < ChunkHeadroom) {
+        const auto chunk_full =
+            reinterpret_cast<bool(PS4_SYSV_ABI*)(u64, u32, u64)>(At<u64>(dcb + DcbCallback));
+        lock.unlock();
+        const bool switched =
+            chunk_full && chunk_full(dcb, ChunkHeadroom / 4, At<u64>(dcb + DcbCallbackData));
+        lock.lock();
+        if (switched && segment.snapshot) {
+            segment.cursor = At<u64>(dcb + DcbCursor);
+        }
+    }
+    const u64 begin = At<u64>(dcb + DcbBegin);
+    const u64 end = At<u64>(dcb + DcbEnd);
+    const u64 cursor = At<u64>(dcb + DcbCursor);
+    const bool continues = segment.snapshot && segment.cursor == cursor;
+    if (!continues && !BeginSegment(dcb, segment)) {
         LOG_ERROR(Render_Vulkan, "native RC2: no room for the list NOP, record kept as PM4");
         segment = {};
         return;
