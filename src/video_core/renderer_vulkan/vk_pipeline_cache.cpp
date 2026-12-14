@@ -1186,7 +1186,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     p2g_capture_ok = true;
     p2g_stage_program.fill(nullptr);
     p2g_stage_perm_info.fill(nullptr);
-    const GraphicsPipeline* pipeline = GetGraphicsPipelineFull(params);
+    const GraphicsPipeline* pipeline =
+        regs_source ? GetNativeGraphicsPipelineFull(params) : GetGraphicsPipelineFull(params);
     if (reused) {
         ++p2g_stats.verified;
         bool replay_ok = infos == reused_infos && modules == reused_modules &&
@@ -1241,6 +1242,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const AmdGpu::Regs& r
                                                            const DrawIndirectParams params) {
     WaitPipelines();
     regs_source = &regs;
+    if (p2g_verify) {
+        const auto* verified = GetGraphicsPipeline(params);
+        regs_source = nullptr;
+        return verified;
+    }
     const GraphicsPipeline* pipeline = nullptr;
     if (p2g_enabled) {
         ++p2g_stats.lookups;
