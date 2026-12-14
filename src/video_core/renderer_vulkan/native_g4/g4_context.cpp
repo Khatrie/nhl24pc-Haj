@@ -20,8 +20,12 @@ std::unordered_map<u64, std::unique_ptr<ContextState>> g_states;
 
 struct AtomicCounters {
     std::atomic<u64> dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{},
-        decompress_skipped{}, user_srt{}, record_failed{};
+        decompress_skipped{}, user_srt{}, record_failed{}, tracker_added{}, srv_decompress{};
 } g_counters;
+
+// Context vtable slots of the decompress functions (C: g4_install.cpp entries 60/61).
+inline constexpr u32 SlotDecompressColor = 60;
+inline constexpr u32 SlotDecompressDepth = 61;
 
 u64 GfxOf(u64 ctx) {
     return Rd<u64>(ctx + Ctx::Gfx);
@@ -76,7 +80,55 @@ void FlushSamplers(u64 ctx, const CsProgramView& prog, NativeLcue& lcue) {
     });
 }
 
-// 0x5c0ab80(ctx, 0): CS SRVs. (C, except the decompress and tracking side paths, see below)
+// SRV side of the per-frame resource tracker, as 0x5c0ab80 (graphics) and 0x5c17180 (compute)
+// run it for a texture SRV before binding it. (C) Both are byte-for-byte the same here:
+//  - first use this frame: 0x5bf3560 adds the resource (AddRef, released by slot 130 at the
+//    end-of-frame kick) and both state records are set to "all subresources, clean";
+//  - later use: if the current record says the view's subresources were written compressed,
+//    the context's decompress runs. That is vtable slot 60 (colour) / 61 (depth), which is
+//    the same function the guest calls directly (0x5c06620/0x5c06c80, compute 0x5c127c0/
+//    0x5c13200), so whatever is installed there (native or guest) handles it.
+// Without this, a texture read only by native compute had no keep-alive until the kick, and
+// later binds in the same frame saw a tracker that never heard of the read (G1 / T7).
+void TrackSrvTexture(u64 ctx, u64 view) {
+    const u64 res = Rd<u64>(view + View::Resource);
+    if (res == 0 || (Rd<u8>(res + Resource::TrackFlags) & 2) == 0) {
+        return;
+    }
+    const u32 n = Rd<u32>(ctx + Ctx::TrackerIndex);
+    const u8 view_mask = Rd<u8>(view + View::SubresourceMask);
+    if ((Rd<u8>(res + Resource::TrackedBits + n) & 1) == 0) {
+        const u32 slot = CallImage<u32>(TrackerAdd, ctx + Ctx::Tracker, res - Resource::TrackerBias);
+        // (C) esi = 0xffffffff << [view+0x100] (x86 masks the count to 5 bits), low byte inverted.
+        const u32 shifted = 0xffffffffu << (Rd<u8>(view + View::SubresourceBits) & 31u);
+        const u8 clean = static_cast<u8>(~shifted) | view_mask;
+        for (const u32 list : {Ctx::TrackerEntryRecords, Ctx::TrackerStateRecords}) {
+            const u64 rec = Rd<u64>(Rd<u64>(ctx + list) + slot * 8ull);
+            Wr<u64>(rec, TrackerRecord::Header);
+            Wr<u8>(rec + TrackerRecord::Shadow, clean);
+            Wr<u8>(rec + TrackerRecord::NeedsDecompress, clean);
+        }
+        ++g_counters.tracker_added;
+        return;
+    }
+    const u16 slot = Rd<u16>(res + Resource::TrackerSlot + n * 2ull);
+    const u64 rec = Rd<u64>(Rd<u64>(ctx + Ctx::TrackerStateRecords) + slot * 8ull);
+    const u8 hazard = Rd<u8>(rec + TrackerRecord::NeedsDecompress) &
+                      Rd<u8>(rec + TrackerRecord::Written) & view_mask;
+    if (hazard == 0) {
+        return;
+    }
+    const u16 kind = Rd<u16>(view + View::DecompressFlags);
+    if (kind & 2) {
+        CallVirtual<void>(ctx, SlotDecompressDepth * 8u, view);
+        ++g_counters.srv_decompress;
+    } else if (kind & 1) {
+        CallVirtual<void>(ctx, SlotDecompressColor * 8u, view, u64{0}, u32{0});
+        ++g_counters.srv_decompress;
+    }
+}
+
+// 0x5c0ab80(ctx, 0) graphics / 0x5c17180(ctx, 0) compute: CS SRVs. (C)
 void FlushSrvs(u64 ctx, const CsProgramView& prog, NativeLcue& lcue, u32 frame) {
     const u64 b = Binding(ctx);
     const bool stamp = Rd<u32>(ctx + Ctx::Type) == 0;
@@ -89,11 +141,7 @@ void FlushSrvs(u64 ctx, const CsProgramView& prog, NativeLcue& lcue, u32 frame) 
         }
         const u64 type = CallVirtual<u64>(view, 0);
         if (InClassRange(type, SrvTextureClassRange)) {
-            // Texture SRV. The guest also (a) runs a DCC/HTILE decompress when the view's
-            // flags at +0x106 ask for it and (b) logs the use in the resource tracker
-            // (0x5bf3560). (a) has nothing to do on the fork: render targets are never stored
-            // compressed. (b) only feeds slot 130's kick-off bookkeeping. (I: tracer check
-            // README T7 confirms nothing reads the tracker for G4GPU compute passes.)
+            TrackSrvTexture(ctx, view); // guest order: tracker, frame stamp, LCUE
             if (stamp) {
                 Wr<u32>(view + View::FrameStamp, frame);
             }
@@ -107,7 +155,9 @@ void FlushSrvs(u64 ctx, const CsProgramView& prog, NativeLcue& lcue, u32 frame) 
     });
 }
 
-// 0x5c0ae80(ctx, 0): CS UAVs. (C)
+// 0x5c0ae80(ctx, 0): CS UAVs. (C) The frame stamp is written only for the two classes the
+// guest binds (buffer UAV, texture); any other class is skipped entirely, as the guest does
+// (G3: stamping an unknown class would write into an object of another layout).
 void FlushUavs(u64 ctx, const CsProgramView& prog, NativeLcue& lcue, u32 frame) {
     const u64 b = Binding(ctx);
     const u64 mask = Rd<u64>(b + B::UavDirty) & prog.UavMask();
@@ -121,6 +171,8 @@ void FlushUavs(u64 ctx, const CsProgramView& prog, NativeLcue& lcue, u32 frame) 
             lcue.SetRwBuffer(Stage::Cs, slot, Rd<u64>(view + View::UavBufferVSharp));
         } else if (InClassRange(type, SrvTextureClassRange)) {
             lcue.SetRwTexture(Stage::Cs, slot, view + View::UavTSharp);
+        } else {
+            return;
         }
         if (const u64 res = Rd<u64>(view + View::Resource)) {
             Wr<u32>(res + Resource::UavFrameStamp, frame);
@@ -405,6 +457,8 @@ SlotCounters GetSlotCounters() {
     c.decompress_skipped = g_counters.decompress_skipped;
     c.user_srt = g_counters.user_srt;
     c.record_failed = g_counters.record_failed;
+    c.tracker_added = g_counters.tracker_added;
+    c.srv_decompress = g_counters.srv_decompress;
     return c;
 }
 

@@ -21,6 +21,11 @@ inline constexpr u64 ShaderDatabase = 0xba155a8;       // Ps4ShaderProgramDataba
 inline constexpr u64 SrvTextureClassRange = 0xa974cf0; // u16 first, u16 last (texture views)
 inline constexpr u64 UavBufferClassRange = 0xa974e70;  // u16 first, u16 last (buffer UAVs)
 inline constexpr u64 CopyConstantsToTransient = 0x5c0b0d0; // (out*, device, size, src): CPU only
+// Per-frame resource tracker (C: 0x5bf3560, called from the SRV flushes 0x5c0ab80 / 0x5c17180):
+// (tracker = ctx+0x60280, resource - 0x10) -> u32 tracker slot. AddRef (vf 0x18) on the
+// resource, appends it to the tracker list and two 4+4n-byte state records. CPU only: grows
+// through 0x5bf38b0 / 0xde2f80 (allocators, memmove). Slot 130 (0x5bf9900) releases the list.
+inline constexpr u64 TrackerAdd = 0x5bf3560;
 inline constexpr u64 EngineToGnmStage = 0x952c1e0;     // u8[5], index engineStage-1, default 2
 
 // --- G4GPU context object (ctx = this) (C) ----------------------------------------------------
@@ -41,6 +46,10 @@ inline constexpr u32 CsProgram = 0x600b0;
 inline constexpr u32 PsProgramCached = 0x600c0;
 inline constexpr u32 VsProgramCached = 0x600c8;
 inline constexpr u32 PendingBarriers = 0x60274;  // u32, consumed by 0x5bfa480
+inline constexpr u32 Tracker = 0x60280;          // resource tracker object (0x5bf3560 this)
+inline constexpr u32 TrackerIndex = 0x60288;     // u32 per-context tracker number n
+inline constexpr u32 TrackerEntryRecords = 0x60ab8; // u64* [slot] -> record (state at first use)
+inline constexpr u32 TrackerStateRecords = 0x612e0; // u64* [slot] -> record (current state)
 } // namespace Ctx
 
 // --- Gnmx GfxContext (gfx = [ctx+0x60070]) (C) -------------------------------------------------
@@ -216,13 +225,29 @@ inline constexpr u32 Resource = 0x10;    // backing texture / buffer object
 inline constexpr u32 FrameStamp = 0x28;  // u32, graphics SRV buffer views
 inline constexpr u32 SrvBufferVSharp = 0xc8; // -> 16 B V#
 inline constexpr u32 UavBufferVSharp = 0xd0; // -> 16 B V#
+inline constexpr u32 SubresourceBits = 0x100; // u8: subresource count as a shift (C)
 inline constexpr u32 DecompressFlags = 0x106; // bit0 colour, bit1 depth
+inline constexpr u32 SubresourceMask = 0x10a; // u8: subresources this view covers (C)
 inline constexpr u32 SrvTSharp = 0x148;  // 32 B T# inline
 inline constexpr u32 UavTSharp = 0x168;  // 32 B T# inline
 } // namespace View
 namespace Resource {
 inline constexpr u32 UavFrameStamp = 0x18; // [[view+0x10]+0x18] = frame counter (UAV flush)
+inline constexpr u32 TrackFlags = 0xc;     // u8: bit1 = tracked per frame, bit3 = count inline at +0x20
+inline constexpr u32 TrackedBits = 0x20;   // u8 [n]: bit0 = already in tracker n this frame
+inline constexpr u32 TrackerSlot = 0x30;   // u16 [n]: slot in tracker n
+inline constexpr u32 TrackerBias = 0x10;   // 0x5bf3560 takes the object 0x10 below this pointer
 } // namespace Resource
+
+// --- Tracker state record (C: 0x5c0ab80, 0x5bf97b0, 0x7317e10) ----------------------------------
+// u64 header 0x01010001, then u8 masks: +4 needs-decompress, +5 written, +6/+7 shadow copies.
+// A read triggers the decompress when [+4] & [+5] & view mask is non-zero.
+namespace TrackerRecord {
+inline constexpr u64 Header = 0x01010001;
+inline constexpr u32 NeedsDecompress = 4;
+inline constexpr u32 Written = 5;
+inline constexpr u32 Shadow = 6;
+} // namespace TrackerRecord
 
 // --- Barrier flags at ctx+0x60274 (C, 0x5bfa480) ------------------------------------------------
 namespace BarrierBits {
