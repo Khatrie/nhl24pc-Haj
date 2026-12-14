@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bitset>
+#include <cstring>
 
 #include "common/types.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -180,6 +181,83 @@ struct StageSpecialization {
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
         }
+    }
+
+    /// nhlport (P2-G signature): feeds `sink` every guest bit Assign reads from the stage's
+    /// sharps, taken after the same GetSharp post-ops, in a fixed order. For one info, runtime
+    /// info, start binding and fetch shader, two walks that feed the same words give the same
+    /// specialization. Keep in step with Assign: a sharp field Assign starts reading has to be
+    /// fed here too. `sink(u32)` returns false to stop the walk; the walk then returns false.
+    template <typename Sink>
+    static bool WalkSignature(const Info& info, const Gcn::FetchShaderData& fetch, Sink&& sink) {
+        const auto word = [](const auto& sharp, u32 index) {
+            u32 value;
+            std::memcpy(&value, reinterpret_cast<const u8*>(&sharp) + index * sizeof(u32),
+                        sizeof(u32));
+            return value;
+        };
+        // V#: dst_sel 0-11, num_format 12-14, data_format 15-18 of word 3.
+        constexpr u32 BufferFormatBits = 0x0007FFFFu;
+        // V#: element_size 19-20, index_stride 21-22 of word 3, read with swizzle_enable.
+        constexpr u32 BufferSwizzleBits = 0x00780000u;
+        // V#: stride 16-29 and swizzle_enable 31 of word 1.
+        constexpr u32 BufferStrideBits = 0xBFFF0000u;
+        constexpr u32 BufferSwizzleEnable = 0x80000000u;
+        // T#: data_format 20-25 and num_format 26-29 of word 1.
+        constexpr u32 ImageFormatBits = 0x3FF00000u;
+        // T#: dst_sel 0-11, base_level 12-15, last_level 16-19 and type 28-31 of word 3.
+        constexpr u32 ImageViewBits = 0xF00FFFFFu;
+        // T#: width 0-13 and height 14-27 of word 2 (FMASK).
+        constexpr u32 FmaskSizeBits = 0x0FFFFFFFu;
+        // S#: force_unnormalized 15 and force_degamma 20 of word 0.
+        constexpr u32 SamplerBits = (1u << 15) | (1u << 20);
+
+        for (const auto& attrib : fetch.attributes) {
+            const auto sharp = attrib.GetSharp(info);
+            const bool valid = static_cast<bool>(sharp);
+            if (!sink(valid ? 1u : 0u) || (valid && !sink(word(sharp, 3) & BufferFormatBits))) {
+                return false;
+            }
+        }
+        for (const auto& desc : info.buffers) {
+            const auto sharp = desc.GetSharp(info);
+            const bool valid = static_cast<bool>(sharp);
+            if (!sink(valid ? 1u : 0u)) {
+                return false;
+            }
+            if (!valid) {
+                continue;
+            }
+            const u32 w1 = word(sharp, 1);
+            const u32 w3_mask = (desc.is_formatted ? BufferFormatBits : 0u) |
+                                ((w1 & BufferSwizzleEnable) ? BufferSwizzleBits : 0u);
+            if (!sink(w1 & BufferStrideBits) || !sink(word(sharp, 3) & w3_mask)) {
+                return false;
+            }
+        }
+        for (const auto& desc : info.images) {
+            const auto sharp = desc.GetSharp(info);
+            const bool valid = static_cast<bool>(sharp);
+            if (!sink(valid ? 1u : 0u) ||
+                (valid && (!sink(word(sharp, 1) & ImageFormatBits) ||
+                           !sink(word(sharp, 3) & ImageViewBits)))) {
+                return false;
+            }
+        }
+        for (const auto& desc : info.fmasks) {
+            const auto sharp = desc.GetSharp(info);
+            const bool valid = static_cast<bool>(sharp);
+            if (!sink(valid ? 1u : 0u) || (valid && !sink(word(sharp, 2) & FmaskSizeBits))) {
+                return false;
+            }
+        }
+        for (const auto& desc : info.samplers) {
+            // A null S# leaves the default (zero) specialization, which zero bits give as well.
+            if (!sink(word(desc.GetSharp(info), 0) & SamplerBits)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void ForEachSharp(auto& spec_list, auto& desc_list, auto&& func) {

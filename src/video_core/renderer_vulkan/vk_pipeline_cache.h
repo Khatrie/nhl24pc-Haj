@@ -288,6 +288,10 @@ private:
         std::vector<u32> fetch_words{};
         std::vector<std::array<u32, 4>> fetch_vsharps{};
         Shader::StageSpecialization spec{}; // specialization of the capturing full lookup
+        // nhlport (P2-G signature): the sharp bits that specialization was computed from
+        // (StageSpecialization::WalkSignature). Draws that only move addresses or sizes match
+        // it without recomputing the specialization.
+        std::vector<u32> spec_sig{};
     };
     struct ReuseMemo {
         bool valid{};
@@ -308,6 +312,7 @@ private:
         u64 reuses{};
         u64 reuse_flatbuf{};
         u64 reuse_spec{};
+        u64 reuse_sig{}; // nhlport (P2-G signature): stages matched by their sharp bits
         u64 reuse_fetch{}; // nhlport (CP60-03): flatbuf reuses of a stage with a fetch shader
         u64 miss_invalid{};
         u64 miss_state{};
