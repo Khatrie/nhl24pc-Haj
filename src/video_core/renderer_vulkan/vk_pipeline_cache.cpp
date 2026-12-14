@@ -928,7 +928,13 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
         if (st.perm_info != &info) {
             st.perm_info->pgm_base = stage_params.Base();
             st.perm_info->user_data = stage_params.user_data;
-            st.perm_info->RefreshFlatBuf();
+            // The permutation walks the same user data as the program it was compiled from.
+            if (st.perm_info->srt_info.flattened_bufsize_dw ==
+                info.srt_info.flattened_bufsize_dw) {
+                st.perm_info->flattened_ud_buf = info.flattened_ud_buf;
+            } else {
+                st.perm_info->RefreshFlatBuf();
+            }
         }
         // The stage's start binding comes from the earlier stages' permutation infos (AddBindings
         // reads image mip counts from their flattened user data), so it is checked, not assumed.
