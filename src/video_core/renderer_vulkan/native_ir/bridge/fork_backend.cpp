@@ -7,6 +7,8 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/libraries/kernel/time.h"
+#include "core/native_rc2.h"
+#include "core/native_rc2_resources.h"
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_depth.h"
@@ -36,6 +38,10 @@ constexpr u32 DbOffExtent = 0x30;
 /// The PRX's CB block is 0x40 bytes: the 15 CB_COLOR* registers in hardware order (C: +0 base,
 /// +0x10 CB_COLOR_INFO, which is AmdGpu::ColorBuffer's layout) then w | h << 16 at +0x3c (C).
 constexpr u32 CbOffExtent = 0x3c;
+constexpr u32 CbBlockSize = 0x40;
+constexpr u32 DbBlockSize = 0x34;
+/// Stage 2: target memo entries before the memo is cleared (a match has a few hundred views).
+constexpr size_t TargetMemoLimit = 4096;
 /// The encoder's per-heap descriptor page arrays (op 36 shadow = page + offset; run 17).
 constexpr u32 EncoderDescriptorPages = 0x958;
 static_assert(sizeof(AmdGpu::ColorBuffer) == CbOffExtent);
@@ -209,6 +215,9 @@ void ForkBackend::FlushPendingBarriers() {
 // --- ResourceResolver ------------------------------------------------------------------------
 
 bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
+    if (ReplayTarget(cb_block, CbBlockSize, false, out)) {
+        return true;
+    }
     AmdGpu::ColorBuffer cb;
     std::memcpy(&cb, reinterpret_cast<const void*>(cb_block), sizeof(cb));
     if (!cb) {
@@ -238,10 +247,14 @@ bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
     out.layers = std::max<u32>(view.info.range.extent.layers, 1u);
     image.usage.render_target = 1u;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    KeepTarget(cb_block, CbBlockSize, id.index, cb.NumSamples(), out);
     return true;
 }
 
 bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
+    if (ReplayTarget(db_block, DbBlockSize, true, out)) {
+        return true;
+    }
     AmdGpu::DepthBuffer db;
     std::memcpy(&db, reinterpret_cast<const void*>(db_block), sizeof(db));
     if (!db.DepthValid() && !db.StencilValid()) {
@@ -278,7 +291,64 @@ bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
     out.has_depth = db.DepthValid();
     out.has_stencil = image.info.props.has_stencil != 0;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    KeepTarget(db_block, DbBlockSize, id.index, 0, out);
     return true;
+}
+
+bool ForkBackend::ReplayTarget(u64 block, u32 block_size, bool depth, AttachmentRef& out) {
+    if (!Core::NativeRc2::Stage2Enabled()) {
+        return false;
+    }
+    const auto it = target_memo.find(block);
+    if (it == target_memo.end()) {
+        ++target_memo_misses;
+        return false;
+    }
+    TargetMemo& m = it->second;
+    auto& tc = rasterizer.GetTextureCache();
+    const VideoCore::ImageId id{m.image_index};
+    if (m.generation != tc.ImageSetGeneration() || !tc.IsImageRegistered(id) ||
+        std::memcmp(m.block.data(), reinterpret_cast<const void*>(block), block_size) != 0) {
+        target_memo.erase(it);
+        ++target_memo_misses;
+        return false;
+    }
+    VideoCore::Image& image = tc.GetImage(id);
+    if (!depth) {
+        rasterizer.GetRuntime().SetBackingSamples(&image, m.samples);
+    }
+    if (image.GetImage() != m.vk_image) {
+        target_memo.erase(it);
+        ++target_memo_misses;
+        return false;
+    }
+    tc.ReplayTarget(id, depth);
+    out = m.ref;
+    if ((++target_memo_hits & 0xFFFF) == 0) {
+        LOG_INFO(Render_Vulkan, "Stage 2: target memo {} hits, {} misses, {} entries",
+                 target_memo_hits, target_memo_misses, target_memo.size());
+    }
+    return true;
+}
+
+void ForkBackend::KeepTarget(u64 block, u32 block_size, u32 image_index, u32 samples,
+                             const AttachmentRef& ref) {
+    if (!Core::NativeRc2::Stage2Enabled()) {
+        return;
+    }
+    if (target_memo.size() >= TargetMemoLimit) {
+        target_memo.clear();
+    }
+    auto& tc = rasterizer.GetTextureCache();
+    const VideoCore::ImageId id{image_index};
+    TargetMemo m{};
+    std::memcpy(m.block.data(), reinterpret_cast<const void*>(block), block_size);
+    m.generation = tc.ImageSetGeneration();
+    m.vk_image = tc.GetImage(id).GetImage();
+    m.image_index = image_index;
+    m.samples = samples;
+    m.ref = ref;
+    target_memo.insert_or_assign(block, m);
 }
 
 bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, BufferRef& out) {
@@ -286,6 +356,16 @@ bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, Buff
         return false;
     }
     const u32 bytes = static_cast<u32>(std::min<u64>(size, 0xffffffffu));
+    if (!is_written && Core::NativeRc2::RingBacked(gpu_address, bytes)) {
+        // Stage 2: a range in an RC2 upload page is copied, never cached or protected.
+        auto& stream = rasterizer.GetBufferCache().GetStreamBuffer();
+        const u64 offset = stream.Copy(gpu_address, bytes, instance.StorageMinAlignment());
+        out.buffer = stream.Handle();
+        out.offset = offset;
+        out.size = bytes;
+        out.device_address = stream.BufferDeviceAddress() + offset;
+        return true;
+    }
     const auto [buffer, offset] =
         rasterizer.GetBufferCache().ObtainBuffer(gpu_address, bytes, is_written);
     if (!buffer) {

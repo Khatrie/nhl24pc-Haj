@@ -333,6 +333,8 @@ u64 EmitHandlerThunk(Xbyak::CodeGenerator& c, u64 original) {
 }
 
 void PS4_SYSV_ABI PatchEncoder(u64 encoder) {
+    // Encoders exist only after createDevice, so this is a safe point for the late install.
+    EnsureResourceObserver();
     std::scoped_lock lock{mutex};
     u64* table = reinterpret_cast<u64*>(encoder + EncoderHandlerTable);
     for (u32 op = 0; op < EncoderHandlers; ++op) {

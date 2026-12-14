@@ -999,6 +999,9 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/linker.cpp
          src/core/native_rc2.cpp
          src/core/native_rc2.h
+         src/core/native_rc2_observer.cpp
+         src/core/native_rc2_resources.cpp
+         src/core/native_rc2_resources.h
          src/core/vtable_tracer.cpp
          src/core/vtable_tracer.h
          src/core/linker.h

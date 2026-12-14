@@ -1,36 +1,39 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/diag_log.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_set>
+#include <xxhash.h>
 #include "common/debug.h"
+#include "common/diag_log.h"
+#include "common/io_file.h"
 #include "common/path_util.h"
 #include "common/rdtsc.h"
-#include "common/io_file.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "core/native_rc2.h"
+#include "core/native_rc2_resources.h"
 #include "shader_recompiler/resource.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/host_passes/dlss_pass.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <xxhash.h>
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <optional>
-#include <string>
-#include <unordered_set>
-#include "video_core/perf_counters.h"
-#include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -39,6 +42,52 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+namespace {
+
+void NoteRingCopy(u64 size) {
+    auto& res = Core::NativeRc2::Resources();
+    const u64 copies = res.ring_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+    const u64 bytes = res.ring_bytes.fetch_add(size, std::memory_order_relaxed) + size;
+    if ((copies & 0xFFFFF) == 0) { // about every million binds
+        LOG_INFO(Render_Vulkan,
+                 "Stage 2: {} ring copies, {} MB; {} upload pages, {} resources, {} creates, {} "
+                 "destroys",
+                 copies, bytes >> 20, res.pages.Count(), res.table.Size(),
+                 res.creates.load(std::memory_order_relaxed),
+                 res.destroys.load(std::memory_order_relaxed));
+    }
+}
+
+/// Stage 2: names the creator of a read-only bind of 8 MB or more (the hot buffer in
+/// QUESTIONS_FOR_CLOUD Q11), once per resource, at most 64 lines.
+void TraceLargeBind(VAddr addr, u64 size, bool is_written) {
+    constexpr u64 HotMin = 8_MB;
+    if (size < HotMin || !Core::NativeRc2::Stage2Enabled()) {
+        return;
+    }
+    static std::mutex trace_mutex;
+    static std::unordered_set<u64> seen;
+    const auto info = Core::NativeRc2::Resources().NamedBufferAt(addr);
+    const u64 key = info ? info->object : addr;
+    std::scoped_lock lock{trace_mutex};
+    if (seen.size() >= 64 || !seen.insert(key).second) {
+        return;
+    }
+    if (info) {
+        LOG_INFO(Render_Vulkan,
+                 "Stage 2: {} MB {} bind at {:#x} is in \"{}\" (RC2 {:#x}: gpu {:#x}, {} MB, bind "
+                 "{:#x}, heap {})",
+                 size >> 20, is_written ? "written" : "read-only", addr, info->name, info->object,
+                 info->gpu_address, info->size >> 20, info->bind_flags, info->heap_kind);
+    } else {
+        LOG_INFO(Render_Vulkan,
+                 "Stage 2: {} MB {} bind at {:#x} is in no RC2 buffer of 1 MB or more", size >> 20,
+                 is_written ? "written" : "read-only", addr);
+    }
+}
+
+} // Anonymous namespace
 
 constexpr u64 NhlTaaResolveHash = 0xdd42a1cc;
 
@@ -2870,33 +2919,49 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
                               vsharp.GetSize(), size, stage.pgm_hash);
                 }
                 steps.Lap(Diag::BufferStep::Sharp);
-                const auto [buffer, offset] = buffer_cache.ObtainBuffer(
-                    vsharp.base_address, size, desc.is_written, desc.is_formatted);
-                if (buffer == &buffer_cache.GetStreamBuffer()) {
+                TraceLargeBind(vsharp.base_address, size, desc.is_written);
+                if (!desc.is_written && Core::NativeRc2::RingBacked(vsharp.base_address, size)) {
+                    // Stage 2: RC2 constants live in upload pages the CPU fills before the list
+                    // runs and reuses only 3 frames later. Copy the bound range into the stream
+                    // ring so the page is never tracked, protected or cached.
+                    auto& vk_buffer = buffer_cache.GetStreamBuffer();
+                    const u64 offset = vk_buffer.Copy(vsharp.base_address, size, alignment);
+                    push_data.AddOffset(binding.buffer, 0);
+                    buffer_infos.emplace_back(vk_buffer.Handle(), offset, size);
+                    NoteRingCopy(size);
                     steps.Lap(Diag::BufferStep::ObtainStream);
                     Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
                 } else {
-                    steps.Lap(Diag::BufferStep::ObtainCached);
-                    Diag::CountProfile(Diag::C::draw_profile.cached_buffers, 1);
+                    const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+                        vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                    if (buffer == &buffer_cache.GetStreamBuffer()) {
+                        steps.Lap(Diag::BufferStep::ObtainStream);
+                        Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+                    } else {
+                        steps.Lap(Diag::BufferStep::ObtainCached);
+                        Diag::CountProfile(Diag::C::draw_profile.cached_buffers, 1);
+                    }
+                    const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                    const u64 adjust = offset - offset_aligned;
+                    if (adjust % 4 != 0) {
+                        LOG_WARNING(Render_Vulkan,
+                                    "Buffer binding in shader {:#x} isn't dword aligned",
+                                    stage.pgm_hash);
+                    }
+                    push_data.AddOffset(binding.buffer, adjust);
+                    buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                    bound_buffers.emplace_back(buffer, offset, size, src_access);
+                    if (desc.is_written) {
+                        Diag::CountProfile(Diag::C::draw_profile.written_buffers, 1);
+                        // Raw storage-buffer writes can also make an aliased cached image stale.
+                        VideoCore::Perf::inval_source = "shader-buffer";
+                        texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+                    }
+                    steps.Lap(Diag::BufferStep::GpuInvalidate);
+                    needs_barrier |=
+                        runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                    steps.Lap(Diag::BufferStep::AccessCheck);
                 }
-                const u64 offset_aligned = Common::AlignDown(offset, alignment);
-                const u64 adjust = offset - offset_aligned;
-                if (adjust % 4 != 0) {
-                    LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
-                                stage.pgm_hash);
-                }
-                push_data.AddOffset(binding.buffer, adjust);
-                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
-                bound_buffers.emplace_back(buffer, offset, size, src_access);
-                if (desc.is_written) {
-                    Diag::CountProfile(Diag::C::draw_profile.written_buffers, 1);
-                    // Raw storage-buffer writes can also make an aliased cached image stale.
-                    VideoCore::Perf::inval_source = "shader-buffer";
-                    texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
-                }
-                steps.Lap(Diag::BufferStep::GpuInvalidate);
-                needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
-                steps.Lap(Diag::BufferStep::AccessCheck);
             }
         }
 

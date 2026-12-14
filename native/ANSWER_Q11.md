@@ -96,11 +96,33 @@ queue+0x1c8. Those bytes are final, and the guest reuses them only after beginFr
 
 Op 35/38 V#s are built per range by ApplyResourceMeta list C (0x50500): base =
 `value & 0xfffffffffff0`, size = `(value >> 46) & ~3`, at most 0xfffc bytes (STAGE3_LAYOUTS.md 3,
-step 4). So an 8–16 MB read-only ObtainBuffer is not one op 35 V#. Two likely sources (I):
-1. The fork's BufferCache merging many small op 35 ranges that sit in one large upload page (or
-   adjacent pages) into one buffer. Check by logging the requested (addr, size) against the returned
-   buffer's range, and comparing with queue+0x148.
-2. The 16 MB `shaderVisibleBindings` heap (FrameData+0xf30), which the CPU rewrites in small parts
-   at execute. Compare the buffer base with [FrameData+0xf30].
-Either way, the 6.3 plan (copy each page's used bytes at slot 8, bind ring offsets per range) removes
-it.
+step 4). So an 8–16 MB read-only ObtainBuffer is not one op 35 V#.
+
+### 3.1 The hot 8–16 MB buffer (update 2026-12-14)
+
+The laptop ruled out the upload pages and `shaderVisibleBindings` (FrameData+0xf30). What the static
+images say about other buffers of that size:
+
+- **The PRX makes none of its own (C for the callers of 0x13a30, I that no other path does).** Its
+  committed buffers are upload pages (0x13750), the per-frame
+  FrameData heaps (shaderVisibleBindings 16 MB, samplers) and what the eboot asks for through the
+  device's createBuffer slots (0xbbc0, 0xbc80, 0xc030, 0x282d0 → 0x13a30). So the buffer is an
+  eboot request, and createBuffer passes its name to the observer (C: `onCreate(obj, res,
+  desc+0x40)` at 0x13bb6).
+- **Eboot candidates (I, sizes not in the static image):**
+  1. Frostbite's frame-resource allocator: settings `FrameResourceSegmentSize`,
+     `FrameResourceNonSegmentSize`, `FrameResourceSegmentTresholdReleaseSize` (strings 0x93559f8,
+     0x9355a85, 0x9355a11; reflection registration 0x5b7ac3b/0x5b7b998). Per-frame dynamic vertex,
+     index and constant data that is bound by address, which fits a large, read-only, CPU-rewritten
+     buffer.
+  2. Dynamic geometry rings, e.g. the decal ring (`RingBufferSizeInVerts` 0x905db97, used next to
+     `DecalLifeTime_RingBuffer`).
+  3. Instance-data streams (`ObjectTransform4x3InstanceData` and similar).
+  None of these sizes is a literal in code near buffer creation (searched for 6, 8, 10, 12, 16 MB
+  immediates in allocator/ring functions: only BugSentry 6 MB and DynamicAds 16 MB, both CPU-side).
+- **How to settle it in one run:** the Stage 2 branch (`claude/stage2-native-allocator`) logs, with
+  `NHLPORT_STAGE2_ALLOC=1`, every bind of 8 MB or more once per buffer:
+  `Stage 2: N MB read-only bind at 0x... is in "<name>" (RC2 ...: gpu ..., N MB, bind ..., heap ...)`
+  or `... is in no RC2 buffer of 1 MB or more`. The name is the eboot's own label for it. If it says
+  "no RC2 buffer", the range is not an RC2 resource at all (eboot memory bound directly), which
+  points at candidate 1 or a CPU heap.

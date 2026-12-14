@@ -3034,6 +3034,21 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     return image.FindView(desc.view_info, false);
 }
 
+void TextureCache::ReplayTarget(ImageId image_id, bool depth) {
+    Image& image = slot_images[image_id];
+    image.flags |= ImageFlagBits::GpuModified;
+    if (depth) {
+        image.usage.depth_target = 1u;
+    } else {
+        if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8)) {
+            std::unique_lock lk{download_images_mutex};
+            download_images.emplace(image_id);
+        }
+        image.usage.render_target = 1u;
+    }
+    UpdateImage(image_id);
+}
+
 void TextureCache::DumpImage(ImageId image_id) {
     auto& image = slot_images[image_id];
     const auto& info = image.info;

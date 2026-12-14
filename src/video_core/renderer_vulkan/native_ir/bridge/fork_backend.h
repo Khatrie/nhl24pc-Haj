@@ -106,6 +106,26 @@ private:
     BindingSink& bindings;
     std::unique_ptr<VideoCore::StreamBuffer> ring;
     u64 encoder = 0;
+
+    /// Stage 2 (NHLPORT_STAGE2_ALLOC=1): op 2's attachment, kept per CB/DB register block (the
+    /// block lives in the RTV/DSV view object, so the block pointer stands for the view). Reused
+    /// while the block bytes, the texture cache's image set and the image's VkImage are unchanged;
+    /// otherwise FindImage runs as before.
+    struct TargetMemo {
+        std::array<u8, 0x40> block{};
+        u64 generation = ~0ull;
+        vk::Image vk_image{};
+        u32 image_index = 0;
+        u32 samples = 0;
+        AttachmentRef ref{};
+    };
+    std::unordered_map<u64, TargetMemo> target_memo;
+    u64 target_memo_hits = 0;
+    u64 target_memo_misses = 0;
+
+    bool ReplayTarget(u64 block, u32 block_size, bool depth, AttachmentRef& out);
+    void KeepTarget(u64 block, u32 block_size, u32 image_index, u32 samples,
+                    const AttachmentRef& ref);
 };
 
 /// The native IR path on the fork's renderer: one translator and its backend, run on the GPU
