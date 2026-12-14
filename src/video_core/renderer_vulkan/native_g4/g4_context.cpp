@@ -20,7 +20,8 @@ std::unordered_map<u64, std::unique_ptr<ContextState>> g_states;
 
 struct AtomicCounters {
     std::atomic<u64> dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{},
-        decompress_skipped{}, user_srt{}, record_failed{}, tracker_added{}, srv_decompress{};
+        decompress_skipped{}, user_srt{}, record_failed{}, tracker_added{},
+        srv_color{}, srv_depth{};
 } g_counters;
 
 // Context vtable slots of the decompress functions (C: g4_install.cpp entries 60/61).
@@ -121,10 +122,10 @@ void TrackSrvTexture(u64 ctx, u64 view) {
     const u16 kind = Rd<u16>(view + View::DecompressFlags);
     if (kind & 2) {
         CallVirtual<void>(ctx, SlotDecompressDepth * 8u, view);
-        ++g_counters.srv_decompress;
+        ++g_counters.srv_depth;
     } else if (kind & 1) {
         CallVirtual<void>(ctx, SlotDecompressColor * 8u, view, u64{0}, u32{0});
-        ++g_counters.srv_decompress;
+        ++g_counters.srv_color;
     }
 }
 
@@ -458,7 +459,9 @@ SlotCounters GetSlotCounters() {
     c.user_srt = g_counters.user_srt;
     c.record_failed = g_counters.record_failed;
     c.tracker_added = g_counters.tracker_added;
-    c.srv_decompress = g_counters.srv_decompress;
+    c.srv_color = g_counters.srv_color;
+    c.srv_depth = g_counters.srv_depth;
+    c.srv_decompress = c.srv_color + c.srv_depth;
     return c;
 }
 
