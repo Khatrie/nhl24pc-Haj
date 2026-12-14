@@ -98,7 +98,7 @@ Backend ForkBackend::Get() noexcept {
 
 void ForkBackend::Execute(IrTranslator& translator, const ListSnapshot& snapshot) {
     Scheduler& scheduler = rasterizer.GetScheduler();
-    rasterizer.GetRuntime().FlushBarriers(Stream());
+    rasterizer.FlushNativeBarriers(Stream());
     SetEncoder(snapshot.encoder);
     translator.TranslateSnapshot(snapshot);
     translator.FinishSubmit();
@@ -130,6 +130,7 @@ CommandStream::Writer* ForkBackend::Stream() {
 }
 
 void ForkBackend::EndDraw() {
+    rasterizer.EndNativeDraw();
     if (Stream()) {
         rasterizer.GetScheduler().EndTail();
     }
@@ -202,7 +203,7 @@ void ForkBackend::EndRendering() {
 }
 
 void ForkBackend::FlushPendingBarriers() {
-    rasterizer.GetRuntime().FlushBarriers(Stream());
+    rasterizer.FlushNativeBarriers(Stream());
 }
 
 // --- ResourceResolver ------------------------------------------------------------------------
@@ -294,12 +295,7 @@ bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, Buff
     out.offset = offset;
     out.size = bytes;
     out.device_address = buffer->BufferDeviceAddress() + offset;
-    // Let the Runtime's buffer hazard tracking see the access, as the rasterizer does for
-    // bound buffers; FlushPendingBarriers records what it queues.
-    rasterizer.GetRuntime().AccessBuffer(
-        buffer, offset, bytes, vk::PipelineStageFlagBits2::eAllGraphics,
-        is_written ? vk::AccessFlagBits2::eShaderWrite
-                   : vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eIndexRead);
+    rasterizer.NoteNativeBuffer(buffer, offset, bytes, is_written);
     return true;
 }
 

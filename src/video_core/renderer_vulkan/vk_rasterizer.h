@@ -126,6 +126,12 @@ public:
     bool BindNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
     /// Records the vertex inputs and descriptors BindNativeDraw bound.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
+    /// Tracks a buffer the native draw reads or writes outside its descriptors.
+    void NoteNativeBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool is_written);
+    /// Records the queued barriers when a bound resource needs one.
+    void FlushNativeBarriers(CommandStream::Writer* writer);
+    /// Marks the native draw's resources as accessed and clears its bindings.
+    void EndNativeDraw();
     /// Runs a command list snapshot through the native IR translator, in order with the draws
     /// queued before it: on the bind thread when it runs.
     void ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot);

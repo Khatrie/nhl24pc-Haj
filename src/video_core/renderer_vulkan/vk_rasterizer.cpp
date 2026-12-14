@@ -914,6 +914,25 @@ void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {
     pipeline->BindResources(cmdbuf, set_writes, push_data);
 }
 
+void Rasterizer::NoteNativeBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size,
+                                  bool is_written) {
+    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, is_written);
+    bound_buffers.emplace_back(buffer, offset, size,
+                               is_written ? vk::AccessFlagBits2::eShaderWrite
+                                          : vk::AccessFlagBits2::eShaderRead |
+                                                vk::AccessFlagBits2::eIndexRead);
+}
+
+void Rasterizer::FlushNativeBarriers(CommandStream::Writer* writer) {
+    if (needs_barrier) {
+        runtime.FlushBarriers(writer);
+    }
+}
+
+void Rasterizer::EndNativeDraw() {
+    ResetBindings(false);
+}
+
 void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
                                   const AmdGpu::Regs& regs) {
     packet.push_data = MakeUserData(regs);
