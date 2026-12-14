@@ -574,11 +574,13 @@ private:
         std::array<u64, 4> tsharp{};
         u32 is_depth{};
         bool valid{};
+        u64 info_serial{};
         VideoCore::ImageInfo info{};
     };
     static constexpr size_t TEX_INFO_MEMO_ENTRIES = 512;
     bool tex_info_memo_enabled{};
     std::vector<TexInfoMemo> tex_info_memo;
+    u64 tex_info_serial{};
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     ImageBinding db_desc;
 

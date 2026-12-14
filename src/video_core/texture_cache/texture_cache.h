@@ -93,6 +93,7 @@ public:
         ImageInfo info;
         ImageViewInfo view_info;
         BindingType type{BindingType::Texture};
+        u64 info_serial{};
 
         ImageDesc() = default;
         ImageDesc(const AmdGpu::Image& image, const Shader::ImageResource& desc)
@@ -513,15 +514,16 @@ private:
     // (NHLPORT_OPT_TEX_MEMO=1). An entry is valid while image_set_generation is unchanged;
     // RegisterImage and UnregisterImage bump it.
     struct TexMemoEntry {
-        ImageInfo info{};
-        SubresourceRange view_range{};
         u64 generation{};
+        u64 info_serial{};
+        SubresourceRange view_range{};
         ImageId image_id{};
         s32 view_mip{-1};
         s32 view_slice{-1};
         BindingType type{};
         bool exact_fmt{};
         bool valid{};
+        ImageInfo info{};
     };
     static constexpr size_t TEX_MEMO_ENTRIES = 8192;
     static constexpr u64 TEX_MEMO_REPORT_INTERVAL = 500'000;

@@ -836,9 +836,11 @@ void Rasterizer::ResolveImageDescs(const AmdGpu::Image& tsharp,
                 memo.tsharp = key;
                 memo.is_depth = is_depth;
                 memo.info = VideoCore::ImageInfo{tsharp, image_desc};
+                memo.info_serial = ++tex_info_serial;
                 memo.valid = true;
             }
             desc.info = memo.info;
+            desc.info_serial = memo.info_serial;
             desc.view_info = VideoCore::ImageViewInfo{tsharp, image_desc};
             desc.type = image_desc.is_written ? VideoCore::TextureCache::BindingType::Storage
                                               : VideoCore::TextureCache::BindingType::Texture;

@@ -2633,7 +2633,9 @@ bool TextureCache::TexMemoMatches(const TexMemoEntry& entry, const ImageDesc& de
                                   bool exact_fmt) const {
     return entry.valid && entry.generation == image_set_generation &&
            entry.type == desc.type && entry.exact_fmt == exact_fmt &&
-           entry.view_range == desc.view_info.range && SameImageRequest(entry.info, desc.info);
+           entry.view_range == desc.view_info.range &&
+           ((desc.info_serial != 0 && entry.info_serial == desc.info_serial) ||
+            SameImageRequest(entry.info, desc.info));
 }
 
 ImageId TextureCache::TexMemoReplay(const TexMemoEntry& entry, ImageDesc& desc) {
@@ -2909,6 +2911,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             }
         } else if (!memo_uncacheable && image_set_generation == memo_generation) {
             memo_entry->info = info;
+            memo_entry->info_serial = desc.info_serial;
             memo_entry->view_range = desc.view_info.range;
             memo_entry->view_range.base = requested_base;
             memo_entry->generation = memo_generation;
