@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <thread>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -405,11 +406,38 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         RESUME_GFX(ce_task);
     }
 
+    // An EOS that stores into the wait packet after it (RC2 points the wait's label at the wait's
+    // own address field): the hardware CP has that packet prefetched, so the store is held until
+    // the wait has been read.
+    struct HeldEos {
+        Common::UniqueFunction<void> signal;
+        VAddr address;
+        u32 value;
+        bool gds;
+    };
+    std::optional<HeldEos> held_eos;
+    const auto release_eos = [&] {
+        if (!held_eos) {
+            return;
+        }
+        HeldEos eos = std::move(*held_eos);
+        held_eos.reset();
+        if (rasterizer) {
+            rasterizer->RunOrdered(std::move(eos.signal), eos.address, sizeof(u32),
+                                   eos.gds ? nullptr : &eos.value, sizeof(u32));
+        } else {
+            eos.signal();
+        }
+    };
+
     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
+        if (held_eos && reinterpret_cast<VAddr>(header) > held_eos->address) {
+            release_eos();
+        }
         const u32 type = header->type;
 
         switch (type) {
@@ -907,11 +935,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         }
                     }
                 };
-                if (rasterizer) {
-                    const bool gds = event_eos->command == PM4CmdEventWriteEos::Command::GdsStore;
-                    const u32 value = event_eos->DataDWord();
-                    rasterizer->RunOrdered(signal, std::bit_cast<VAddr>(event_eos->Address()),
-                                           sizeof(u32), gds ? nullptr : &value, sizeof(value));
+                const auto address = std::bit_cast<VAddr>(event_eos->Address());
+                const bool gds = event_eos->command == PM4CmdEventWriteEos::Command::GdsStore;
+                const u32 value = event_eos->DataDWord();
+                const auto* next = reinterpret_cast<const PM4Header*>(dcb.data() + count + 1);
+                const auto next_begin = reinterpret_cast<VAddr>(next);
+                const bool into_next_wait =
+                    dcb.size() > count + 1 && next->type == 3 &&
+                    next->type3.opcode == PM4ItOpcode::WaitRegMem && address >= next_begin &&
+                    address < next_begin + (next->type3.NumWords() + 1) * sizeof(u32);
+                if (into_next_wait) {
+                    release_eos();
+                    held_eos.emplace(
+                        Common::UniqueFunction<void>{std::decay_t<decltype(signal)>{signal}},
+                        address, value, gds);
+                } else if (rasterizer) {
+                    rasterizer->RunOrdered(signal, address, sizeof(u32), gds ? nullptr : &value,
+                                           sizeof(value));
                 } else {
                     signal();
                 }
@@ -1072,7 +1112,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
-                const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                const PM4CmdWaitRegMem wait_packet =
+                    *reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                const auto* wait_reg_mem = &wait_packet;
+                release_eos();
                 Diag::NoteBindDrain([&] { return !wait_reg_mem->Test(regs.reg_array); });
                 if (rasterizer &&
                     wait_reg_mem->mem_space == PM4CmdWaitRegMem::MemSpace::Memory &&
@@ -1181,6 +1224,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             break;
         }
     }
+    release_eos();
 
     if (ce_task.handle) {
         while (!ce_task.handle.done()) {

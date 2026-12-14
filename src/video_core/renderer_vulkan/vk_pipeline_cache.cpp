@@ -806,8 +806,10 @@ void PipelineCache::InitGraphicsReuse() {
         total += span.size;
     }
     p2g_regs_size = total;
-    for (auto& memo : p2g_memos) {
-        memo.regs.resize(total);
+    for (auto* memos : {&p2g_memos, &p2g_native_memos}) {
+        for (auto& memo : *memos) {
+            memo.regs.resize(total);
+        }
     }
 }
 
@@ -829,7 +831,7 @@ PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectPar
     const auto& regs = Regs();
     bool any_valid = false;
     if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs) {
-        for (auto& memo : p2g_memos) {
+        for (auto& memo : Memos()) {
             if (!memo.valid) {
                 continue;
             }
@@ -841,15 +843,17 @@ PipelineCache::ReuseMemo* PipelineCache::FindGraphicsReuse(const DrawIndirectPar
             }
         }
     } else {
-        any_valid = std::ranges::any_of(p2g_memos, &ReuseMemo::valid);
+        any_valid = std::ranges::any_of(Memos(), &ReuseMemo::valid);
     }
     ++(any_valid ? p2g_stats.miss_state : p2g_stats.miss_invalid);
     return nullptr;
 }
 
 void PipelineCache::InvalidateGraphicsReuse() {
-    for (auto& memo : p2g_memos) {
-        memo.valid = false;
+    for (auto* memos : {&p2g_memos, &p2g_native_memos}) {
+        for (auto& memo : *memos) {
+            memo.valid = false;
+        }
     }
 }
 
@@ -994,7 +998,7 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, Reuse
         }
     }
     auto& memo = matched ? *matched
-                         : *std::ranges::min_element(p2g_memos, [](const auto& a, const auto& b) {
+                         : *std::ranges::min_element(Memos(), [](const auto& a, const auto& b) {
                                return (a.valid ? a.last_use : 0) < (b.valid ? b.last_use : 0);
                            });
     for (u32 k = 0; k < memo.stages.size(); ++k) {
@@ -1192,10 +1196,40 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const AmdGpu::Regs& r
                                                            const DrawIndirectParams params) {
     WaitPipelines();
     regs_source = &regs;
-    draw_indirect_params = params;
-    const bool refreshed = RefreshGraphicsKey();
+    const GraphicsPipeline* pipeline = nullptr;
+    if (p2g_enabled) {
+        ++p2g_stats.lookups;
+        if (p2g_flush.load(std::memory_order_relaxed) &&
+            p2g_flush.exchange(false, std::memory_order_acq_rel)) {
+            InvalidateGraphicsReuse();
+        }
+        ReuseMemo* matched = FindGraphicsReuse(params);
+        pipeline = matched ? TryReuseGraphicsPipeline(*matched, params) : nullptr;
+        if (pipeline) {
+            ++p2g_stats.reuses;
+        } else {
+            if (matched) {
+                matched->valid = false;
+            }
+            p2g_capture_ok = true;
+            p2g_stage_program.fill(nullptr);
+            p2g_stage_perm_info.fill(nullptr);
+            pipeline = GetNativeGraphicsPipelineFull(params);
+            if (pipeline && p2g_capture_ok) {
+                CaptureGraphicsReuse(pipeline, matched);
+            }
+        }
+    } else {
+        pipeline = GetNativeGraphicsPipelineFull(params);
+    }
     regs_source = nullptr;
-    if (!refreshed) {
+    return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::GetNativeGraphicsPipelineFull(
+    const DrawIndirectParams params) {
+    draw_indirect_params = params;
+    if (!RefreshGraphicsKey()) {
         return nullptr;
     }
     auto [it, is_new] = native_pipelines.try_emplace(graphics_key);

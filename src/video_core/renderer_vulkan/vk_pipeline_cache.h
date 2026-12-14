@@ -191,6 +191,7 @@ private:
     // nhlport (TR P2-G): the unmodified lookup, and the consecutive-draw reuse around it.
     struct ReuseMemo;
     const GraphicsPipeline* GetGraphicsPipelineFull(const DrawIndirectParams params);
+    const GraphicsPipeline* GetNativeGraphicsPipelineFull(const DrawIndirectParams params);
     const GraphicsPipeline* TryReuseGraphicsPipeline(ReuseMemo& memo,
                                                      const DrawIndirectParams params);
     void InitGraphicsReuse();
@@ -326,6 +327,11 @@ private:
     // nhlport (CP60-03): several memos, so draws alternating between states keep their entries.
     static constexpr size_t ReuseMemoEntries = 8;
     std::array<ReuseMemo, ReuseMemoEntries> p2g_memos{};
+    /// Entries of the native IR's lookups, which alternate with the command stream's.
+    std::array<ReuseMemo, ReuseMemoEntries> p2g_native_memos{};
+    std::array<ReuseMemo, ReuseMemoEntries>& Memos() {
+        return regs_source ? p2g_native_memos : p2g_memos;
+    }
     u64 p2g_use_clock{};
     size_t p2g_regs_size{};
     ReuseStats p2g_stats{};

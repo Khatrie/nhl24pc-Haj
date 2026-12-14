@@ -98,7 +98,7 @@ Backend ForkBackend::Get() noexcept {
 
 void ForkBackend::Execute(IrTranslator& translator, const ListSnapshot& snapshot) {
     Scheduler& scheduler = rasterizer.GetScheduler();
-    rasterizer.GetRuntime().FlushBarriers();
+    rasterizer.GetRuntime().FlushBarriers(Stream());
     SetEncoder(snapshot.encoder);
     translator.TranslateSnapshot(snapshot);
     translator.FinishSubmit();
@@ -445,10 +445,10 @@ void NativeIrRunner::Execute(const ListSnapshot& snapshot, std::span<const u32> 
     if (++lists % 2000 == 0) {
         const TranslateStats& s = translator.Stats();
         LOG_INFO(Render_Vulkan,
-                 "native IR: lists={} records={} passes={} draws={} skipped={} binds={} copies={} "
-                 "stubs={}",
-                 lists, s.records, s.passes, s.draws, s.draws_skipped, s.pipeline_binds, s.copies,
-                 s.stubs_hit);
+                 "native IR: lists={} records={} passes={} resumes={} barriers={} draws={} "
+                 "skipped={} binds={} copies={} stubs={}",
+                 lists, s.records, s.passes, s.render_resumes, s.barriers, s.draws,
+                 s.draws_skipped, s.pipeline_binds, s.copies, s.stubs_hit);
     }
 }
 
