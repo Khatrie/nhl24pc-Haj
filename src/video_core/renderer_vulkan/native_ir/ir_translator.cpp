@@ -115,6 +115,90 @@ bool SnapshotList(u64 list_object, ListSnapshot& out) {
     return true;
 }
 
+namespace {
+
+constexpr u64 EncoderDescriptorPages = 0x958;
+
+template <typename T>
+void Wr(u8* r, u32 off, T value) {
+    std::memcpy(r + off, &value, sizeof(T));
+}
+
+void FreezePointer(ListSnapshot& snapshot, u8* r, u32 off) {
+    const u64 guest = Rd<u64>(r, off);
+    if (!guest) {
+        return;
+    }
+    auto& block = snapshot.blocks.emplace_back();
+    std::memcpy(block.data(), reinterpret_cast<const void*>(guest), block.size());
+    Wr<u64>(r, off, reinterpret_cast<u64>(block.data()));
+}
+
+void FoldResource(u8* r, u32 resource_off, u32 offset_off) {
+    const u64 resource = Rd<u64>(r, resource_off);
+    if (!resource) {
+        return;
+    }
+    Wr<u64>(r, offset_off, Rd<u64>(r, offset_off) + RdGuest<u64>(resource, 0x108));
+    Wr<u64>(r, resource_off, 0);
+}
+
+u64 ResolveBindRange(u32 kind, u64 raw, u64 encoder) {
+    if (kind == 2) {
+        return raw ? RdGuest<u64>(raw, 0x48) : 0;
+    }
+    const u32 heap = static_cast<u32>(raw & 1);
+    const u32 page = static_cast<u32>((raw >> 13) & 0xfff);
+    const u64 offset = heap == 0 ? (raw >> 36) & 0xfffffe0ull : (raw >> 37) & 0x7fffff0ull;
+    const u64 pages = RdGuest<u64>(encoder, EncoderDescriptorPages + 8 * heap);
+    const u64 base = pages ? RdGuest<u64>(pages, 8 * page) : 0;
+    return base ? base + offset : 0;
+}
+
+} // Anonymous namespace
+
+void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
+    u8* r = snapshot.bytes.data() + offset;
+    const Op op = RecOp(r);
+    const u16 size = RecSize(r);
+    switch (op) {
+    case Op::BeginRenderPass:
+        for (u32 i = 0; i < std::min<u32>(r[0xf], 8); ++i) {
+            FreezePointer(snapshot, r, 0x13 + 8 * i);
+        }
+        FreezePointer(snapshot, r, 0x4b);
+        FreezePointer(snapshot, r, 0x53);
+        return;
+    case Op::VertexBufferViews:
+        for (u32 i = 0; i < VertexBufferViewCount(size); ++i) {
+            FreezePointer(snapshot, r, 4 + 8 * i);
+        }
+        return;
+    case Op::VertexBufferViewDescs:
+        for (u32 d = VbDescOffset; d + VbDescStride <= size; d += VbDescStride) {
+            FoldResource(r, d, d + 8);
+        }
+        return;
+    case Op::IndexBufferViewDesc:
+        FoldResource(r, 3, 0xb);
+        return;
+    case Op::GraphicsLocalTables:
+    case Op::GraphicsPermTables:
+    case Op::ComputeLocalTables:
+    case Op::ComputePermTables: {
+        const u32 kind = (static_cast<u32>(op) - static_cast<u32>(Op::GraphicsLocalConstants)) % 3;
+        const u32 count = std::min<u32>(r[3], size > 5 ? (size - 5u) / 8u : 0u);
+        for (u32 k = 0; k < count; ++k) {
+            Wr<u64>(r, 5 + 8 * k, ResolveBindRange(kind, Rd<u64>(r, 5 + 8 * k), encoder));
+        }
+        r[0] = static_cast<u8>(static_cast<u32>(op) - kind);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
 void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
     InvalidateRecorded();
     for (const u32 run : snapshot.runs) {

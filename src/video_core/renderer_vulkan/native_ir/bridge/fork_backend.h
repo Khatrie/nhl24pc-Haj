@@ -114,6 +114,7 @@ private:
     ForkPipelines pipelines;
     ForkBackend backend;
     IrTranslator translator;
+    u64 lists = 0;
 };
 
 } // namespace Vulkan::NativeIr

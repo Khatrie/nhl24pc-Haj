@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -12,6 +13,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -348,6 +350,16 @@ ForkPipelines::~ForkPipelines() = default;
 
 const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
                                                        const AmdGpu::Regs& regs) {
+    const u32* r = regs.reg_array.data();
+    const u64 vs = (u64{r[0x2c48]} | (u64{r[0x2c49]} << 32)) << 8;
+    static std::unordered_set<u64> logged;
+    if (logged.size() < 96 && logged.insert(vs).second) {
+        LOG_INFO(Render_Vulkan,
+                 "native pipeline vs={:#x} stages={:#x} ud={:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} "
+                 "ls_pgm={:#x}",
+                 vs, r[0xa2d5], r[0x2c4c], r[0x2c4d], r[0x2c4e], r[0x2c4f], r[0x2c50], r[0x2c51],
+                 r[0x2c52], r[0x2c53], r[0x2d48]);
+    }
     const GraphicsPipeline* pipeline = rasterizer.GetPipelineCache().GetGraphicsPipeline(regs);
     if (!pipeline) {
         return nullptr;
@@ -381,7 +393,18 @@ NativeIrRunner::NativeIrRunner(const Instance& instance, Rasterizer& rasterizer)
 NativeIrRunner::~NativeIrRunner() = default;
 
 void NativeIrRunner::Execute(const ListSnapshot& snapshot) {
+    const u64 draws_before = translator.Stats().draws;
     backend.Execute(translator, snapshot);
+    VideoCore::Perf::draws.fetch_add(translator.Stats().draws - draws_before,
+                                     std::memory_order_relaxed);
+    if (++lists % 2000 == 0) {
+        const TranslateStats& s = translator.Stats();
+        LOG_INFO(Render_Vulkan,
+                 "native IR: lists={} records={} passes={} draws={} skipped={} binds={} copies={} "
+                 "stubs={}",
+                 lists, s.records, s.passes, s.draws, s.draws_skipped, s.pipeline_binds, s.copies,
+                 s.stubs_hit);
+    }
 }
 
 } // namespace Vulkan::NativeIr

@@ -39,6 +39,7 @@ public:
 
 private:
     void Write(u32 index, u32 value);
+    void WriteVsPointer(u32 sgpr, u64 address);
     void WritePackets(std::span<const u32> pm4);
 
     std::unique_ptr<AmdGpu::Regs> regs;

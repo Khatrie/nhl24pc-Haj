@@ -16,6 +16,7 @@
 
 #include <array>
 #include <bitset>
+#include <deque>
 #include <vector>
 
 #include "video_core/renderer_vulkan/native_ir/ir_format.h"
@@ -44,10 +45,16 @@ struct ListSnapshot {
     std::vector<u8> bytes;    ///< every run, each ending with its End record
     std::vector<u32> runs;    ///< start offset of each run in `bytes`
     u64 encoder = 0;          ///< the RC2 encoder the list was executed on
+    std::deque<std::array<u8, 0x40>> blocks; ///< guest blocks the records point at, copied
 };
 
 /// Copies the record runs of a list (chunk chain at [list+0xb8]). False when a run is malformed.
 bool SnapshotList(u64 list_object, ListSnapshot& out);
+
+/// Rewrites the record at `offset` in `snapshot.bytes` so it no longer depends on guest memory
+/// the game reuses before the GPU thread translates it (encoder pages, CB/DB blocks, vertex views,
+/// resource GPU addresses). Runs on the encoding thread, right after the record is copied.
+void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder);
 
 class IrTranslator {
 public:

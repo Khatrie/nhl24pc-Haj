@@ -870,7 +870,8 @@ bool Rasterizer::PrepareNativeDraw(const GraphicsPipeline* pipeline, const AmdGp
 }
 
 void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot) {
-    RunOrdered([this, snapshot = std::move(snapshot)] {
+    // The translator looks pipelines up, which the command thread does too: run it there.
+    const auto execute = [&] {
         if (!native_ir) {
             if (!NativeIr::ForkBackend::DeviceSupported(instance)) {
                 LOG_CRITICAL(Render_Vulkan, "native IR: device lacks the dynamic state it needs");
@@ -879,7 +880,14 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
             native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
         }
         native_ir->Execute(*snapshot);
-    });
+    };
+    if (OnBindPrepare()) {
+        DrainBind(BindDrain::FastPath);
+        const Diag::BindScope scope;
+        execute();
+    } else {
+        execute();
+    }
 }
 
 void Rasterizer::RecordNativeBinds(const GraphicsPipeline* pipeline) {

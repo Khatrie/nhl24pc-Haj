@@ -39,6 +39,8 @@ constexpr u32 ColorControlNormalCopy = (1u << 4) | (0xccu << 16);
 
 constexpr u32 OffPsInputList = 0x110;
 constexpr u32 OffPsInputCount = 0x120;
+constexpr u32 OffFetchShaderSgpr = 0xc4;
+constexpr u32 OffFetchShader = 0xc8;
 
 } // Anonymous namespace
 
@@ -83,6 +85,7 @@ void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
 
 NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()} {
     Write(RegColorControl, ColorControlNormalCopy);
+    Write(RegPrimitiveType, static_cast<u32>(AmdGpu::PrimitiveType::TriangleList));
 }
 
 void NativeRegs::Write(u32 index, u32 value) {
@@ -117,6 +120,9 @@ void NativeRegs::SetPipeline(u64 rc2_pipeline) {
     Write(RegDbShaderControl, ps.db_shader_control);
     Write(RegCbShaderMask, ps.cb_shader_mask);
     Write(RegStagesEn, tessellated ? 0x45u : 0u);
+    if (const u64 fetch = RdGuest<u64>(pipeline, OffFetchShader)) {
+        WriteVsPointer(RdGuest<u8>(pipeline, OffFetchShaderSgpr), fetch);
+    }
     const u64 inputs = RdGuest<u64>(pipeline, OffPsInputList);
     const u32 count = inputs ? std::min<u32>(RdGuest<u8>(pipeline, OffPsInputCount), 32) : 0;
     for (u32 i = 0; i < count; ++i) {
@@ -174,10 +180,13 @@ void NativeRegs::SetVertexTable(u64 table) {
     if (!pipeline) {
         return;
     }
-    const u32 sgpr = RdGuest<u8>(pipeline, Rc2Pipeline::OffVertexTableSgpr);
+    WriteVsPointer(RdGuest<u8>(pipeline, Rc2Pipeline::OffVertexTableSgpr), table);
+}
+
+void NativeRegs::WriteVsPointer(u32 sgpr, u64 address) {
     const u32 reg = (tessellated ? RegLsUserData : RegVsUserData) + sgpr;
-    Write(reg, static_cast<u32>(table));
-    Write(reg + 1, static_cast<u32>(table >> 32));
+    Write(reg, static_cast<u32>(address));
+    Write(reg + 1, static_cast<u32>(address >> 32));
 }
 
 void NativeRegs::WritePackets(std::span<const u32> pm4) {

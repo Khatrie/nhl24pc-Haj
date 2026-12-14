@@ -47,18 +47,21 @@ constexpr std::array<u8, 3> EndRecord = {static_cast<u8>(Op::End), 3, 0};
 struct Segment {
     u64 dcb = 0;
     u64 begin = 0;
+    u64 end = 0;
     u64 cursor = 0;
+    u64 pending = 0;
+    u32 depth = 0;
     ListSnapshot* snapshot = nullptr;
 };
 
 std::mutex mutex;
 std::unordered_map<u64, Segment> segments;
-std::unordered_map<u64, u64> cursors_before;
 std::map<u64, u64> handler_thunks;
 std::unique_ptr<Xbyak::CodeGenerator> slot_code;
 std::unique_ptr<Xbyak::CodeGenerator> handler_code;
 u64 exec_begin{};
 u64 exec_end{};
+bool chunk_switch_logged{};
 
 template <typename T>
 T& At(u64 address) {
@@ -76,15 +79,17 @@ bool MakeWritable(u64 addr, u64 size) {
 #endif
 }
 
-void AppendRecord(ListSnapshot& snapshot, const u8* record, u16 size) {
+void AppendRecord(ListSnapshot& snapshot, const u8* record, u16 size, u64 encoder) {
     auto& bytes = snapshot.bytes;
-    bytes.resize(bytes.size() - EndRecord.size());
+    const std::size_t offset = bytes.size() - EndRecord.size();
+    bytes.resize(offset);
     bytes.insert(bytes.end(), record, record + size);
     bytes.insert(bytes.end(), EndRecord.begin(), EndRecord.end());
+    Vulkan::NativeIr::FreezeRecord(snapshot, offset, encoder);
 }
 
-/// Starts a snapshot for the encoder's current DCB segment and writes the NOP that hands it to
-/// the GPU thread. False when the segment has no room for the NOP.
+/// Starts a snapshot at the DCB cursor and writes the NOP that hands it to the GPU thread. False
+/// when the chunk has no room for the NOP.
 bool BeginSegment(u64 dcb, Segment& segment) {
     const u64 cursor = At<u64>(dcb + DcbCursor);
     if (cursor + NopDwords * 4 > At<u64>(dcb + DcbEnd)) {
@@ -100,55 +105,117 @@ bool BeginSegment(u64 dcb, Segment& segment) {
     nop[2] = static_cast<u32>(pointer);
     nop[3] = static_cast<u32>(pointer >> 32);
     At<u64>(dcb + DcbCursor) = cursor + NopDwords * 4;
-    segment = {dcb, At<u64>(dcb + DcbBegin), cursor + NopDwords * 4, snapshot.release()};
+    segment.snapshot = snapshot.release();
     return true;
 }
 
+/// Moves the packets of [begin, end) that write memory or synchronise to the front of the range and
+/// returns their end. Labels the game polls or waits on must still be written once the record's
+/// drawing is native.
+u64 KeepSideEffects(u64 begin, u64 end) {
+    u64 out = begin;
+    for (u64 at = begin; at + 4 <= end;) {
+        const u32 header = At<u32>(at);
+        u64 size = 4;
+        bool keep = false;
+        if ((header >> 30) == 3) {
+            size = 4 * (u64{(header >> 16) & 0x3fff} + 2);
+            switch ((header >> 8) & 0xff) {
+            case 0x37: // WRITE_DATA
+            case 0x3c: // WAIT_REG_MEM
+            case 0x40: // COPY_DATA
+            case 0x42: // PFP_SYNC_ME
+            case 0x46: // EVENT_WRITE
+            case 0x47: // EVENT_WRITE_EOP
+            case 0x48: // EVENT_WRITE_EOS
+            case 0x49: // RELEASE_MEM
+            case 0x58: // ACQUIRE_MEM
+                keep = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (at + size > end) {
+            break;
+        }
+        if (keep) {
+            std::memmove(reinterpret_cast<void*>(out), reinterpret_cast<const void*>(at), size);
+            out += size;
+        }
+        at += size;
+    }
+    return out;
+}
+
+bool Captured(u8 op) {
+    return op != static_cast<u8>(Op::Nop) && op != static_cast<u8>(Op::End) &&
+           op != static_cast<u8>(Op::CallCommandList);
+}
+
+/// Runs before every handler. Handlers chain to the next record with a tail jump, so this is also
+/// the point where the previous record's PM4 is complete: it is dropped, and the record about to
+/// run is copied into the encoder's snapshot instead.
 void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     const u64 dcb = At<u64>(encoder + EncoderDcb);
+    const u64 begin = At<u64>(dcb + DcbBegin);
+    const u64 end = At<u64>(dcb + DcbEnd);
     std::scoped_lock lock{mutex};
     Segment& segment = segments[encoder];
-    const bool moved = segment.dcb != dcb || segment.begin != At<u64>(dcb + DcbBegin) ||
-                       segment.cursor != At<u64>(dcb + DcbCursor);
+    if (segment.pending) {
+        if (segment.dcb == dcb && segment.begin == begin && segment.end == end) {
+            At<u64>(dcb + DcbCursor) = KeepSideEffects(segment.pending, At<u64>(dcb + DcbCursor));
+            segment.cursor = At<u64>(dcb + DcbCursor);
+        } else {
+            if (!chunk_switch_logged) {
+                chunk_switch_logged = true;
+                LOG_WARNING(Render_Vulkan, "native RC2: DCB chunk switched inside a record");
+            }
+            At<u64>(dcb + DcbCursor) = begin;
+            segment.dcb = dcb;
+            segment.begin = begin;
+            segment.end = end;
+            segment.cursor = begin;
+        }
+        segment.pending = 0;
+    }
+    const u64 cursor = At<u64>(dcb + DcbCursor);
+    const u8 op = record[0];
+    if (op == static_cast<u8>(Op::CallCommandList)) {
+        ++segment.depth;
+    } else if (op == static_cast<u8>(Op::End)) {
+        if (segment.depth > 0) {
+            --segment.depth;
+        } else {
+            segment.snapshot = nullptr;
+        }
+    }
+    if (!Captured(op)) {
+        segment.cursor = cursor;
+        return;
+    }
+    const bool moved = !segment.snapshot || segment.dcb != dcb || segment.begin != begin ||
+                       segment.end != end || segment.cursor != cursor;
     if (moved && !BeginSegment(dcb, segment)) {
         LOG_ERROR(Render_Vulkan, "native RC2: no room for the list NOP, record kept as PM4");
-        segments.erase(encoder);
-        cursors_before.erase(encoder);
+        segment = {};
         return;
     }
+    segment.dcb = dcb;
+    segment.begin = begin;
+    segment.end = end;
     segment.snapshot->encoder = encoder;
-    const u16 size = *reinterpret_cast<const u16*>(record + 1);
-    AppendRecord(*segment.snapshot, record, size);
-    cursors_before[encoder] = At<u64>(dcb + DcbCursor);
+    AppendRecord(*segment.snapshot, record, *reinterpret_cast<const u16*>(record + 1), encoder);
+    segment.cursor = At<u64>(dcb + DcbCursor);
+    segment.pending = segment.cursor;
 }
 
-void PS4_SYSV_ABI AfterHandler(u64 encoder) {
-    const u64 dcb = At<u64>(encoder + EncoderDcb);
-    std::scoped_lock lock{mutex};
-    const auto it = cursors_before.find(encoder);
-    if (it == cursors_before.end()) {
-        return;
-    }
-    Segment& segment = segments[encoder];
-    const u64 begin = At<u64>(dcb + DcbBegin);
-    if (segment.dcb == dcb && segment.begin == begin) {
-        At<u64>(dcb + DcbCursor) = it->second;
-        segment.cursor = it->second;
-    } else {
-        // The handler filled the segment and the DCB moved on to a new one; the list's NOP is
-        // in the old segment, so the new one starts empty.
-        At<u64>(dcb + DcbCursor) = begin;
-        segment.dcb = dcb;
-        segment.begin = begin;
-        segment.cursor = begin;
-    }
-}
-
-/// Calls BeforeHandler(encoder, record), the original handler, then AfterHandler(encoder).
+/// Calls BeforeHandler(encoder, record) and jumps to the original handler with the arguments
+/// intact, leaving the stack as the dispatcher's tail jumps expect it.
 u64 EmitHandlerThunk(Xbyak::CodeGenerator& c, u64 original) {
     using namespace Xbyak::util;
     const u64 entry = reinterpret_cast<u64>(c.getCurr());
-    constexpr u32 frame = 0x58;
+    constexpr u32 frame = 0x38;
     c.sub(rsp, frame);
     c.mov(ptr[rsp + 0x00], rdi);
     c.mov(ptr[rsp + 0x08], rsi);
@@ -164,22 +231,10 @@ u64 EmitHandlerThunk(Xbyak::CodeGenerator& c, u64 original) {
     c.mov(rcx, ptr[rsp + 0x18]);
     c.mov(r8, ptr[rsp + 0x20]);
     c.mov(r9, ptr[rsp + 0x28]);
-    c.mov(rax, original);
-    c.call(rax);
-    c.mov(ptr[rsp + 0x30], rax);
-    c.mov(ptr[rsp + 0x38], rdx);
-    c.mov(rdi, ptr[rsp + 0x00]);
-    c.mov(rax, reinterpret_cast<u64>(&AfterHandler));
-    c.call(rax);
-    c.mov(rax, ptr[rsp + 0x30]);
-    c.mov(rdx, ptr[rsp + 0x38]);
     c.add(rsp, frame);
-    c.ret();
+    c.mov(r11, original);
+    c.jmp(r11);
     return entry;
-}
-
-bool Captured(u32 op) {
-    return op != static_cast<u32>(Op::Nop) && op != static_cast<u32>(Op::End);
 }
 
 void PS4_SYSV_ABI PatchEncoder(u64 encoder) {
@@ -187,7 +242,7 @@ void PS4_SYSV_ABI PatchEncoder(u64 encoder) {
     u64* table = reinterpret_cast<u64*>(encoder + EncoderHandlerTable);
     for (u32 op = 0; op < EncoderHandlers; ++op) {
         const u64 handler = table[op];
-        if (!Captured(op) || handler < exec_begin || handler >= exec_end) {
+        if (handler < exec_begin || handler >= exec_end) {
             continue;
         }
         auto [it, fresh] = handler_thunks.try_emplace(handler, 0);
