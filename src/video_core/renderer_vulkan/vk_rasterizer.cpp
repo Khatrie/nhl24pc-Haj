@@ -915,15 +915,15 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
 void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
     bind_res = &resource_packet;
     ResolveResources(pipeline, resource_packet, regs);
-}
-
-bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
-    if (!BindResources(pipeline)) {
-        return false;
-    }
     native_packet.pipeline = pipeline;
     native_packet.is_indexed = false;
     ResolveVertexInputs(regs, native_packet);
+}
+
+bool Rasterizer::BindNativeDraw() {
+    if (!BindResources(native_packet.pipeline)) {
+        return false;
+    }
     const bool defer = std::exchange(defer_binds, true);
     BindVertexBuffers(native_packet);
     defer_binds = defer;

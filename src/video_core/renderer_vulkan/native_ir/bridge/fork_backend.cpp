@@ -496,7 +496,7 @@ bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs
     if (lookup_lock.owns_lock()) {
         lookup_lock.unlock();
     }
-    return rasterizer.BindNativeDraw(pipeline, regs);
+    return rasterizer.BindNativeDraw();
 }
 
 void ForkPipelines::Record(const GraphicsPipelineInfo& info) {

@@ -123,7 +123,7 @@ public:
     void ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
     /// Binds what ResolveNativeDraw resolved and the vertex inputs, and queues the buffer and
     /// texture uploads. Records nothing. False when the draw must be skipped.
-    bool BindNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
+    bool BindNativeDraw();
     /// Records the vertex inputs and descriptors BindNativeDraw bound.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
     /// Tracks a buffer the native draw reads or writes outside its descriptors.
