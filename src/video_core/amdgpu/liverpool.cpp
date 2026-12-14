@@ -944,7 +944,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     dcb.size() > count + 1 && next->type == 3 &&
                     next->type3.opcode == PM4ItOpcode::WaitRegMem && address >= next_begin &&
                     address < next_begin + (next->type3.NumWords() + 1) * sizeof(u32);
-                if (into_next_wait) {
+                if (into_next_wait && !gds) {
+                    // The wait has been read by the time the store lands, so the store is dropped
+                    // once the game has reused that command memory.
+                    const u32 expected = *reinterpret_cast<const u32*>(address);
+                    release_eos();
+                    const auto store = [this, address, expected, value] {
+                        if (rasterizer) {
+                            rasterizer->OnFence();
+                            rasterizer->ResolvePendingReadbacks(address, sizeof(u32));
+                        }
+                        Core::Memory::Instance()->TryReplaceBacking(address, expected, value);
+                    };
+                    held_eos.emplace(Common::UniqueFunction<void>{store}, address, value, gds);
+                } else if (into_next_wait) {
                     release_eos();
                     held_eos.emplace(
                         Common::UniqueFunction<void>{std::decay_t<decltype(signal)>{signal}},

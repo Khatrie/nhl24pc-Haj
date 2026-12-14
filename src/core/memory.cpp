@@ -226,6 +226,26 @@ u64 MemoryManager::HashSparseMemory(VAddr virtual_addr, u64 size) {
     return XXH3_64bits_digest(&state);
 }
 
+bool MemoryManager::TryReplaceBacking(VAddr virtual_addr, u32 expected, u32 value) {
+    BeforeGuestWrite(virtual_addr, sizeof(u32));
+    std::shared_lock lk{mutex};
+    if (!IsValidMapping(virtual_addr, sizeof(u32))) {
+        return false;
+    }
+    const auto& vma = FindVMA(virtual_addr)->second;
+    if (!HasPhysicalBacking(vma)) {
+        return false;
+    }
+    const u64 start_in_vma = virtual_addr - vma.base;
+    const auto phys_handle = std::prev(vma.phys_areas.upper_bound(start_in_vma));
+    u8* backing = impl.BackingBase() + phys_handle->second.base + start_in_vma - phys_handle->first;
+    backing_write_generation.fetch_add(1, std::memory_order_acq_rel);
+    const bool replaced =
+        std::atomic_ref{*reinterpret_cast<u32*>(backing)}.compare_exchange_strong(expected, value);
+    backing_write_generation.fetch_add(1, std::memory_order_release);
+    return replaced;
+}
+
 bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     const VAddr virtual_addr = std::bit_cast<VAddr>(address);
     BeforeGuestWrite(virtual_addr, size);

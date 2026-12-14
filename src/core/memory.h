@@ -259,6 +259,9 @@ public:
 
     bool TryWriteBacking(void* address, const void* data, u64 size);
 
+    /// Writes the dword at virtual_addr only while it still holds expected.
+    bool TryReplaceBacking(VAddr virtual_addr, u32 expected, u32 value);
+
     /// nhlport (CP60-04): changes whenever TryWriteBacking writes guest memory.
     u64 BackingWriteGeneration() const noexcept {
         return backing_write_generation.load(std::memory_order_acquire);
