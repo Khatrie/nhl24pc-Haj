@@ -15,6 +15,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 #include <array>
+#include <boost/container/small_vector.hpp>
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
 
@@ -253,13 +254,13 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     ASSERT_MSG(IsValidMapping(virtual_addr, size), "Attempted to access invalid address {:#x}",
                virtual_addr);
 
-    std::vector<VirtualMemoryArea> vmas_to_write;
+    boost::container::small_vector<const VirtualMemoryArea*, 2> vmas_to_write;
     auto current_vma = FindVMA(virtual_addr);
     while (current_vma->second.Overlaps(virtual_addr, size)) {
         if (!HasPhysicalBacking(current_vma->second)) {
             break;
         }
-        vmas_to_write.emplace_back(current_vma->second);
+        vmas_to_write.emplace_back(&current_vma->second);
         current_vma++;
     }
 
@@ -270,10 +271,10 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     // nhlport (CP60-04): these writes bypass the page protection, so a cached copy of guest
     // memory cannot see them; bumped before and after so an overlapping copy is never reused.
     backing_write_generation.fetch_add(1, std::memory_order_acq_rel);
-    for (auto& vma : vmas_to_write) {
-        auto start_in_vma = std::max<VAddr>(virtual_addr, vma.base) - vma.base;
-        auto phys_handle = std::prev(vma.phys_areas.upper_bound(start_in_vma));
-        for (; phys_handle != vma.phys_areas.end(); phys_handle++) {
+    for (const VirtualMemoryArea* vma : vmas_to_write) {
+        auto start_in_vma = std::max<VAddr>(virtual_addr, vma->base) - vma->base;
+        auto phys_handle = std::prev(vma->phys_areas.upper_bound(start_in_vma));
+        for (; phys_handle != vma->phys_areas.end(); phys_handle++) {
             if (!size) {
                 break;
             }
