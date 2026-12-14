@@ -14,3 +14,9 @@ One question per line. Answers can go under each line or in a reply file.
 - Q7: In the slot-91 path, which of the 55 handlers can call the DCB grow/callback (new chunk) mid-record, and does any handler read back PM4 it wrote earlier in the same list (e.g. patching op 34's NOP from a later record)? The switch rewinds the cursor after every handler, so any later write through a saved pointer would land on the next list's packets.
 - Q8: Do ops 0 and 1 (Nop/End) write any PM4 in the slot-91 path? Ops other than 0/1 are captured.
 - Q7 partly answered locally (runtime Zydis dump): fn_2f640 dispatches only the first record (`call [table+op*8]` with rdi=enc); every handler ends with `movzx eax,[rsi+1]; lea rsi,[rsi+rax]; jmp [enc+8+8*op]` (e.g. 0x64bb2..0x64bd7), so the whole list runs as one threaded chain and the PM4 of record n is complete when handler n+1 is entered. Still open: can any handler back-patch PM4 of an earlier record?
+
+- Stage 2 input, what the native side already reads (live-verified, src/video_core/renderer_vulkan/native_ir/ir_format.h):
+  - Resource object (Rc2Resource): +0x20 kind, +0xc size, +0x108 u64 GPU address (ops 30/33 fold it into the view offset), +0xf8 counter base.
+  - Pipeline object (Rc2Pipeline): +0xd type (1/2 graphics, 3 compute), +0x90 vertex table SGPR, +0x91 tessellation (0xff none), +0x126 GDS slot (0xff none), +0xa8 VS register block, +0xe0 PS register block, +0x110/+0x120 PS input list/count, +0xc4/+0xc8 fetch shader SGPR/pointer.
+  - BeginRenderPass record holds pointers to CB blocks (15 dwords, CB_COLOR0 layout) and a DB block; the native side decodes attachments from those blocks only, not from resource objects.
+  - Still unknown and wanted for Stage 2: where a resource object keeps format/tiling/dimensions for textures, how T#s in descriptor pages map back to their resource object, and the create/release entry points.
