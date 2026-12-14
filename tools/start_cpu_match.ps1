@@ -27,7 +27,22 @@ if ($FrameDiagnostics) { $env:NHLPORT_DIAG = '1'; $env:NHLPORT_DIAG_FRAMES = '1'
 if ($CpSample) { $env:NHLPORT_DIAG = '1'; $env:NHLPORT_CP_SAMPLE = '1' }
 # Launch fully detached (ShellExecute) so closing this console window can never take the game down with it.
 $trace = Join-Path $Roots "start_cpu_match_$Name.log"
-function T($m) { $l = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m; Write-Host $l; Add-Content $trace $l }
+function Write-MatchTrace($message) {
+    $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $message
+    Write-Host $line
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            [System.IO.File]::AppendAllText($trace, "$line$([Environment]::NewLine)")
+            return
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 10) {
+                Write-Warning "Could not append to $trace. The line is available in the console."
+                return
+            }
+            Start-Sleep -Milliseconds 30
+        }
+    }
+}
 Set-Content $trace ''
 $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = $exe
@@ -36,21 +51,21 @@ $psi.Arguments = "-g `"$((Resolve-Path -LiteralPath $GamePath).Path)`" -p nhl24.
 $psi.WorkingDirectory = $root
 $psi.UseShellExecute = $true
 $p = [Diagnostics.Process]::Start($psi)
-T "launched $Name (pid $($p.Id))"
+Write-MatchTrace "launched $Name (pid $($p.Id))"
 $sw = [Diagnostics.Stopwatch]::StartNew(); $seen = $false
 while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec -and -not $p.HasExited) {
     Start-Sleep -Seconds 2
     if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Pipeline warm-up took' -Quiet)) { $seen = $true; break }
 }
 if (-not $seen) { throw 'warm-up line not seen; not sending keys' }
-T "warm-up done after $([int]$sw.Elapsed.TotalSeconds) s; waiting $StartDelaySec s"
+Write-MatchTrace "warm-up done after $([int]$sw.Elapsed.TotalSeconds) s; waiting $StartDelaySec s"
 Start-Sleep -Seconds $StartDelaySec
 $key = Join-Path $Main 'tools\game_key.ps1'
 $steps = @('n',15,'n',2,'n',2,'n',5,'c','n',1,'n',1,'n',1,'n',1,'n',5,'n')
 foreach ($s in $steps) {
-    if ($s -is [int]) { Start-Sleep -Seconds $s } else { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Keys $s | Out-Null; if ($LASTEXITCODE) { throw "Input failed for game PID $($p.Id)" }; T "pressed $s (game alive: $(-not $p.HasExited))" }
+    if ($s -is [int]) { Start-Sleep -Seconds $s } else { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Keys $s | Out-Null; if ($LASTEXITCODE) { throw "Input failed for game PID $($p.Id)" }; Write-MatchTrace "pressed $s (game alive: $(-not $p.HasExited))" }
 }
-T 'sequence sent - game is loading the match'
+Write-MatchTrace 'sequence sent - game is loading the match'
 # Self-healing start: the match is on when the frames CSV shows sustained on-ice work (1,000+
 # draws and dispatches per frame). Until then the team select (or a menu) may have missed a key:
 # resend Y and the A presses as background key messages (no window focus), up to 5 times.
@@ -90,18 +105,18 @@ for ($attempt = 0; $attempt -le 5 -and -not $p.HasExited; $attempt++) {
     }
     if ($onIce -ne $false) { break }
     if ($attempt -eq 5) { break }
-    T "match not on ice yet; retry $($attempt + 1)/5: background Y then A x6"
+    Write-MatchTrace "match not on ice yet; retry $($attempt + 1)/5: background Y then A x6"
     Send-BackgroundKey 'c'
     foreach ($i in 1..6) { Start-Sleep -Seconds 2; Send-BackgroundKey 'n' }
 }
 if ($onIce -eq $false) {
-    T 'match never reached the ice after 5 retries; closing the game'
+    Write-MatchTrace 'match never reached the ice after 5 retries; closing the game'
     [void]$p.CloseMainWindow()
     if (!$p.WaitForExit(30000)) { $p.Kill() }
     exit 3
 }
-if ($onIce) { T 'match on ice' }
-if (-not $p.HasExited) { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Shot (Join-Path $Roots "start_cpu_match_$Name.png") -WaitMs 500 | Out-Null; if (!$LASTEXITCODE) { T 'screenshot saved' } }
+if ($onIce) { Write-MatchTrace 'match on ice' }
+if (-not $p.HasExited) { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Shot (Join-Path $Roots "start_cpu_match_$Name.png") -WaitMs 500 | Out-Null; if (!$LASTEXITCODE) { Write-MatchTrace 'screenshot saved' } }
 if ($MatchSeconds -gt 0 -and !$p.HasExited) {
     $left = [Math]::Max(0, $MatchSeconds - 20)
     for ($i = 2; $ShotEverySec -gt 0 -and $left -gt $ShotEverySec -and !$p.WaitForExit(1000 * $ShotEverySec); $i++) {
@@ -113,12 +128,12 @@ if ($MatchSeconds -gt 0 -and !$p.HasExited) {
         if (!$p.WaitForExit(30000)) { throw "Match finished but game PID $($p.Id) did not close" }
     }
 }
-T "watching game; Ctrl+C or close the game when done"
+Write-MatchTrace "watching game; Ctrl+C or close the game when done"
 while (-not $p.HasExited) {
     Start-Sleep -Seconds 5
     try { $p.Refresh(); $os = Get-CimInstance Win32_OperatingSystem
-          T ("alive: private {0:N0} MB, working set {1:N0} MB, free RAM {2:N0} MB, free commit {3:N0} MB" -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($os.FreePhysicalMemory/1KB), ($os.FreeVirtualMemory/1KB)) } catch {}
+          Write-MatchTrace ("alive: private {0:N0} MB, working set {1:N0} MB, free RAM {2:N0} MB, free commit {3:N0} MB" -f ($p.PrivateMemorySize64/1MB), ($p.WorkingSet64/1MB), ($os.FreePhysicalMemory/1KB), ($os.FreeVirtualMemory/1KB)) } catch {}
 }
-T "game exited, code $($p.ExitCode)"
+Write-MatchTrace "game exited, code $($p.ExitCode)"
 # The game's replay buffer (~0.9 GB) is scratch; drop it so test roots do not fill the disk.
 Remove-Item (Join-Path $root 'user\temp\CUSA37934\_replay0.bin') -ErrorAction SilentlyContinue
