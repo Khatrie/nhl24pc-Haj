@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <cstdlib>
 #include <mutex>
 
 #ifdef _WIN32
@@ -84,7 +85,11 @@ InstallResult Install(u64 image_base) {
         !MakeWritable(compute, Layout::ContextSlots * 8ull)) {
         return result;
     }
+    const char* color = std::getenv("NHLPORT_G4_GUEST_COLOR");
     for (const SlotPatch& p : kPatches) {
+        if (p.slot == 60 && color && *color == '1') {
+            continue;
+        }
         Wr<u64>(gfx + p.slot * 8ull, reinterpret_cast<u64>(p.native));
         Wr<u64>(compute + p.slot * 8ull, reinterpret_cast<u64>(p.native));
         result.patched += 2;
