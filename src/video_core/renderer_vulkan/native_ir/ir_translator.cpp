@@ -889,6 +889,7 @@ void IrTranslator::SetRasterizer(const u8* rec) {
     // shadow acne on D32 targets in a capture).
     ds.bias_constant = static_cast<f32>(r.depth_bias);
     ds.bias_slope = r.slope_scale;
+    native_regs.SetRasterizer(r);
     dirty |= DirtyRaster;
 }
 
@@ -934,6 +935,7 @@ void IrTranslator::SetBlend(const u8* rec, u16 size) {
         target_mask |= static_cast<u32>(ds.write_mask[i]) << (4 * i);
     }
     native_regs.SetColorTargetMask(target_mask);
+    native_regs.SetBlend(rec, size);
     dirty |= DirtyBlend;
 }
 

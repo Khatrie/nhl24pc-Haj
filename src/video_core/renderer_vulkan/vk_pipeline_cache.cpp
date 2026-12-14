@@ -863,12 +863,17 @@ void PipelineCache::InvalidateGraphicsReuse() {
 
 // nhlport (CP60-03): the guest words a stage's specialization reads outside the flattened user
 // data: the fetch shader code (up to its s_setpc) and the vertex V#s it loads.
+static bool SameFetchCode(const Shader::Info& info, const u32* code,
+                          std::span<const u32> words) {
+    return Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base) == code &&
+           std::memcmp(code, words.data(), words.size_bytes()) == 0;
+}
+
 static bool SameFetchInputs(const Shader::Info& info, const u32* code,
                             std::span<const u32> words,
                             std::span<const std::array<u32, 4>> vsharps,
                             const Shader::Gcn::FetchShaderData& fetch) {
-    if (Shader::Gcn::GetFetchShaderCode(info, info.fetch_shader_sgpr_base) != code ||
-        std::memcmp(code, words.data(), words.size_bytes()) != 0) {
+    if (!SameFetchCode(info, code, words)) {
         return false;
     }
     for (size_t i = 0; i < fetch.attributes.size(); ++i) {
@@ -892,6 +897,17 @@ static void RecordFetchInputs(const Shader::Info& info, const Shader::Gcn::Fetch
     }
 }
 
+// nhlport (P2-G signature): whether the stage's sharps give the bits its stored specialization was
+// computed from. Compares as it walks and stops at the first difference.
+static bool SameSpecSignature(const Shader::Info& info, const Shader::Gcn::FetchShaderData& fetch,
+                              std::span<const u32> stored) {
+    const u32* next = stored.data();
+    const u32* const end = next + stored.size();
+    return Shader::StageSpecialization::WalkSignature(
+               info, fetch, [&](u32 value) { return next != end && *next++ == value; }) &&
+           next == end;
+}
+
 // nhlport (TR P2-G): returns the memo's pipeline when the full lookup would return it too, else
 // nullptr. Replays the per-draw side effects the full lookup performs on cached programs (program
 // base, user data span, flattened user data of the base and permutation infos).
@@ -904,6 +920,7 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
         return nullptr;
     }
     bool used_spec = false;
+    bool used_sig = false;
     bool used_fetch = false;
     Shader::Backend::Bindings binding{}; // replays the full lookup's running binding counter
     for (u32 k = 0; k < memo.stages.size(); ++k) {
@@ -954,6 +971,16 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
             used_fetch |= has_fetch;
             continue;
         }
+        // nhlport (P2-G signature): the flattened user data usually differs only in buffer and
+        // texture addresses, which the specialization never reads. With the same fetch shader
+        // code, the same sharp bits give the same specialization, so the bits are compared
+        // instead of computing it again.
+        if (!st.spec_sig.empty() &&
+            (!has_fetch || SameFetchCode(info, st.fetch_code, st.fetch_words)) &&
+            SameSpecSignature(info, fetch, st.spec_sig)) {
+            used_sig = true;
+            continue;
+        }
         // Otherwise compute the specialization exactly as GetProgram does (fetch shader parse and
         // V# reads included) and compare it with the one the capturing full lookup produced.
         auto& probe = p2g_probe[k];
@@ -982,8 +1009,9 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
             }
         }
     }
-    ++(used_spec ? p2g_stats.reuse_spec : p2g_stats.reuse_flatbuf);
-    p2g_stats.reuse_fetch += !used_spec && used_fetch;
+    ++(used_spec ? p2g_stats.reuse_spec
+                 : (used_sig ? p2g_stats.reuse_sig : p2g_stats.reuse_flatbuf));
+    p2g_stats.reuse_fetch += !used_spec && !used_sig && used_fetch;
     memo.last_use = ++p2g_use_clock;
     draw_indirect_params = params;
     infos = memo.infos;
@@ -1029,6 +1057,15 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, Reuse
             RecordFetchInputs(st.program->info, st.spec.fetch_shader_data, st.fetch_code,
                               st.fetch_words, st.fetch_vsharps);
         }
+        // nhlport (P2-G signature): the program info still holds the user data the
+        // specialization was just computed from. A stage without sharps keeps an empty
+        // signature and is matched by the flatbuf or the specialization, as before.
+        st.spec_sig.clear();
+        Shader::StageSpecialization::WalkSignature(st.program->info, st.spec.fetch_shader_data,
+                                                   [&](u32 value) {
+                                                       st.spec_sig.push_back(value);
+                                                       return true;
+                                                   });
     }
     std::memcpy(memo.regs.data(), p2g_regs_scratch.data(), p2g_regs_size);
     memo.regs_hash = p2g_regs_hash;
@@ -1051,10 +1088,12 @@ void PipelineCache::ReportGraphicsReuse() {
     }
     s.reported = s.lookups;
     LOG_INFO(Render_Vulkan,
-             "P2-G pipeline reuse: lookups {} reused {} (flatbuf {} of which fetch {}, spec {}); "
+             "P2-G pipeline reuse: lookups {} reused {} (flatbuf {} of which fetch {}, sig {}, "
+             "spec {}); "
              "misses invalid {} state {} program {} bind {} spec {} vfmt {}; no-capture {}; "
              "verified {} mismatches {} replay mismatches {}",
-             s.lookups, s.reuses, s.reuse_flatbuf, s.reuse_fetch, s.reuse_spec, s.miss_invalid,
+             s.lookups, s.reuses, s.reuse_flatbuf, s.reuse_fetch, s.reuse_sig, s.reuse_spec,
+             s.miss_invalid,
              s.miss_state,
              s.miss_program, s.miss_bind, s.miss_spec, s.miss_vfmt, s.no_capture, s.verified,
              s.mismatches, s.replay_mismatches);
@@ -1686,7 +1725,13 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         if (&own != &info) {
             own.pgm_base = params.Base();
             own.user_data = params.user_data;
-            own.RefreshFlatBuf();
+            // The permutation walks the same user data as the program, which was just walked
+            // above; take its buffer as TryReuseGraphicsPipeline does.
+            if (own.srt_info.flattened_bufsize_dw == info.srt_info.flattened_bufsize_dw) {
+                own.flattened_ud_buf = info.flattened_ud_buf;
+            } else {
+                own.RefreshFlatBuf();
+            }
         }
         own.AddBindings(binding);
         perm_info = &own;

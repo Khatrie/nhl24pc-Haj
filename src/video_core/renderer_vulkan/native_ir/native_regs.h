@@ -37,6 +37,13 @@ public:
     /// RC2 drops HTILE while the bound depth-stencil state enables neither test.
     void SetDepthStencilEnabled(bool enabled);
     void SetPrimitive(u8 prim);
+    /// PA_CL_CLIP_CNTL and PA_SU_SC_MODE_CNTL as RC2's RasterizerState handler writes them. They
+    /// choose shader variants (user clip planes, clip disable, clip space) and baked pipeline state
+    /// (depth clip, polygon mode, provoking vertex), so they can't come from the seed.
+    void SetRasterizer(const RasterizerRec& r);
+    /// CB_BLEND0..7_CONTROL as RC2's BlendState handler writes them (dual-source and min/max blend
+    /// variants are keyed on them).
+    void SetBlend(const u8* rec, u16 size);
     /// Runs the pipeline's ApplyResourceMeta program on the shadow ranges and writes the user
     /// SGPR packets it yields. Returns false when the program can't be applied natively.
     bool SetUserData(const u64* shadow);
@@ -63,6 +70,7 @@ private:
     std::vector<bool> owned;
     u64 pipeline = 0;
     bool tessellated = false;
+    bool tess_logged = false;
     bool depth_stencil_enabled = false;
     u32 z_info = 0;
     u32 htile_base = 0;

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "common/types.h"
+
 namespace Core {
 class Module;
 }
@@ -13,5 +15,21 @@ namespace Core::NativeRc2 {
 /// translator. Each encoder handler still runs (its state is kept) but the PM4 it writes is
 /// dropped; the list's records go to the GPU thread in a NativeIrList NOP instead.
 void InstallIfEnabled(Module* module);
+
+/// Stage 2 (NHLPORT_STAGE2_ALLOC=1): at RC2 module load, puts the native resource observer on the
+/// eboot's default observer object (native_rc2_observer.cpp).
+void InstallResourceObserver(Module* module);
+
+/// Stage 2: installs the observer into PRX+0x400140 once createDevice has run, unless it is
+/// already ours. Cheap after the first success; safe to call from any thread.
+void EnsureResourceObserver();
+
+/// True once either install path has put the observer in place.
+bool ResourceObserverActive();
+
+/// Stage 2: true when NHLPORT_STAGE2_ALLOC=1 and [addr, addr + size) lies inside one RC2 upload
+/// page (and is at most RingCopyMaxSize). Such a read-only bind is copied into the stream ring
+/// instead of going through the buffer cache. Called on the GPU and bind threads.
+bool RingBacked(u64 addr, u64 size);
 
 } // namespace Core::NativeRc2

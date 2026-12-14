@@ -279,6 +279,7 @@ s32 Linker::LoadAndStartModule(const std::filesystem::path& path, u64 args, cons
     ASSERT_MSG(!param || param->size >= 0x18, "Invalid module param size: {}", param->size);
     VtableTracer::InstallIfRequested(module);
     NativeRc2::InstallIfEnabled(module);
+    NativeRc2::InstallResourceObserver(module);
     s32 ret = module->Start(args, argp, param);
     if (pRes) {
         *pRes = ret;

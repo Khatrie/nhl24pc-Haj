@@ -159,6 +159,22 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
+    /// nhlport (Stage 2): bumped whenever an image is registered or unregistered.
+    [[nodiscard]] u64 ImageSetGeneration() const noexcept {
+        return image_set_generation;
+    }
+
+    /// nhlport (Stage 2): true while `image_id` names a registered image.
+    [[nodiscard]] bool IsImageRegistered(ImageId image_id) const noexcept {
+        return image_id && slot_images.IsAllocated(image_id) &&
+               True(slot_images[image_id].flags & ImageFlagBits::Registered);
+    }
+
+    /// nhlport (Stage 2): what FindRenderTarget/FindDepthTarget do to the image, for a caller that
+    /// kept the view from an earlier call with the same descriptor while ImageSetGeneration() was
+    /// unchanged (meta links and stencil links were made then and still stand).
+    void ReplayTarget(ImageId image_id, bool depth);
+
     /// Updates image contents if it was modified by CPU.
     /// nhlport: write mip 0 / layer 0 of a colour image to captures/img_<addr>_<w>x<h>_<fmt>_f<frame>.raw
     void DumpImage(ImageId image_id);

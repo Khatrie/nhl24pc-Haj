@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/native_ir/ir_translator.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <optional>
@@ -391,6 +392,44 @@ static bool KeptWhileNative(PM4ItOpcode opcode) {
     }
 }
 
+/// nhlport: NHLPORT_NATIVE_SEED_DIFF=1 logs, for skip-mode lists, the clip, raster, blend and
+/// tessellation registers the list's own PM4 changed from the state it was seeded with. Those are
+/// the values a native draw got one list late before NativeRegs set them from RC2's records.
+namespace SeedDiff {
+constexpr std::array<u32, 22> Watched{0xa204, 0xa205, 0xa206, 0xa1e0, 0xa1e1, 0xa1e2, 0xa1e3,
+                                      0xa1e4, 0xa1e5, 0xa1e6, 0xa1e7, 0xa2f8, 0xa000, 0xa200,
+                                      0xa2d5, 0xa2d6, 0x2d48, 0x2d08, 0xa08e, 0xa202, 0xa203,
+                                      0xa2db};
+static bool Enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NHLPORT_NATIVE_SEED_DIFF");
+        return v && *v == '1';
+    }();
+    return on;
+}
+static std::array<u32, Watched.size()> seed{};
+static u64 list_index = 0;
+static u32 lines_left = 400;
+
+static void Begin(const Regs& regs) {
+    for (size_t i = 0; i < Watched.size(); ++i) {
+        seed[i] = regs.reg_array[Watched[i]];
+    }
+    ++list_index;
+}
+
+static void End(const Regs& regs) {
+    for (size_t i = 0; i < Watched.size() && lines_left > 0; ++i) {
+        const u32 now = regs.reg_array[Watched[i]];
+        if (now != seed[i]) {
+            --lines_left;
+            LOG_INFO(Render_Vulkan, "native seed diff: list {} reg {:#06x} seed {:#010x} list {:#010x}",
+                     list_index, Watched[i], seed[i], now);
+        }
+    }
+}
+} // namespace SeedDiff
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
 
@@ -461,6 +500,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                  reinterpret_cast<const PM4CmdNop*>(header)->data_block[0] ==
                                      PM4CmdNop::PayloadType::NativeIrListEnd;
                 native_skip = !end;
+                if (end && SeedDiff::Enabled()) {
+                    SeedDiff::End(regs);
+                }
                 if (end || !KeptWhileNative(opcode)) {
                     dcb = NextPacket(dcb, count + 1);
                     continue;
@@ -534,6 +576,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         const u64 snapshot =
                             nop->data_block[1] | (u64{nop->data_block[2]} << 32);
                         native_skip = nop->header.count.Value() >= 3 && nop->data_block[3] != 0;
+                        if (native_skip && SeedDiff::Enabled()) {
+                            SeedDiff::Begin(regs);
+                        }
                         rasterizer->ExecuteNativeIr(
                             std::unique_ptr<Vulkan::NativeIr::ListSnapshot>(
                                 reinterpret_cast<Vulkan::NativeIr::ListSnapshot*>(snapshot)));
