@@ -523,7 +523,7 @@ private:
         bool exact_fmt{};
         bool valid{};
     };
-    static constexpr size_t TEX_MEMO_ENTRIES = 2048;
+    static constexpr size_t TEX_MEMO_ENTRIES = 8192;
     static constexpr u64 TEX_MEMO_REPORT_INTERVAL = 500'000;
     bool tex_memo_enabled{};
     bool tex_memo_verify{};
