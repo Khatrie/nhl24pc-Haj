@@ -8,6 +8,9 @@
 // Build: g++ -std=c++20 -I../src test_g4.cpp ../src/*.cpp -o test_g4 && ./test_g4
 
 #include <cstdio>
+#include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <vector>
 
@@ -337,6 +340,152 @@ static void TestDispatchSlot() {
     CHECK(stats.ops >= 6);
 }
 
+// ---- SRV side of the per-frame resource tracker (G1 / T7) --------------------------------------
+static u64 g_track_this = 0, g_track_res = 0;
+static u32 g_track_calls = 0;
+static u32 PS4_SYSV_ABI FakeTrackerAdd(u64 tracker, u64 res) {
+    g_track_this = tracker;
+    g_track_res = res;
+    ++g_track_calls;
+    return 5;
+}
+static u64 g_decompress_view = 0;
+static u32 g_decompress_color = 0, g_decompress_depth = 0;
+static void PS4_SYSV_ABI FakeDecompressColor(u64, u64 view, u64, u32) {
+    g_decompress_view = view;
+    ++g_decompress_color;
+}
+static void PS4_SYSV_ABI FakeDecompressDepth(u64, u64 view) {
+    g_decompress_view = view;
+    ++g_decompress_depth;
+}
+static Buf g_tex_type(0x40);
+static u64 PS4_SYSV_ABI TexType(u64) {
+    return g_tex_type.at();
+}
+
+/// Puts `movabs rax, fn; jmp rax` at the fake image's copy of a guest function address. The
+/// fake image only covers the data range, so the page is mapped on its own (skipped if taken).
+static bool PlaceThunk(u64 image_offset, const void* fn) {
+    const u64 page = sysconf(_SC_PAGESIZE);
+    const u64 at = Image::At(image_offset);
+    void* p = mmap(reinterpret_cast<void*>(at & ~(page - 1)), page, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED || reinterpret_cast<u64>(p) != (at & ~(page - 1))) {
+        return false;
+    }
+    u8 code[12] = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+    const u64 target = reinterpret_cast<u64>(fn);
+    std::memcpy(code + 2, &target, 8);
+    std::memcpy(reinterpret_cast<void*>(at), code, sizeof(code));
+    return mprotect(p, page, PROT_READ | PROT_EXEC) == 0;
+}
+
+static void TestSrvTracker() {
+    Buf ctx(0x70000), gfx(0xb000), b(0x1900), prog(0x220), shader(0x40), ring(0x1000);
+    Buf ctxvt(0x200), viewvt(0x10), view(0x200), res(0x80), entry_list(0x40), state_list(0x40);
+    Buf entry_rec(0x10), state_rec(0x10);
+    FakeCb cb;
+    Wr<u64>(ctx.at(0), ctxvt.at());
+    Wr<u64>(ctxvt.at(60 * 8), A(&FakeDecompressColor));
+    Wr<u64>(ctxvt.at(61 * 8), A(&FakeDecompressDepth));
+    Wr<u64>(ctx.at(Ctx::Gfx), gfx.at());
+    Wr<u64>(ctx.at(Ctx::Binding), b.at());
+    Wr<u64>(ctx.at(Ctx::CsProgram), prog.at());
+    Wr<u8>(ctx.at(Ctx::AutoSyncDisabled), 1);
+    Wr<u32>(ctx.at(Ctx::TrackerIndex), 3);
+    Wr<u64>(ctx.at(Ctx::TrackerEntryRecords), entry_list.at());
+    Wr<u64>(ctx.at(Ctx::TrackerStateRecords), state_list.at());
+    Wr<u64>(entry_list.at(5 * 8), entry_rec.at());
+    Wr<u64>(state_list.at(5 * 8), state_rec.at());
+    Copy(gfx.at(Gfx::DrawCb), cb.obj.at(), 0x30);
+    const u64 cue = gfx.at(Gfx::Cue);
+    Wr<u64>(cue + Cue::RingPtr, ring.at());
+    Wr<u64>(cue + Cue::RingEnd, ring.at(ring.v.size()));
+    Wr<u64>(cue + Cue::BoundShader, shader.at());
+    const u64 iro = prog.at(CsPsProgram::Iro);
+    for (u32 i = 0; i < 0x120; i += 2) {
+        Wr<u16>(iro + i, 0xffff);
+    }
+    Wr<u16>(iro + Iro::RequiredDwords, 0);
+    for (u32 f = 4; f <= 0x11; ++f) {
+        Wr<u8>(iro + f, Iro::NoSgpr);
+    }
+    Wr<u64>(cue + Cue::Iro, iro);
+    Wr<u64>(prog.at(CsPsProgram::SrvMask), 0b10);
+    Wr<u64>(b.at(B::SrvDirty), ~0ull);
+    Wr<u32>(shader.at(0x18), 64);
+    Wr<u32>(shader.at(0x1c), 1);
+    Wr<u32>(shader.at(0x20), 1);
+    // Texture SRV in slot 1 over a tracked resource.
+    Wr<u64>(view.at(0), viewvt.at());
+    Wr<u64>(viewvt.at(0), A(&TexType));
+    Wr<u16>(g_tex_type.at(0x30), 11);
+    Wr<u64>(view.at(View::Resource), res.at(0x10));
+    Wr<u8>(view.at(View::SubresourceBits), 3);
+    Wr<u8>(view.at(View::SubresourceMask), 0x10);
+    Wr<u8>(res.at(0x10 + Resource::TrackFlags), 2);
+    Wr<u64>(b.at(B::Srvs + 1 * 8), view.at());
+
+    // Untracked resource class (flag bit 1 clear): nothing touches the tracker.
+    Wr<u8>(res.at(0x10 + Resource::TrackFlags), 0);
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(g_track_calls == 0 && g_decompress_color == 0);
+    CHECK(Rd<u32>(view.at(View::FrameStamp)) == 77);
+    Wr<u8>(res.at(0x10 + Resource::TrackFlags), 2);
+
+    // First use this frame: 0x5bf3560(ctx+0x60280, res-0x10), both records "clean".
+    if (PlaceThunk(TrackerAdd, reinterpret_cast<const void*>(&FakeTrackerAdd))) {
+        Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+        CHECK(g_track_calls == 1);
+        CHECK(g_track_this == ctx.at(Ctx::Tracker));
+        CHECK(g_track_res == res.at(0));
+        for (Buf* rec : {&entry_rec, &state_rec}) {
+            CHECK(Rd<u64>(rec->at(0)) == (0x17ull << 48 | 0x17ull << 32 | 0x01010001ull));
+        }
+        CHECK(g_decompress_color == 0 && g_decompress_depth == 0);
+    } else {
+        std::printf("SKIP tracker first-use check (could not map the thunk page)\n");
+    }
+
+    // Already tracked (the test fakes what 0x5bf3560 sets on the resource).
+    Wr<u8>(res.at(0x10 + Resource::TrackedBits + 3), 1);
+    Wr<u16>(res.at(0x10 + Resource::TrackerSlot + 3 * 2), 5);
+    const u32 calls = g_track_calls;
+    // Clean record: no decompress.
+    Wr<u64>(state_rec.at(0), 0x01010001ull | 0x10ull << 32);
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(g_track_calls == calls && g_decompress_color == 0 && g_decompress_depth == 0);
+    // Written compressed (+4 and +5 cover the view): colour view -> slot 60.
+    Wr<u8>(state_rec.at(TrackerRecord::Written), 0x10);
+    Wr<u16>(view.at(View::DecompressFlags), 1);
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(g_decompress_color == 1 && g_decompress_view == view.at());
+    // Depth view -> slot 61, depth wins when both bits are set, as in the guest.
+    Wr<u16>(view.at(View::DecompressFlags), 3);
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(g_decompress_depth == 1 && g_decompress_color == 1);
+    // Hazard on another subresource only: nothing.
+    Wr<u8>(state_rec.at(TrackerRecord::Written), 0x01);
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(g_decompress_depth == 1 && g_decompress_color == 1);
+    const auto counters = GetSlotCounters();
+    CHECK(counters.srv_decompress == 2);
+
+    // G3: a UAV of neither class gets no frame stamp.
+    Buf uview(0x200), uvt(0x10), ures(0x40), other_type(0x40);
+    static Buf* s_other = &other_type;
+    Wr<u16>(other_type.at(0x30), 99);
+    Wr<u64>(uview.at(0), uvt.at());
+    Wr<u64>(uvt.at(0), A(+[](u64) PS4_SYSV_ABI -> u64 { return s_other->at(); }));
+    Wr<u64>(uview.at(View::Resource), ures.at());
+    Wr<u64>(prog.at(CsPsProgram::UavMask), 0b1);
+    Wr<u64>(b.at(B::UavDirty), ~0ull);
+    Wr<u64>(b.at(B::Uavs), uview.at());
+    Slots::Dispatch(ctx.at(), 0, 1, 1, 1);
+    CHECK(Rd<u32>(ures.at(Resource::UavFrameStamp)) == 0);
+}
+
 int main() {
     SetupImage();
     TestHashes();
@@ -344,6 +493,7 @@ int main() {
     TestLcue();
     TestRecorder();
     TestDispatchSlot();
+    TestSrvTracker();
     // Install() refuses an image whose vtables do not hold the expected functions.
     const InstallResult r = Install(g_image.at() - kImageLow);
     CHECK(!r.ok && r.patched == 0 && r.mismatched > 0);
