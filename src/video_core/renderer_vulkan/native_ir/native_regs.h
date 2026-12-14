@@ -65,9 +65,17 @@ private:
     void WriteVsPointer(u32 sgpr, u64 address);
     void WritePackets(std::span<const u32> pm4);
     void WriteHtile();
+    void BuildSeedCopies();
 
     std::unique_ptr<AmdGpu::Regs> regs;
     std::vector<bool> owned;
+    struct SeedCopy {
+        u32 destination;
+        u32 source;
+        u32 count;
+    };
+    std::vector<SeedCopy> seed_copies;
+    bool seed_copies_dirty = true;
     u64 pipeline = 0;
     bool tessellated = false;
     bool tess_logged = false;

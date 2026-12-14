@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/native_ir/native_regs.h"
@@ -162,7 +164,10 @@ NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()}, owned(AmdGpu:
 
 void NativeRegs::Write(u32 index, u32 value) {
     regs->reg_array[index] = value;
-    owned[index] = true;
+    if (!owned[index]) {
+        owned[index] = true;
+        seed_copies_dirty = true;
+    }
 }
 
 std::vector<u32> CaptureSeed(const AmdGpu::Regs& live) {
@@ -174,7 +179,41 @@ std::vector<u32> CaptureSeed(const AmdGpu::Regs& live) {
     return seed;
 }
 
+void NativeRegs::BuildSeedCopies() {
+    seed_copies.clear();
+    u32 source_base = 0;
+    for (const auto [first, last] : SeedRanges) {
+        for (u32 reg = first; reg < last;) {
+            if (owned[reg]) {
+                ++reg;
+                continue;
+            }
+            const u32 begin = reg++;
+            while (reg < last && !owned[reg]) {
+                ++reg;
+            }
+            seed_copies.push_back({begin, source_base + begin - first, reg - begin});
+        }
+        source_base += last - first;
+    }
+    seed_copies_dirty = false;
+}
+
 void NativeRegs::Seed(std::span<const u32> seed) {
+    static const bool copy_spans = [] {
+        const auto* value = std::getenv("NHLPORT_NATIVE_SEED_COPY");
+        return !value || *value != '0';
+    }();
+    if (copy_spans) {
+        if (seed_copies_dirty) {
+            BuildSeedCopies();
+        }
+        for (const auto& copy : seed_copies) {
+            std::memcpy(regs->reg_array.data() + copy.destination, seed.data() + copy.source,
+                        copy.count * sizeof(u32));
+        }
+        return;
+    }
     const u32* value = seed.data();
     for (const auto [first, last] : SeedRanges) {
         for (u32 i = first; i < last; ++i, ++value) {
