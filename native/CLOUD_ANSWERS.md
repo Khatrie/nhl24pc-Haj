@@ -828,3 +828,164 @@ missing-pages damage as in part 1.
 - That the screen grab is the surface with the missing pages in (a): the CrossFadeDraw execute
   body was not located (only its FrameGraph setup at 0x1709680).
 - That slot 108 resets a counter: inferred from its arguments, not from the device side.
+
+
+## 2026-12-15 1:00 PM ET: Q19, the VideoShared store loop at 0x65d91db (crowd poses)
+
+Static read of eboot 1.00 (RVAs from image base 0; add the run's eboot base, 0x54e0000 in
+ws-watch4) and the game's sce_module/libc.prx. C = confirmed in code, I = inferred.
+
+Short answer: the loop is the crowd's per-frame skinning-matrix fill. It writes 3x4 bone
+matrices for every pooled crowd pose into one of 4 rotating CPU-mapped G4GPU buffers (shader
+name "poseBuffer"). It gets its pointer from a G4GPU map call every frame and unmaps when done,
+so there IS a per-frame map/unmap pair to hook (this corrects Q17 part 3, which said crowd buffers
+had none). The GPU only reads these buffers: the render side copies the newest one into a
+GPU-only buffer each frame. Best publish point: the G4GPU unmap, vf51 0x5c017a0.
+
+### 1. The function (C)
+
+- Store PCs 0x65d91db / 0x65d91e1 / 0x65d91e8 are three `vmovups` of 16 bytes at `r12+rbx`,
+  `+0x10`, `+0x20`: one 48-byte 3x4 matrix per bone. They are in **0x65d8930** (unnamed in the
+  map), the inner bone loop of a per-pose loop.
+- 0x65d8930 is reached only through the adjustor thunk 0x65d5ff0 (`add rdi, 0xcf20; jmp
+  0x65d8930`), which is slot 6 of vtable **0xa52b3b8**. So `rdi` inside 0x65d8930 is
+  `obj + 0xcf20`.
+- The object: 0xd480 bytes, built by 0x6605510 (alloc at 0x6605a38, vtable stored at 0x6605a62).
+  It sits among the crowd classes (CrowdPlacement*, CrowdBlueprintSpawnerComponent, the
+  "Crowd Offsets Correction" message user 0x65e4d00). Its setup looks up the shader parameters
+  "poseBuffer", "crowdPooledAnimCount_float", "crowdBoneCount", "crowdStaticAnimFrames_float",
+  "crowdStaticAnimCount_float" and "crowdTransitionAnimCount_float" (0x6606343-0x660642b, via
+  0x568bee0). The reflected data class with the matching knobs is CrowdAnimationComponentData
+  (MaxPooledAnimationCount, IsBlendingStreamOnGPU, NumAnimatablesPerJob). The C++ class name of
+  the 0xd480 object itself was not found (I: crowd animation/render component).
+- What the loop computes (C for the math, I for the meaning): per pose, local bone transforms
+  from quaternion + translation tracks, parent chain through a parent index table (-1 = root,
+  64-byte world matrices in a scratch array at `[rdi+0x1f0]`), then multiplied by the inverse
+  bind pose (`[rdi+0x1c8]`) and transposed to 3x4. Poses whose slot flag `[slot+8]` is 0 get
+  identity matrices with `vmovntps` at 0x65d9237-0x65d9244 (not in your PC list, so all slots were
+  active in ws-watch4).
+
+### 2. The buffer and where the address and byte count come from (C)
+
+Buffer wrapper at `obj+0xcf28` (= `rdi+8` in 0x65d8930), one of three built the same way by
+0x65dfb50 at 0x66064ea / 0x6606543 / 0x660659e (+0xcf28 pooled poses, +0xd048, +0xcfb8):
+
+| field (obj+) | meaning |
+|---|---|
+| 0xcf79 u8 | copy count, set to 4 at 0x6605b6b |
+| 0xcf7a u8 | current copy index |
+| 0xcf98 + i*8 | G4GPU buffer object for copy i (created lazily on first map) |
+| 0xd1e8 u32 | bones per pose ("crowdBoneCount", max over the skeletons, 0x66062dd) |
+| 0xd1f4 u16 | pooled pose capacity (sizes the buffer) |
+| 0xd1f8 u16 | poses filled per call (the loop count) |
+
+Per call of 0x65d8930:
+1. Early out if byte `[rdi+0x2f0]` != 0 (obj+0xd210), or if `[rdi+0x78+idx*8]` is null.
+2. 0x65d93f0(wrapper): `idx = (idx+1) % 4` (0x65d9417-0x65d9424), then
+   `G4GPU->vf50(buffer, 0, mode, &out)` through `[eboot+0xbcb6a70]` slot 0x190 (0x65d95d4).
+   mode = 4, or 5 when a global's `[+0x18] > 0` (0x65d8964-0x65d8972).
+3. Destination for pose n: `out + n * bones * 48` (0x65d89f4-0x65d8a09).
+4. When done: `G4GPU->vf51(buffer, 0)` through slot 0x198 (0x65d926f).
+
+So per frame:
+- **dest** = the buffer's persistent CPU pointer `[buffer+0xb0]` (CPU VA == GPU VA; the map
+  returns it unchanged, see 3), buffer = `[obj + 0xcf98 + [obj+0xcf7a]*8]` after the map.
+- **bytes** = `u16[obj+0xd1f8] * u32[obj+0xd1e8] * 48`. Capacity is
+  `u16[obj+0xd1f4] * bones * 48`, also `[buffer+0xb8]`.
+- Estimate from your count (I): 413,195 faults / 105 s is ~66 4 KB pages per frame at 60 fps,
+  about 270 KB, or ~5,600 bone matrices per frame. Read the two fields once to check.
+
+Buffer description (0x660650d-0x6606528): usage 2, flags 2, size as above, bind 8, format 0x33,
+stride 16. By the Q17 heap rule (usage >= 2: kind = (~flags) & 1 = 1) it is **VideoShared** (C).
+Bind 8 has no 0x80 bit, so createBuffer 0x5c2b2c0 builds no writable view for it (0x5c2b44d) (C).
+
+### 3. The G4GPU map/unmap pair: the clean hook (C)
+
+`[eboot+0xbcb6a70]` is the G4GPU device (vtable 0xa4b0b38, built in 0x72af9e0 at 0x72b0f47,
+size 0x139e0).
+- **vf50 0x5c01790** = map: `mov r9, r8; mov r8d, 1; jmp 0x5c19ad0`. For a buffer with mode 4
+  (0x5c19cab) it stamps `[buffer+0xa8] = [dev+0x70c]` (frame counter); for 4 and 5 it returns
+  `out[0] = [buffer+0xb0]`, `out[8] = buffer->vf(0x30)()` (size). It then appends a 0x38-byte
+  record to the map list `dev+0x3f78`..`+0x3f80`: +0 subresource, +4 mode, +8 CPU pointer,
+  +0x10 size, +0x30 buffer.
+- **vf51 0x5c017a0** = unmap(dev, buffer, sub). Clean prologue (`push rbp; mov rbp, rsp; push
+  r15..rbx; sub rsp, 0x18`), takes the mutex at dev+0x30, finds the record by buffer and sub,
+  and removes it. For mode 4 it may also issue a GPU-side step through 0x74d5c50 (0x5c019b6) (I:
+  a cache action so the GPU sees the CPU writes).
+
+Recommended publish (I): hook vf51 at entry, look up the matching record in `dev+0x3f78`, and
+publish `[rec+8]` for `[rec+0x10]` bytes. This covers the pose buffers and every other G4GPU
+buffer that is mapped per frame, with no crowd-specific code. If you want only the bytes
+written, use the crowd fields from part 2 instead of the record size (that saves the unused
+pooled slots). Hooking 0x65d8930 itself also works (clean prologue), but the pointer is a
+local, so you would have to read it back from the object after the call.
+
+Timing (C for the call order, I for the frame): the job fills the buffer and unmaps before the
+render side's vf5 0x65d5c70 ("crowdAnimDrawUpdate" marker) records the copy (below), so
+publishing at unmap is early enough. Each copy is rewritten every 4th fill.
+
+### 4. Does the GPU write it? (C for the calls, I for the copy's internals)
+
+No. The GPU reads it once per frame:
+- vf5 0x65d5c70 (render thread, `[obj+0xd210] == 0`, the path ws-watch4 takes) calls the
+  render context's slot 33 (0x108) at 0x65d5e67: copy from the current pose buffer
+  `[obj+0xcf98+[obj+0xcf7a]*8]` into the GPU-only buffer `[obj+0xd0d8]`, at byte offset
+  `[obj+0xd3e0] * capacity`, box width `poses * bones * 48`. The same call copies the +0xd048 and
+  +0xcfb8 buffers when they changed (0x65d5f00, 0x65d5f93).
+- Slot 33 is 0x5c03ec0 in the graphics context 0xa4b1a50 (copySubresourceRegion shape: dst,
+  dstSub, x, y, z, src, srcSub, box). It builds V#s from `[res+0xb0]`/`[res+0xb8]` of both
+  resources and dispatches through 0x5c09e10 (I: a compute copy).
+- `[obj+0xd0d8]` is created at 0x66066d0 with usage 1 and flags 0, so by the Q17 rule it is
+  VideoPrivate (C). Shaders read the poses from there.
+- When `[obj+0xd210]` is set, the other path (0x65da890, 0x65d9610, 0x65d9f50) writes the poses
+  straight into a CPU-mapped combined buffer (`[obj+0xd218]`, created with flags 6). Not taken in
+  your run (PCs are in 0x65d8930, not 0x65d9610).
+
+So for the native path: treat the pose buffers as CPU-written, GPU-read-only, published at
+unmap, and make sure the slot 33 copy runs after that publish.
+
+### 5. The smaller writers
+
+| PC (RVA) | Function | What it writes | Conf |
+|---|---|---|---|
+| 0x5bf9abe (6,911) | 0x5bf9900, render context slot 130 (both 0xa4b1a50 and 0xa4b15f0) | `mov [rax], 0`: a 4-byte completion label, then 0x74d6c20 has the GPU write 0xcafebabe into it; the command buffer pointer `[ctx+0x60070]` is cleared after. Closes a context's command buffer | C (I: end-of-pipe label write) |
+| 0x5bf9cc2 (3,479) | same, compute context branch (`ctx->vf(0x10)() == 2`) | 8-byte label, `mov qword [rax], 0` | C |
+| 0x5c070f2 (3,344) | 0x5c06f90, graphics slot 64 (inline-vertex draw) | non-temporal copy of the caller's vertices into a transient buffer from G4GPU vf43 (as in A_g4_slots_64_66.md) | C |
+| 0x5c0ec82 (2,116) | 0x5c0eb50 "updateSubBuffer", called from slot 37 (0x5c04680 graphics, 0x5c10850 compute) | non-temporal copy of CPU data into a staging block, then a GPU copy into the target | C (I: the copy) |
+| 0x809ac9d1-0x809aca97 (~30k) | **libc.prx memcpy** (export NID Q3VBxCXhUHs at libc+0x1c850, size 0x6db) | 256-byte and 64-byte `vmovdqa` block stores at libc+0x1c9d1 / +0x1ca6c / +0x1ca97 | C |
+
+- Labels and updateSubBuffer staging both come from one lock-free paged linear allocator,
+  0x642ff70 on `[[eboot+0xbbea800]+0x38]` (the qword right after the Q17 owner pointer at
+  0xbbea7f8). The label words are written by the CPU (0) and then by the GPU (0xcafebabe), and
+  the CPU polls them. They must not be published from the CPU copy after the GPU wrote them;
+  the native backend has to do the label write itself (I).
+- Module at 0x80990000: the fork loads non-system modules from 0x80000000 (module.cpp
+  GameModuleLoadBase), each followed by an 8 MB trampoline. Preload order puts libSceFios2.prx
+  first (0x18c52c bytes, so 0x80000000-0x8098d000 with its trampoline), then libc.prx at the next
+  16 KB boundary, 0x80990000. The offsets land exactly on the memcpy store instructions at that
+  base and not at 0x8098d000, which confirms it (C). The callers are game code; the PCs alone
+  cannot say which buffers. If you log the return address (`[rsp]` at the fault is not enough
+  inside memcpy; take the caller from the frame or a short stack walk), I can name them.
+
+### 6. Note on the rejected per-draw bind cache (Q16)
+
+Your result fits the design's weak point: a hit still walked the user data, rebuilt the flatbuf
+and re-resolved every guest buffer, so it cost the same ~17k cycles as a miss plus the lookup.
+What I suggest trying next, in this order:
+1. Profile the slow path into its three parts (user-data walk, flatbuf build, guest buffer
+   resolve) on the 2000+ draw frames. Cache only the part that dominates.
+2. If resolve dominates: memoize guest address to host buffer per frame (a small open-addressed
+   table keyed by the V# base and size, cleared at frame start or bumped by the Stage 2 allocator
+   generation). That speeds up every draw, hit or miss, with no whole-draw key.
+3. If the walk dominates: cache the walk result per shader (the list of user-data slots that
+   hold sharps, which is fixed per shader), so each draw only reads those slots.
+4. Return to whole-draw caching only if a hit can skip all three, which needs the guest buffer
+   contents to be known unchanged (for example from the frame stamp `[res+0xa8]` above for
+   mapped buffers).
+
+### What I could not confirm
+
+- The class name of the 0xd480 crowd object and of the vf6 caller (a job; no static call site).
+- The exact pose and bone counts in a match: read u16 obj+0xd1f8 and u32 obj+0xd1e8 at run time.
+- What 0x74d5c50 does at unmap for mode 4, and the copy method inside slot 33 (compute copy vs DMA).
+- Which game functions call memcpy at the libc PCs.
