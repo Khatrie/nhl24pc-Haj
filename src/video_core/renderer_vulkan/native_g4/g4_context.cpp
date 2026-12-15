@@ -25,11 +25,8 @@ std::unordered_map<u64, std::unique_ptr<ContextState>> g_states;
 struct AtomicCounters {
     std::atomic<u64> dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{},
         user_srt{}, record_failed{}, tracker_added{}, srv_color{}, srv_depth{}, copy_buffer_word{},
-        render_targets{}, rt_verified{}, rt_mismatched{}, rt_verify_skipped{};
+        render_targets{};
 } g_counters;
-std::mutex g_rt_mismatch_mutex;
-std::array<u32, 5> g_rt_first_mismatch{};
-RenderTargetVerifyDump g_rt_dump;
 
 // Context vtable slots of the decompress functions (C: g4_install.cpp entries 60/61).
 inline constexpr u32 SlotDecompressColor = 60;
@@ -395,9 +392,6 @@ constexpr u64 RenderTargetSetCacheGet = 0x5c0d7c0;
 // View::DepthSampleSetupBit (C: 0x5c05537). It is still a packet writer.
 constexpr u64 DepthSampleSetup = 0x5bf8b70;
 
-constexpr u32 SlotSetRenderTargets = 50;
-constexpr u32 SlotSetRenderTargetsAndUavs = 51;
-constexpr u32 SlotSetRenderTargetsFromDesc = 53;
 constexpr u32 DispatchCounterSnapshot = 0x600a0;
 constexpr u32 PendingRenderTargetBarriers = 0x1f;
 
@@ -623,153 +617,8 @@ void ApplyRenderTargets(u64 ctx, u64 set, RenderTargetPlan&& plan) {
     Wr<u32>(ctx + DispatchCounterSnapshot, Rd<u32>(ctx + Ctx::DispatchCounter));
 }
 
-/// The context register writes and size hints the fork's command processor takes from the
-/// packets in [begin, end), as Liverpool::ProcessGraphics does for SET_CONTEXT_REG.
-bool DecodeGuestRegisterPackets(u64 begin, u64 end, OpSetContextRegs& out) {
-    constexpr u32 SetContextReg = 0x69;
-    constexpr u32 SizeHintNop = 0xc0001000;
-    const auto* p = reinterpret_cast<const u32*>(begin);
-    const auto* const stop = reinterpret_cast<const u32*>(end);
-    while (p < stop) {
-        if ((*p >> 30) != 3) {
-            return false;
-        }
-        const u32 count = (*p >> 16) & 0x3fff;
-        if (p + count + 2 > stop) {
-            return false;
-        }
-        if (((*p >> 8) & 0xff) == SetContextReg) {
-            const u32 reg = p[1];
-            const u32* payload = p + 2;
-            const auto hint = [&](u32 index) -> u32 {
-                if (payload + index + 1 >= stop || payload[index] != SizeHintNop) {
-                    return 0;
-                }
-                return payload[index + 1];
-            };
-            WriteRegs(out, reg, payload, count);
-            const u32 cb = reg - RtReg::CbColor0Base;
-            if (reg >= RtReg::CbColor0Base && cb / RtReg::CbColorStride < NumColorTargets) {
-                const u8 target = static_cast<u8>(cb / RtReg::CbColorStride);
-                if (cb % RtReg::CbColorStride == 0) {
-                    const bool hinted = count == 0x0e || count == 0x0d || count == 0x0b;
-                    out.extents.push_back({target, hinted ? hint(count) : 0});
-                } else if (cb % RtReg::CbColorStride == RtReg::CbColorCmask && count == 4) {
-                    out.extents.push_back({target, hint(count)});
-                }
-            } else if (reg == RtReg::DbZInfo) {
-                out.extents.push_back({OpSetContextRegs::DepthTarget, count == 8 ? hint(20) : 0});
-            }
-        }
-        p += count + 2;
-    }
-    return true;
-}
-
-void NoteRenderTargetMismatch(u32 index, const OpSetContextRegs::Write& guest,
-                              const OpSetContextRegs::Write& native, u32 kind, u64 begin = 0,
-                              u64 end = 0, const OpSetContextRegs* planned = nullptr) {
-    ++g_counters.rt_mismatched;
-    std::scoped_lock lk{g_rt_mismatch_mutex};
-    ++g_rt_dump.by_kind[kind];
-    if (g_rt_dump.captured) {
-        return;
-    }
-    g_rt_dump.captured = true;
-    g_rt_dump.kind = kind;
-    g_rt_first_mismatch = {index, guest.offset, guest.value, native.offset, native.value};
-    constexpr u64 MaxDumpDwords = 256;
-    const u64 dwords = std::min<u64>((end - begin) / 4, MaxDumpDwords);
-    if (dwords != 0) {
-        const auto* packets = reinterpret_cast<const u32*>(begin);
-        g_rt_dump.guest_packets.assign(packets, packets + dwords);
-    }
-    if (planned) {
-        g_rt_dump.native_writes = planned->writes;
-    }
-}
-
-/// NHLPORT_G4_VERIFY_RT=1: runs the guest slot instead of the native one and checks that the
-/// packets it wrote and the state it left match the native plan for the same call.
-template <u32 SlotIndex, typename... Args>
-void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan, Args... guest_args) {
-    const u64 cb = CommandBufferOf(ctx);
-    const u64 begin = Rd<u64>(cb + Cb::CmdPtr);
-    const u64 chunk_end = Rd<u64>(cb + Cb::End);
-    using Slot = void(PS4_SYSV_ABI*)(u64, Args...);
-    reinterpret_cast<Slot>(OriginalSlot(false, SlotIndex))(ctx, guest_args...);
-    const u64 end = Rd<u64>(cb + Cb::CmdPtr);
-    const bool same_chunk = Rd<u64>(cb + Cb::End) == chunk_end && end >= begin;
-    const u32 snapshot = Rd<u32>(ctx + DispatchCounterSnapshot);
-    const u32 counter = Rd<u32>(ctx + Ctx::DispatchCounter);
-    if (snapshot != counter) {
-        NoteRenderTargetMismatch(0xffffffffu, {DispatchCounterSnapshot, snapshot},
-                                 {DispatchCounterSnapshot, counter}, RenderTargetVerifyDump::State,
-                                 begin, same_chunk ? end : begin, &plan.op);
-        return;
-    }
-    OpSetContextRegs guest;
-    if (!same_chunk || !DecodeGuestRegisterPackets(begin, end, guest)) {
-        ++g_counters.rt_verify_skipped;
-        return;
-    }
-    const auto& native = plan.op;
-    const bool extra_allowed = plan.depth_sample_setup;
-    if (guest.writes.size() < native.writes.size() ||
-        (!extra_allowed && guest.writes.size() != native.writes.size())) {
-        const u32 index = static_cast<u32>(std::min(guest.writes.size(), native.writes.size()));
-        NoteRenderTargetMismatch(
-            index, index < guest.writes.size() ? guest.writes[index] : OpSetContextRegs::Write{},
-            index < native.writes.size() ? native.writes[index] : OpSetContextRegs::Write{},
-            RenderTargetVerifyDump::Length, begin, end, &native);
-        return;
-    }
-    for (u32 i = 0; i < native.writes.size(); ++i) {
-        if (guest.writes[i].offset != native.writes[i].offset ||
-            guest.writes[i].value != native.writes[i].value) {
-            NoteRenderTargetMismatch(i, guest.writes[i], native.writes[i],
-                                     RenderTargetVerifyDump::Value, begin, end, &native);
-            return;
-        }
-    }
-    const bool extents_match = guest.extents.size() >= native.extents.size() &&
-                               std::equal(native.extents.begin(), native.extents.end(),
-                                          guest.extents.begin(), [](const auto& a, const auto& b) {
-                                              return a.target == b.target && a.raw == b.raw;
-                                          });
-    const u64 b = Binding(ctx);
-    const bool state_matches =
-        Rd<u64>(b + B::RenderTargetSet) == set && Rd<u32>(b + B::TargetMask) == plan.target_mask &&
-        (set == 0 || Rd<u64>(b + B::Viewport) == plan.viewport) &&
-        (extra_allowed || Rd<std::int8_t>(ctx + Ctx::AaFragmentsLog2) == plan.aa_fragments_log2);
-    if (!extents_match || !state_matches) {
-        NoteRenderTargetMismatch(0xffffffffu, {extents_match ? 1u : 0u, 0},
-                                 {state_matches ? 1u : 0u, 0},
-                                 extents_match ? RenderTargetVerifyDump::State
-                                               : RenderTargetVerifyDump::Extent,
-                                 begin, end, &native);
-        return;
-    }
-    ++g_counters.rt_verified;
-}
-
-bool VerifyRenderTargetsEnabled() {
-    static const bool verify = [] {
-        const auto* value = std::getenv("NHLPORT_G4_VERIFY_RT");
-        return value && *value == '1';
-    }();
-    return verify;
-}
-
-template <u32 SlotIndex, typename... Args>
-bool SetRenderTargetsNative(u64 ctx, u64 set, Args... guest_args) {
-    RenderTargetPlan plan = PlanRenderTargets(ctx, set);
-    if (VerifyRenderTargetsEnabled()) {
-        VerifyRenderTargets<SlotIndex>(ctx, set, plan, guest_args...);
-        return false;
-    }
-    ApplyRenderTargets(ctx, set, std::move(plan));
-    return true;
+void SetRenderTargetsNative(u64 ctx, u64 set) {
+    ApplyRenderTargets(ctx, set, PlanRenderTargets(ctx, set));
 }
 
 } // namespace
@@ -790,14 +639,12 @@ void PS4_SYSV_ABI CopyBufferWord(u64 ctx, u64 destination, u32 offset, u64 sourc
 }
 
 void PS4_SYSV_ABI SetRenderTargets(u64 ctx, u64 set) {
-    SetRenderTargetsNative<SlotSetRenderTargets>(ctx, set, set);
+    SetRenderTargetsNative(ctx, set);
 }
 
 // 0x5c055c0: slot 50, then the pixel shader UAV slots [first, first + count).
 void PS4_SYSV_ABI SetRenderTargetsAndUavs(u64 ctx, u64 set, u32 count, u32 first, const u64* uavs) {
-    if (!SetRenderTargetsNative<SlotSetRenderTargetsAndUavs>(ctx, set, set, count, first, uavs)) {
-        return;
-    }
+    SetRenderTargetsNative(ctx, set);
     const u64 b = Binding(ctx);
     for (u32 i = 0; i < count; ++i) {
         const u32 slot = first + i;
@@ -809,11 +656,11 @@ void PS4_SYSV_ABI SetRenderTargetsAndUavs(u64 ctx, u64 set, u32 count, u32 first
 // 0x5c05640: unbinds inline for an empty description; otherwise resolves the set and tail-calls 50.
 void PS4_SYSV_ABI SetRenderTargetsFromDesc(u64 ctx, u64 desc) {
     if ((Rd<u64>(desc + RtDesc::FirstColor) | Rd<u64>(desc + RtDesc::Depth)) != 0) {
-        const u64 set = CallImage<u64>(RenderTargetSetCacheGet, Rd<u64>(ctx + Ctx::Device), desc);
-        SetRenderTargets(ctx, set);
+        SetRenderTargetsNative(
+            ctx, CallImage<u64>(RenderTargetSetCacheGet, Rd<u64>(ctx + Ctx::Device), desc));
         return;
     }
-    SetRenderTargetsNative<SlotSetRenderTargetsFromDesc>(ctx, 0, desc);
+    SetRenderTargetsNative(ctx, 0);
 }
 
 void PS4_SYSV_ABI Dispatch(u64 ctx, u64 /*name*/, u32 x, u32 y, u32 z) {
@@ -925,11 +772,6 @@ void PS4_SYSV_ABI SetUserSrtData(u64 ctx, u32 gnm_stage, u64 data, u32 dwords) {
 
 } // namespace Slots
 
-RenderTargetVerifyDump GetRenderTargetVerifyDump() {
-    std::scoped_lock lk{g_rt_mismatch_mutex};
-    return g_rt_dump;
-}
-
 SlotCounters GetSlotCounters() {
     SlotCounters c;
     c.dispatch = g_counters.dispatch;
@@ -945,13 +787,6 @@ SlotCounters GetSlotCounters() {
     c.srv_decompress = c.srv_color + c.srv_depth;
     c.copy_buffer_word = g_counters.copy_buffer_word;
     c.render_targets = g_counters.render_targets;
-    c.rt_verified = g_counters.rt_verified;
-    c.rt_mismatched = g_counters.rt_mismatched;
-    c.rt_verify_skipped = g_counters.rt_verify_skipped;
-    {
-        std::scoped_lock lk{g_rt_mismatch_mutex};
-        c.rt_first_mismatch = g_rt_first_mismatch;
-    }
     return c;
 }
 

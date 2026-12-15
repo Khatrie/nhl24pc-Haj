@@ -33,7 +33,6 @@ std::array<std::array<std::atomic<u64>, Layout::ContextSlots>, 2> g_calls{};
 std::array<std::array<u64, Layout::ContextSlots>, 2> g_reported{};
 std::atomic<u32> g_indirect_logged{};
 u64 g_flips = 0;
-bool g_rt_dump_logged = false;
 
 u64 EmitCountingThunk(Xbyak::CodeGenerator& c, std::atomic<u64>* counter, u64 target) {
     using namespace Xbyak::util;
@@ -56,8 +55,6 @@ bool Enabled() {
 void Install() {
     const char* env = std::getenv("NHLPORT_G4TRACE");
     if (!env || *env != '1') {
-        const char* verify = std::getenv("NHLPORT_G4_VERIFY_RT");
-        g_enabled = verify && *verify == '1';
         return;
     }
     g_code = std::make_unique<Xbyak::CodeGenerator>(
@@ -105,40 +102,12 @@ void OnFlip() {
         "native G4GPU trace @{} flips: batches {} ops {} reclaimed {} stale {} | run {} "
         "unsupported {} blocked {} unknown {} | dispatch {} indirect {} barrier {} "
         "wait_idle {} decompress_skipped {} user_srt {} record_failed {} | srv tracker added {} "
-        "srv decompress {} (color {} depth {}) | copy words {} | render targets {} "
-        "verified {} mismatched {} skipped {}",
+        "srv decompress {} (color {} depth {}) | copy words {} | render targets {}",
         g_flips, pool.batches_opened, pool.ops, pool.reclaimed, pool.stale_nops, exec.ops_run,
         exec.ops_unsupported, exec.blocked, exec.unknown, slots.dispatch, slots.dispatch_indirect,
         slots.barrier, slots.wait_idle, slots.decompress_skipped, slots.user_srt,
         slots.record_failed, slots.tracker_added, slots.srv_decompress, slots.srv_color,
-        slots.srv_depth, slots.copy_buffer_word, slots.render_targets, slots.rt_verified,
-        slots.rt_mismatched, slots.rt_verify_skipped);
-    if (slots.rt_mismatched != 0 && !g_rt_dump_logged) {
-        g_rt_dump_logged = true;
-        const auto dump = GetRenderTargetVerifyDump();
-        std::string packets;
-        for (const u32 dword : dump.guest_packets) {
-            packets += fmt::format(" {:08x}", dword);
-        }
-        std::string writes;
-        for (const auto& write : dump.native_writes) {
-            writes += fmt::format(" {:x}={:x}", write.offset, write.value);
-        }
-        LOG_INFO(Render_Vulkan, "native G4GPU trace: render target mismatch kind {} guest packets:{}",
-                 dump.kind, packets);
-        LOG_INFO(Render_Vulkan, "native G4GPU trace: render target native writes:{}", writes);
-    }
-    if (slots.rt_mismatched != 0) {
-        const auto dump = GetRenderTargetVerifyDump();
-        LOG_INFO(Render_Vulkan,
-                 "native G4GPU trace: render target mismatches length {} value {} extent {} state {}",
-                 dump.by_kind[0], dump.by_kind[1], dump.by_kind[2], dump.by_kind[3]);
-        const auto& m = slots.rt_first_mismatch;
-        LOG_INFO(Render_Vulkan,
-                 "native G4GPU trace: first render target mismatch at write {}: guest {:#x}={:#x} "
-                 "native {:#x}={:#x}",
-                 m[0], m[1], m[2], m[3], m[4]);
-    }
+        slots.srv_depth, slots.copy_buffer_word, slots.render_targets);
     for (u32 v = 0; v < 2; ++v) {
         std::string line;
         for (u32 s = 0; s < Layout::ContextSlots; ++s) {

@@ -14,9 +14,8 @@ any nhl24.exe and any ninja build.
   (`NHLPORT_G4_NATIVE_COLOR_CLEAR=1`), batch lookup, AutoSync elision, slot 38 word copy
   (`NHLPORT_G4_NATIVE_COPY_WORD=1`). Codex never implemented a native slot 54 clear: its notes
   keep slot 54 on guest code until the per-target tracker state is decoded.
-- Native render target slots 50/51/53 (`OpSetContextRegs`), on by default;
-  `NHLPORT_G4_GUEST_RENDER_TARGETS=1` keeps the guest slots, `NHLPORT_G4_VERIFY_RT=1` runs the
-  guest slot and checks its packets against the native plan.
+- Native render target slots 50/51/53 (`OpSetContextRegs`), always on. The guest switch
+  and the packet verifier were removed after the ABBA below (last verifier build: 32f2d8a06).
 - tools: `game_key.ps1` takes the foreground (ALT tap + AttachThreadInput) and reports
   "posted ... without focus" when it cannot; `start_cpu_match.ps1` retries with focused keys
   and logs how each key was sent. Cause of the three runs stuck at the "Press A" title: keys
@@ -49,10 +48,17 @@ any nhl24.exe and any ninja build.
   55.02 FPS (16.67 ms median, 34.87 ms P99) with zero draws skipped for pipeline or bind
   failures. The gameplay shots at 17:49 and 14:15 show no bright blocks on the ice.
   This is a smoke run and the first native leg, not a native-vs-guest comparison.
+- **RT ABBA (same exe, 60 Hz, 85 s after the on-ice marker per leg):** native a1/a2 vs guest
+  b1/b2 (`NHLPORT_G4_GUEST_RENDER_TARGETS=1`). Pooled native 55.02 FPS, 22.67/34.99 ms
+  p95/p99, 4.17 frames >50 ms per 1,000, 10.12 us/draw bind (9,354 frames); guest 52.79 FPS,
+  25.85/45.56 ms, 7.91 per 1,000, 11.43 us/draw (8,975 frames). Both native legs beat both
+  guest legs on FPS, p99 and hitches. At 2,000+ draws the sample is small (530/631 frames)
+  and guest was ahead on FPS (33.6 vs 30.2), so heavy scenes still need the draw work.
+  Pool script: `%LOCALAPPDATA%\Temp\opencode\pool-nhl24-rt-abba.py`.
 
 ## Combined ABBA artifacts
 
-`C:\github\nhl24pc-test-roots\g4_comb\` runs 2–5 complete the first off/on/on/off block
+`C:\github\nhl24pc-test-roots\g4_comb\` runs 2â€“5 complete the first off/on/on/off block
 with `scratchpad\nhl24_combined.exe`. Both optional switches are unset for off and set to 1
 for on (`NHLPORT_G4_NATIVE_COPY_WORD`, `NHLPORT_G4_NATIVE_COLOR_CLEAR`). These are not
 native-vs-guest RT runs.
@@ -60,7 +66,7 @@ native-vs-guest RT runs.
 Using the `pool_ab.py` in-match workload proxy (`draws + dispatches >= 1000`), the complete
 block gives off 55.8 FPS, 21.70/31.90 ms p95/p99, 3.46 frames >50 ms per 1,000 (13,011
 frames); on 54.0 FPS, 23.42/34.98 ms, 4.76 frames >50 ms per 1,000 (11,968 frames).
-Runs 7–8 (on) ended before a match; runs 6 and 9 (off) have gameplay but cannot complete
+Runs 7â€“8 (on) ended before a match; runs 6 and 9 (off) have gameplay but cannot complete
 the second ABBA. Adding the unpaired off runs reverses the pooled mean-FPS direction, so
 do not use that pool to change defaults. Existing on/off match screenshots confirm play
 on ice, and the inspected on/off ice shots do not show the reported bright blocks; these
@@ -68,10 +74,7 @@ are unmatched samples, not a visual clearance. Keep both switches opt-in.
 
 ## Next, in order
 
-1. Finish the RT native/guest ABBA from `g4rt_native_snapshot_a1`: guest, guest, native on
-   the same executable and match duration, then a second block if needed. Do not compare
-   the verifier run as the guest timing leg. If it holds, delete the guest switch and
-   the verifier.
+1. Done: RT ABBA held; the guest switch and verifier are deleted.
 2. If evaluating the Codex switches further, complete a balanced gameplay comparison and
    capture matched ice scenes. The current artifacts do not support changing defaults.
 3. Skip the following for packet-writer replacement (RVAs checked against the local eboot):
@@ -87,7 +90,7 @@ are unmatched samples, not a visual clearance. Keep both switches opt-in.
 
    Slots 104/105 are inputs to binding translation, not PM4 writers. Convert their state
    together with its consumer rather than replacing the setters in isolation.
-4. Next packet writers: draw slots 64–68. Graphics entry points, in order:
+4. Next packet writers: draw slots 64â€“68. Graphics entry points, in order:
    `0x5c06f90`, `0x5c07510`, `0x5c078f0`, `0x5c07de0`, `0x5c07f90`. The common
    graphics state flush is `0x5c0bd50` (compute counterpart `0x5c17a20`).
    Start from the actual draw-writer calls: 64/65 use `0x74d4da0` after additional
@@ -107,3 +110,9 @@ are unmatched samples, not a visual clearance. Keep both switches opt-in.
    `DrawIndirect(false, ...)`. Isolate with `NHLPORT_NATIVE_IR=0` during that first
    test; before combining, verify the RC2 scanner preserves the G4 record and adjacent
    guest packet offsets.
+   A slot-67 verification stage written by Codex (tagged NOP rewrite of the
+   `DRAW_INDEX_AUTO` reservation, `NHLPORT_G4_VERIFY_DRAW67` / `NHLPORT_G4_NATIVE_DRAW67`,
+   needs `NHLPORT_NATIVE_IR=0`) is saved, unbuilt and untested, as
+   `native/G4_SLOT67_WIP.patch` (made against 32f2d8a06; its
+   trace hunk needs rebasing over the verifier removal). Its "native" mode still replays
+   through `Rasterizer::Draw(false)`, so it is a parity stage, not the native draw path.

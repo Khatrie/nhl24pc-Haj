@@ -73,22 +73,9 @@ void FlushPendingBarriers(u64 ctx);
 struct SlotCounters {
     u64 dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{}, user_srt{},
         record_failed{}, tracker_added{}, srv_decompress{}, srv_color{}, srv_depth{},
-        copy_buffer_word{}, render_targets{}, rt_verified{}, rt_mismatched{}, rt_verify_skipped{};
+        copy_buffer_word{}, render_targets{};
     /// First render target verify mismatch: write index, guest {reg, value}, native {reg, value}.
-    std::array<u32, 5> rt_first_mismatch{};
 };
 SlotCounters GetSlotCounters();
-
-/// NHLPORT_G4_VERIFY_RT: mismatches per kind, and the guest packets and native writes of the
-/// first one.
-struct RenderTargetVerifyDump {
-    enum Kind : u32 { Length, Value, Extent, State, Kinds };
-    std::array<u64, Kinds> by_kind{};
-    bool captured{};
-    u32 kind{};
-    std::vector<u32> guest_packets;
-    std::vector<OpSetContextRegs::Write> native_writes;
-};
-RenderTargetVerifyDump GetRenderTargetVerifyDump();
 
 } // namespace Vulkan::NativeG4

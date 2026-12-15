@@ -28,10 +28,6 @@ struct SlotPatch {
 
 constexpr u32 BufferCopyWordSlot = 38;
 
-bool IsRenderTargetSlot(u32 slot) {
-    return slot == 50 || slot == 51 || slot == 53;
-}
-
 const std::array<SlotPatch, 14> kPatches{{
     {BufferCopyWordSlot, 0x5c04810, 0x5c10a20, reinterpret_cast<void*>(&Slots::CopyBufferWord)},
     {50, 0x5c052e0, 0, reinterpret_cast<void*>(&Slots::SetRenderTargets)},
@@ -102,11 +98,9 @@ InstallResult Install(u64 image_base) {
         return result;
     }
     const char* color = std::getenv("NHLPORT_G4_GUEST_COLOR");
-    const char* guest_targets = std::getenv("NHLPORT_G4_GUEST_RENDER_TARGETS");
     for (const SlotPatch& p : kPatches) {
         if ((p.slot == 60 && color && *color == '1') ||
-            (p.slot == BufferCopyWordSlot && !enable_copy) ||
-            (IsRenderTargetSlot(p.slot) && guest_targets && *guest_targets == '1')) {
+            (p.slot == BufferCopyWordSlot && !enable_copy)) {
             continue;
         }
         Wr<u64>(gfx + p.slot * 8ull, reinterpret_cast<u64>(p.native));
