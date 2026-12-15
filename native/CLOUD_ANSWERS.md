@@ -126,3 +126,73 @@ dispatch most likely runs on the async compute context. Not confirmed in code.
    verify that every changed vector outside a reservation lies in `[off*16, off*16 + size)` for
    an offset in that dispatch's constants (+0x10). The per-id size is not visible statically (I:
    it is what the shader writes; take it from the id's last reservation nVec).
+
+## 2026-12-15 10:35 AM ET: Q15, G4 draw slots 64, 65 and 66
+
+All three are graphics-context slots (vtable column 1; the compute vtable has its own copies at
+0x5c13510 / 0x5c13a90 / 0x5c13e70). Everything below is read in the code (C) unless marked I.
+None of them writes INDEX_BASE or INDEX_BUFFER_SIZE: slot 66 uses DRAW_INDEX_2, which carries the
+index address and max size itself. INDEX_BASE 0x74d55f0 / INDEX_BUFFER_SIZE 0x74d5650 appear only
+in slot 71.
+
+**Shared packet writers (dcb = gfx+0xe8, cmdptr dcb+0x10):**
+- setPrimitiveType 0x74d4cf0: 3 dwords, `0xc0017900, 0x242 | (bit 28 if [0xbc0f218]==1), prim & 0x3f`
+  (SET_UCONFIG_REG VGT_PRIMITIVE_TYPE). Engine type -> Gnm value from 0x952c1b8 (type-1 index), default 1.
+- INDEX_TYPE 0x74d5590: 2 dwords, `0xc0002a00, value & 0xfffffb3f` (0 = 16-bit, 1 = 32-bit).
+- NUM_INSTANCES 0x74d56b0: 2 dwords, `0xc0002f00, n`.
+- DrawIndexAuto 0x74d4da0: sceGnmDrawIndexAuto(cmd, 7, count, [dcb+0x28]&1) = 7 dwords (3 packet + 4 NOP).
+- DrawIndex 0x74d4e80: sceGnmDrawIndex(cmd, 10, indexCount, indexAddr, [dcb+0x28]&1, 1) = 10 dwords:
+  DRAW_INDEX_2 (6 dwords: header, max_size = indexCount, base lo, base hi, indexCount, initiator)
+  + 4-dword NOP, exactly as the fork's sceGnmDrawIndex writes it.
+- Vertex V# into a user SGPR (only for layout elements whose IRO_VS+0xf6 entry has bit 15 set):
+  setUserData 0x74d6080(dcb, stage 2 = VS, sgpr, V#, 4) = 8 dwords (2-dword NOP tag 0x6875000d,
+  then SET_SH_REG with 4 data dwords). Entries without bit 15 go into the flat VS shadow
+  (gfx+0x3170) and emit nothing here; the LCUE commit 0x7c89f00 then writes them out.
+
+**Order and dwords per call** (fixed part; the draw flush 0x5c0bd50 and the LCUE commit 0x7c89f00 are
+variable and the same as for slot 67):
+
+| | 64 drawUP | 65 drawUP, pre-allocated | 66 drawIndexed |
+|---|---|---|---|
+| marker vf 0x180 / vf 0x188 (slot 48/49) + draw counter snapshot +0x600a0 | yes | **no** | yes |
+| draw flush 0x5c0bd50 | yes | yes | yes |
+| vertex V#s (8 dwords each, bit-15 entries only) | per element | per element | per element |
+| setPrimitiveType | 3 | 3 | 3 |
+| INDEX_TYPE | - | - | 2 |
+| LCUE commit 0x7c89f00 | yes | yes | yes |
+| NUM_INSTANCES n (if n >= 2) | 2 | 2 | 2 |
+| draw packet | DrawIndexAuto 7 | DrawIndexAuto 7 | DrawIndex 10 |
+| NUM_INSTANCES 1 (if n >= 2) | 2 | 2 | 2 |
+| total fixed | 10 (14 instanced) | 10 (14) | 15 (19) |
+
+Afterwards all three stamp the bound RT/depth textures (0x5c0c1e0, +0x1c) and the VB (and IB in
+66) objects (+0x18) with the frame counter `[[0xbb001a8]+0x70c]`.
+
+**Descriptor fields read (rsi = desc):**
+- Slot 64 0x5c06f90: +0 name (to vf 0x180), +8 VertexLayout*, +0x10 primType, +0x14 vertexCount
+  (passed to DrawIndexAuto as is, no primCount conversion), +0x18 instanceCount, +0x20 CPU vertex
+  data. Copies vertexCount * stride bytes (stride = byte at layout+0x40) into a transient buffer
+  from `[0xbcb6a70]` vf 0x158 (desc {2, 2, size, 1, 0x33}; non-temporal copy when 16-byte
+  aligned, else memcpy), vf 0x160 to finish. V# per element: base = buffer + elem.offset,
+  stride, numRecords = vertexCount, format 0x957a828[fmt-2] (default 0x204704).
+- Slot 65 0x5c07510: +8 VertexLayout*, +0x10 primType, +0x14 vertexCount (the draw count and
+  numRecords), +0x18 vertex byte offset, +0x1c instanceCount, +0x20 VB obj*[stream]. V# base =
+  `[vb+0xb0]` + elem.offset + desc+0x18, stride layout+0x40+stream*2. No copy (I: the buffer is
+  already GPU-visible). Its format table 0x957a75c holds the same 51 values as 0x957a828.
+- Slot 66 0x5c078f0: +0 name, +8 VertexLayout*, +0x10 primType, +0x14 primCount, +0x18 startIndex,
+  +0x1c vertex byte offset, +0x20 instanceCount, +0x28 IndexBuffer obj, +0x30 VB obj*[stream].
+  - indexCount from primType (jump table 0x8f7be44): 0 = primCount, 1 = x2, 2 = +1, 3 = x3,
+    5 = +2, 7 = x4, 8 and 9 = x3, **4 and 6 = 0** (point lists give an empty draw), >9 = 0.
+  - Index type: `ib->vf 0x78() == 0x21` -> INDEX_TYPE 0 (16-bit, 2 bytes), else 1 (32-bit, 4 bytes).
+  - Index address = `[ib+0xb0] + startIndex * (2 or 4)`. The index buffer size is not read:
+    DRAW_INDEX_2 max_size = indexCount.
+  - V# per element: base = `[vb+0xb0]` + elem.offset + desc+0x1c, numRecords =
+    `(vb->vf 0x30() - desc+0x1c) / stride` (vf 0x30 = buffer size), format as slot 64.
+  - Fast path (all three slots): when the layout's element bytes and the 0x20-byte block at
+    layout+0x40 match the cached copy at ctx+0x60210 / +0x60250, only V# dwords 0-2 (base lo, base
+    hi & 0xfff, numRecords) of the cached V#s at ctx+0x60110 are patched; the format stays.
+
+For a native record like slot 67's: slot 66 needs {Gnm prim type, INDEX_TYPE, index address,
+indexCount, instances}; slot 64/65 need {prim type, vertexCount, instances}. The V#s already
+reach the shader through the LCUE flat table, so they need no extra capture unless a bit-15 entry
+sends one to an SGPR.
