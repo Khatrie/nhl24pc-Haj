@@ -325,3 +325,69 @@ which fits a band across the upper third.
    and whether any range reserved since the last publish is still pending at that moment.
 3. Separately check prev blocks: when a draw's int4 has prev != cur, verify that the prev
    offset's range was published (it should be in the previous window's log).
+
+## 2026-12-15 11:15 AM ET: Q14, render targets created after the match starts
+
+C = read in eboot 1.00 code or the khat2 shad_log. I = inferred. Addresses eboot-relative.
+
+**Short answer.** The mid-match render targets are Frostbite's frame-graph *transient* textures.
+They live in one 1 GB virtual range, the **Ps4TransientTexturePool**, which the game backs with
+physical memory on demand and re-places as the pass set changes. Their sizes and formats repeat
+(a small set of full-res and half-res targets), but their addresses do not. So the native side
+should pool images by description, not create them by address. A fixed set at load is possible
+only per description, not per address.
+
+### 1. Owner and code path (C)
+
+- Range: renderer init **0x72af9e0** reserves 0x40000000 (1 GB) at 0x72b23c3
+  (sceKernelReserveVirtualRange 0x8d8f900, hint 0x1000000000, align 0x200000, retry with
+  0x4000), fails with the "Ps4TransientTexturePool" message, and stores the base in the pool
+  object at +0xa8 (0x72b2471). In khat2 it is **0x1100000000** (shad_log, C). The heap is named
+  "Heap/Ps4TransientTexturePool" (0x936bbfe, used by 0x5c27a80 / 0x5c27b00).
+- Allocation: G4GPU **vf37 0x5c2a440** and **vf38 0x5c2abf0** (I: create transient texture /
+  transient buffer) call **0x5c298f0(pool, size, align)**: a best-fit search over the pool's free
+  ranges (24-byte entries at [pool+0xb8]+0x10..+0x18, sorted and merged when dirty, byte +0x50).
+  When no range fits, it grows the committed area: rounds the size up to 16 KB and maps fresh
+  memory at the end with **0xddd400 → 0xddda50 (sceKernelMapDirectMemory2), prot 0x33** at
+  0x5c29cc5; committed size [pool+0xb0], high-water mark [pool+0x150].
+- Setting: **Ps4TransientTexturePoolEnable** (string 0x935543e, registered in the render
+  settings 0x5b745b0, C). I: with it off the frame graph falls back to ordinary per-resource
+  allocations, which would make addresses stable but uses more memory. Not tested.
+
+### 2. What the log shows (C)
+
+khat2 shad_log has 326 MapDirectMemory2 calls into 0x1100000000..0x1108b30000, from Job3 and
+Job5, spread through the whole run (232 of them in the last 15,000 lines). The base is mapped
+again with new physical pages later in the run (lines 4998 and 8948), so the pool is reset and
+regrown (I: on scene or level change). Most common sizes:
+
+| size | count | likely target (I, from size) |
+|---|---|---|
+| 0x870000 (8.4 MB) | 47 | 1920x1152 (1080p, tile-padded), 32 bpp colour or depth |
+| 0x10e0000 (16.9 MB) | 12 | 1920x1152, 64 bpp (RGBA16F HDR / motion) |
+| 0xb70000 (11.4 MB) | 19 | 1080p depth + stencil, or 32 bpp plus metadata |
+| 0x240000 (2.3 MB) | 26 | 1024x576, 32 bpp (half-res: DOF, bloom, SSAO) |
+| 0x2ac000 / 0x1fc000 | 26 / 21 | half-res targets with other formats or padding |
+| 0x20000, 0x4000 | 37 / 15 | small buffers and 1x1 or tiny targets |
+
+Formats are not in these calls; the T#/CB descriptors that point into the range carry them.
+
+### 3. Which scenes add targets (I)
+
+The pool grows when a frame needs more transient memory at once than any earlier frame since the
+last reset: the first close-up with depth of field, the first replay, scoreboard and goal
+transitions, and the opening frames (every pass is new there, which fits 230-260 ms). After that,
+frames reuse ranges, but the best-fit placement moves targets whenever the set of passes changes,
+so the same 1080p target can sit at a different offset in the next stoppage.
+
+### 4. What to do on the native side
+
+1. Treat 0x1100000000 + 1 GB (read the base from the pool object, [pool+0xa8]) as a transient
+   range: its contents never need to survive a frame, so never read back, never protect.
+2. Keep a pool of VkImages keyed by (width, height, format, mips, samples, tiling). When a new
+   descriptor points into the range, take a free image of that key and remember (address, key) →
+   image; release it when another key claims an overlapping range or at the pool reset.
+   Steady state then creates no images, only rebinds.
+3. Pre-create at load the keys seen in a full match (log them once: key and count). From the
+   table above that is about ten keys, a few of each.
+4. Optional test: turn Ps4TransientTexturePoolEnable off and compare image creations and memory.
