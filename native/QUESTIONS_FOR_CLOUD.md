@@ -149,3 +149,11 @@ One question per line. Answers can go under each line or in a reply file.
   (copyResource slot 31, a DMA, a CPU write through a map)? Is it a frame-graph
   transient aliased with those targets, and what is its producer's marker? Also,
   what makes the dispatch run so often ([dev+0x71c] alternating per frame?).
+- Q23 addendum (confirmed from the compiled shader's resource table): 0x97428c32
+  READS the 33^3 at 0x1100000000 (sampled, 1 sampler, 1 buffer) and WRITES the 32^3
+  LUT at 0x10d2f5ac00 / 0x10d2eb0000. In our emulated stream nothing writes the
+  0x38400 bytes at 0x1100000000 before the dispatch; the only write there is a
+  0x3f48-byte storage-buffer write by compute 0x2c569595 (30x1080 groups, end of
+  frame) plus 0x1010 bytes at +0xd0. Which G4 pass produces the 33^3 grading
+  volume each frame (name/marker, draw vs dispatch vs copyResource, its source
+  resource)? If it is a layered render-target draw into 33 slices, say so.
