@@ -49,12 +49,6 @@ GuestCopyWorker::GuestCopyWorker(Core::MemoryManager* memory_, bool verify_, boo
     const auto spin_mode = Diag::ReadSwitch("NHLPORT_COPY_IDLE_SPIN", Diag::SwitchMode::Off);
     long_idle_spin = spin_mode == Diag::SwitchMode::On;
     long_idle_spin_ab = spin_mode == Diag::SwitchMode::Ab;
-    // nhlport: a publish wakes a sleeping worker only once LazyWakeJobs copies or LazyWakeBytes
-    // have gathered, instead of on every draw; a wait for copies always wakes it. On unless
-    // NHLPORT_COPY_LAZY_WAKE=0, "ab" follows the A/B arm (for measuring only).
-    const auto lazy_mode = Diag::ReadSwitch("NHLPORT_COPY_LAZY_WAKE", Diag::SwitchMode::On);
-    lazy_wake = lazy_mode == Diag::SwitchMode::On;
-    lazy_wake_ab = lazy_mode == Diag::SwitchMode::Ab;
     if (verify) {
         snapshots.resize(Capacity);
     }
@@ -89,8 +83,6 @@ void GuestCopyWorker::Enqueue(VAddr addr, u8* dest, u64 size) {
     job_addr[slot].store(addr, std::memory_order_relaxed);
     job_size[slot].store(size, std::memory_order_relaxed);
     job_dest[slot] = dest;
-    ++unwoken_jobs;
-    unwoken_bytes += size;
     if (verify) {
         const auto self = std::this_thread::get_id();
         if (producer == std::thread::id{}) {
@@ -120,15 +112,8 @@ void GuestCopyWorker::Publish(u64 end) {
     // published, so either it sees the new end or the bump in Wake ends its wait. A worker that
     // had not set it yet sees the new end before it sleeps.
     if (worker_sleeping.load(std::memory_order_seq_cst)) {
-        const bool lazy = lazy_wake_ab ? Diag::AbArmOn() : lazy_wake;
-        if (lazy && unwoken_jobs < LazyWakeJobs && unwoken_bytes < LazyWakeBytes) {
-            lazy_skips.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
         Wake();
     }
-    unwoken_jobs = 0;
-    unwoken_bytes = 0;
 }
 
 void GuestCopyWorker::Wake() {
@@ -301,8 +286,8 @@ void GuestCopyWorker::Report() {
     const u64 jobs = consumed.load(std::memory_order_relaxed);
     LOG_INFO(Render,
              "CP60-07 copy worker: {} copies, {:.1f} MiB; interval {:.1f} s, busy {:.1f}%; drains {} "
-             "wait {:.1f} ms; range checks {} waits {} wait {:.1f} ms; backpressure {}; wakes {} "
-             "lazy skips {}; verify mismatches {}",
+             "wait {:.1f} ms; range checks {} waits {} wait {:.1f} ms; backpressure {}; wakes {}; "
+             "verify mismatches {}",
              jobs, static_cast<double>(bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
              seconds,
              seconds > 0 ? 100.0 * static_cast<double>(busy_ns.exchange(0)) / (seconds * 1e9) : 0.0,
@@ -311,7 +296,7 @@ void GuestCopyWorker::Report() {
              range_checks.load(std::memory_order_relaxed), range_waits.load(std::memory_order_relaxed),
              static_cast<double>(range_wait_ns.load(std::memory_order_relaxed)) / 1e6,
              backpressure_waits.load(std::memory_order_relaxed),
-             wakes.load(std::memory_order_relaxed), lazy_skips.load(std::memory_order_relaxed),
+             wakes.load(std::memory_order_relaxed),
              mismatches.load(std::memory_order_relaxed));
     report_start_ns = now;
 }

@@ -54,10 +54,6 @@ public:
 private:
     static constexpr u64 Capacity = 4096;
     static constexpr u64 ReportInterval = 1'000'000;
-    // nhlport: with lazy wake, a publish leaves a sleeping worker asleep until this much work has
-    // gathered; anything that waits for copies (Drain, a guest write, backpressure) wakes it.
-    static constexpr u64 LazyWakeJobs = 32;
-    static constexpr u64 LazyWakeBytes = 64 * 1024;
 
     void Run(std::stop_token stop);
     void Process(u64 begin, u64 end);
@@ -71,10 +67,6 @@ private:
     const bool batch;
     bool long_idle_spin{};
     bool long_idle_spin_ab{};
-    bool lazy_wake{};
-    bool lazy_wake_ab{};
-    u64 unwoken_jobs{};  ///< command thread: jobs published since the worker was last woken
-    u64 unwoken_bytes{}; ///< command thread: their bytes
     u64 pending_end{};
     u64 cached_consumed{};
 
@@ -104,7 +96,6 @@ private:
     std::atomic<u64> range_wait_ns{};
     std::atomic<u64> backpressure_waits{};
     std::atomic<u64> wakes{};
-    std::atomic<u64> lazy_skips{};
     u64 next_report = ReportInterval;
     u64 report_start_ns{};
 
