@@ -37,6 +37,10 @@ All runs below are in-run A/Bs unless marked otherwise.
 - **Importing guest memory as Vulkan host memory:** NVIDIA refuses file-mapping views.
 - **CP/planner split of lookup and resolve:** no bind gain.
 - **Spinning copy worker:** 5% faster, but exposes a latent PM4 type-0 race.
+- **VMA image pool (4 x 256 MiB device-local blocks made at the first image):** the match
+  never loaded (black screen, game responsive, no Vulkan error; pool-abba-p1). Not pursued:
+  in the slow 2000+ draw frames VMA image creation is only 0.03-0.06 ms (median); the
+  20-31 ms dedicated allocations are an opening-frames cost.
 
 ## What a native draw path replaces
 
@@ -195,3 +199,30 @@ ABBA (native/base/base/native, same exe, 85 s from on-ice, 60 Hz CPU-vs-CPU):
 
 Within run-to-run noise overall, bind 4.5% lower. Process-wide page faults stay ~320/frame, so
 the remaining faults belong to other ranges.
+
+### What limits the 2000+ draw frames (sv-abba-n1/n2, native SharedVectorBuffer)
+
+Heavy frames after the first minute, median of slow (>25 ms) vs on-time (<=17.5 ms) frames
+(n2: 183 vs 227 frames):
+
+| | slow | on time |
+|---|---|---|
+| frame ms | 28.46 | 16.62 |
+| draws | 2783 | 2115 |
+| bind thread ms | 25.65 (9.2 us/draw) | 16.24 (7.7 us/draw) |
+| GPU busy ms | 12.59 | 8.89 |
+| process page faults | 758 | 0 |
+| texture refresh KB / new images | 3902 / 6 | 256 / 0 |
+| tracker write faults (cpu_inval) | 2 | 2 |
+| game job-thread ms | 93.75 | 15.62 |
+
+Frame time is the bind thread's time; the GPU has headroom. The page faults come with texture
+streaming (refresh KB and new images, r = 0.66 each over all frames), not buffer protection,
+and the refresh work itself is only ~1-2 ms. Streaming frames also run the game's job threads
+6x longer, which competes with the bind thread for cores. Holding 16.7 ms at ~2800 draws needs
+bind at or under ~6 us/draw: the per-draw bind stage is the main target, then the streaming
+frames' extra cost.
+
+A native-on/native-off screenshot comparison (sv-vis2-*, 240 s each, a shot every 3 s, 73
+shots per run including close-ups, replays, intermission and a goal) showed no corruption in
+either run; the one band seen in sv-default-smoke shot 3 has not reproduced (open, cloud Q13).
