@@ -32,3 +32,28 @@ One question per line. Answers can go under each line or in a reply file.
 - Ceiling analysis (laptop, native default config): the bind thread costs 9.4-11.7 us/draw, so with ~16.7 ms per frame it holds 60 fps up to ~1500 draws; heavy gameplay frames (2000+ draws: crowd shots, close-ups) need bind roughly halved, which means a native draw path that skips the fork's per-draw cache lookups (prebuilt descriptor/pipeline state per RC2 object), not more trimming. Correction: rec_cyc_ms (7-8 us/draw) counts the recorder's waits; a recorder-thread sample profile (NHLPORT_CP_SAMPLE_THREAD=rec, new) shows it ~80% idle, so the recorder is not a limit. NHLPORT_PROTECT_GAP_CAP (with unchanged words skipped) was A/B'd: no gain, reverted.
 - Draw repeat measurement (laptop, 2026-12-15, temporary counter in ResolveNativeDraw, 6.9M native draws): keyed by pipeline + the draw's T# and S# words, 99.5% of draws repeat a draw from the previous frame. Keyed by pipeline + T#/S# + V#s with upload-page bases masked, 70% repeat. Nothing repeats exactly, because push data and the flattened user data carry per-frame constant addresses. So texture and sampler state per game object is stable frame to frame, and that is what the native bind cache (NHLPORT_NATIVE_BIND_CACHE, default on) keeps. Not RE work, just context for the resource-object questions above: once a T# can be tied to its resource object, that cache can be keyed by the object instead of the T# words.
 - Descriptor pool (laptop, measured, not kept): the 1024-set pool rotated 6,336 times in a 90 s match (more than once per frame). An 8x pool rotated 128 times. Set aside to work on the native draw path first.
+
+## 2026-12-15 laptop questions (after the native SharedVectorBuffer path, 17925f4c5)
+
+- Q12 (hitches, most wanted): with SharedVectorBuffer native (0 faults in its range), the
+  process still takes ~320 page faults per frame in 1000-1999 draw frames and 600-800 in 2000+
+  draw frames (crowd shots, close-ups), where p99 is 106-154 ms. Besides SharedVectorBuffer and
+  the RC2 upload pages, which CPU-written, GPU-read buffers does the eboot keep, and through
+  which allocator/reserve function does each get its CPU range? Candidates: G4GPU constant or
+  instance rings, particle/crowd instance buffers, dynamic vertex buffers. For each, wanted: the
+  owner object, the reserve function RVA, and whether the GPU also writes it (like the hair
+  dispatch does for SharedVectorBuffer). Each one found gets the same publish-at-submit path.
+- Q13: one native-path close-up (player at a stoppage, depth of field on the crowd) showed a
+  horizontal band of noisy, crowd-coloured stretched geometry across the upper third of the
+  screen, at about head height. Which passes in a stoppage close-up read SharedVectorBuffer
+  apart from skinning, cloth and hair (crowd instances, DOF, particles, motion vectors)? Does any
+  of them read a block other than the id's current one (the previous rotation for motion
+  vectors), or read it on the async compute queue before the graphics submit that publishes the
+  reservation? A native-on vs native-off screenshot comparison is running locally.
+- Q14 (opening and stoppage hitches): VMA image creation costs 20-31 ms per render-target-sized
+  image and 230-260 ms in the opening frames. Which eboot code creates render targets or large
+  textures after the match is on the ice (replay, close-up, DOF, scoreboard transitions), with
+  their sizes and formats? If the set is fixed, the native side can create them at load.
+- Q15 (G4 draw slots 64-66): slots 67 (DRAW_INDEX_AUTO) and 68 (DRAW_INDIRECT) are decoded.
+  What do slots 64, 65 and 66 emit (indexed draw, index buffer setup, instance count), in
+  dwords per call, and which context fields (index base, size, type) they read?
