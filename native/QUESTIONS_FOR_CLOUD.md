@@ -129,3 +129,11 @@ One question per line. Answers can go under each line or in a reply file.
   full-screen color passes? Is there a common recycled/aliased target, resolve,
   or transition to trace for both? Please give concrete markers and expected
   producer/consumer order so we can capture consecutive frames selectively.
+- Q22 (Q21 follow-up, clean main 4630822a0): captured four consecutive
+  samples of the flash during ordinary play. Cyan/magenta alternating horizontal
+  lines with strong vertical bands converging at the center of the ice, skaters
+  and boards still identifiable in false color, **score HUD completely normal**.
+  It clears immediately. Which pre-HUD pass reads an exposure/LUT, motion
+  vectors, or other data that could create this pattern? Separately the black
+  strips grow from center to full black over several frames on a goal, so the
+  wipe itself might be intentional. Please prioritize the false-color flash.
