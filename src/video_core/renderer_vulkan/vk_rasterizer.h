@@ -135,6 +135,7 @@ public:
     /// Runs a command list snapshot through the native IR translator, in order with the draws
     /// queued before it: on the bind thread when it runs.
     void ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot);
+    void QueueColorFastClear(AmdGpu::ColorBuffer target, AmdGpu::CbDbExtent extent);
     /// Pipeline lookups and the resource resolves that read the shader infos a lookup writes
     /// run under this, as the command thread and native lists on the bind thread both look up.
     std::unique_lock<std::mutex> LockPipelineLookup();
@@ -487,7 +488,7 @@ private:
                           AmdGpu::DepthControl depth_control, VAddr htile_address,
                           AmdGpu::CbDbExtent db_hint, const AmdGpu::ColorBuffer& col_buf,
                           AmdGpu::CbDbExtent cb_hint);
-    void EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint);
+    bool EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint);
     /// nhlport: fast-clear value of a colour buffer, with diagnostics for targets whose CMASK a
     /// shader reads (see TextureCache::MarkMetaShaderRead).
     vk::ClearValue ColorClearValue(const AmdGpu::ColorBuffer& col_buf) const;

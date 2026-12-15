@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -426,10 +427,20 @@ void PS4_SYSV_ABI Barrier(u64 ctx, u32 flags) {
     FlushPendingBarriers(ctx);
 }
 
-void PS4_SYSV_ABI DecompressColor(u64 ctx, u64 /*view*/) {
-    // Nothing is stored compressed on the fork. Pending barriers stay pending, as the guest
-    // left them when no decompress was needed.
-    (void)ctx;
+void PS4_SYSV_ABI DecompressColor(u64 ctx, u64 view) {
+    static const bool eliminate = [] {
+        const auto* value = std::getenv("NHLPORT_G4_NATIVE_COLOR_CLEAR");
+        return value && *value == '1';
+    }();
+    if (eliminate && view && (Rd<u16>(view + View::DecompressFlags) & 0xa1)) {
+        const u64 target = Rd<u64>(view + View::ClearTarget);
+        if (target && (Rd<u32>(target + 0x10) & (1u << 13))) {
+            OpEliminateColorClear op;
+            op.target = Rd<decltype(op.target)>(target);
+            Record(ctx, std::move(op));
+            return;
+        }
+    }
     ++g_counters.decompress_skipped;
 }
 

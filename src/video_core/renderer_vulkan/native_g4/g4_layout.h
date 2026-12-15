@@ -229,6 +229,7 @@ inline constexpr u32 SubresourceBits = 0x100; // u8: subresource count as a shif
 inline constexpr u32 DecompressFlags = 0x106; // bit0 colour, bit1 depth
 inline constexpr u32 SubresourceMask = 0x10a; // u8: subresources this view covers (C)
 inline constexpr u32 SrvTSharp = 0x148;  // 32 B T# inline
+inline constexpr u32 ClearTarget = 0x190;
 inline constexpr u32 UavTSharp = 0x168;  // 32 B T# inline
 } // namespace View
 namespace Resource {

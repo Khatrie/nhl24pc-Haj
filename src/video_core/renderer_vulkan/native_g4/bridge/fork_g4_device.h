@@ -29,6 +29,7 @@ public:
     void Dispatch(const ComputeState& cs, const std::array<u32, 3>& groups) override;
     void DispatchIndirect(const ComputeState& cs, u64 args_address, u32 args_offset) override;
     void Barrier(const OpBarrier& op) override;
+    bool EliminateColorClear(const OpEliminateColorClear& op) override;
     void WriteLabel(const OpWriteLabel& op) override;
     bool LabelReady(const OpWaitLabel& op) override;
     void GdsCounters(const OpGdsCounters& op) override;

@@ -53,6 +53,9 @@ RunResult RunNativeBatch(u64 id, u32 generation, Device& device) {
                        [&](const OpGdsCounters& o) { device.GdsCounters(o); },
                        [&](const OpCopyBuffer& o) { device.CopyBuffer(o); },
                        [&](const OpClear& o) { supported = device.Clear(o); },
+                       [&](const OpEliminateColorClear& o) {
+                           supported = device.EliminateColorClear(o);
+                       },
                        [&](const OpCopyImage& o) { supported = device.CopyImage(o); },
                        [&](const OpDraw& o) { supported = device.Draw(o); },
                    },

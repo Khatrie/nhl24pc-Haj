@@ -57,6 +57,16 @@ void ForkDevice::DispatchIndirect(const ComputeState& cs, u64 args_address, u32 
     });
 }
 
+bool ForkDevice::EliminateColorClear(const OpEliminateColorClear& op) {
+    AmdGpu::ColorBuffer target{};
+    static_assert(sizeof(target) == 15 * sizeof(u32));
+    std::memcpy(&target, op.target.data(), sizeof(target));
+    AmdGpu::CbDbExtent extent{};
+    extent.raw = op.target.back();
+    rasterizer.QueueColorFastClear(target, extent);
+    return true;
+}
+
 void ForkDevice::Barrier(const OpBarrier&) {
     // The fork orders GPU work by resource tracking: every buffer/image use records the access
     // and the scheduler inserts the Vulkan barrier at the next use. The PS4 cache operations

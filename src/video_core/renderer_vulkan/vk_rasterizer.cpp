@@ -1119,15 +1119,27 @@ void Rasterizer::PrepareRenderState(const DrawPacket& packet) {
     }
 }
 
-void Rasterizer::EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint) {
+void Rasterizer::QueueColorFastClear(AmdGpu::ColorBuffer target, AmdGpu::CbDbExtent extent) {
+    RunOrdered([this, target, extent] {
+        if (EliminateFastClear(target, extent)) {
+            static u64 clears{};
+            if (++clears <= 8 || clears % 1024 == 0) {
+                LOG_INFO(Render_Vulkan, "Native G4GPU materialized color clear {} at {:#x}",
+                         clears, target.Address());
+            }
+        }
+    });
+}
+
+bool Rasterizer::EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::CbDbExtent hint) {
     if (!col_buf || !col_buf.info.fast_clear) {
-        return;
+        return false;
     }
     VideoCore::TextureCache::ImageDesc desc(col_buf, hint);
     const auto image_id = texture_cache.FindImage(desc);
     const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
     if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
-        return;
+        return false;
     }
     for (u32 slice = col_buf.view.slice_start; slice <= col_buf.view.slice_max; ++slice) {
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
@@ -1139,6 +1151,7 @@ void Rasterizer::EliminateFastClear(const AmdGpu::ColorBuffer& col_buf, AmdGpu::
                                  col_buf.CmaskAddress()));
     runtime.ClearImage(&image, desc.view_info.range, clear_value);
     ScopeMarkerEnd();
+    return true;
 }
 
 vk::ClearValue Rasterizer::ColorClearValue(const AmdGpu::ColorBuffer& col_buf) const {

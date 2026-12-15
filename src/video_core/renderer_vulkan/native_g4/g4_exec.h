@@ -24,6 +24,9 @@ public:
     virtual void DispatchIndirect(const ComputeState& cs, u64 args_address, u32 args_offset) = 0;
     /// Pending cache bits or a full drain. Ordering only: never a CPU wait.
     virtual void Barrier(const OpBarrier& op) = 0;
+    virtual bool EliminateColorClear(const OpEliminateColorClear&) {
+        return false;
+    }
     virtual void WriteLabel(const OpWriteLabel& op) = 0;
     /// True once the label condition holds. The executor stops and resumes later otherwise.
     virtual bool LabelReady(const OpWaitLabel& op) = 0;

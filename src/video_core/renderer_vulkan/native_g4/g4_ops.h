@@ -153,8 +153,13 @@ struct OpDraw {
     u32 args_offset{};
 };
 
+struct OpEliminateColorClear {
+    std::array<u32, 16> target{};
+};
+
 using Op = std::variant<OpDispatch, OpDispatchIndirect, OpBarrier, OpWriteLabel, OpWaitLabel,
-                        OpGdsCounters, OpCopyBuffer, OpClear, OpCopyImage, OpDraw>;
+                        OpGdsCounters, OpCopyBuffer, OpClear, OpCopyImage, OpDraw,
+                        OpEliminateColorClear>;
 
 /// Ops recorded between two non-native packets of one command buffer. One NOP in the command
 /// buffer points at the batch, so it executes exactly where the PM4 would have.
