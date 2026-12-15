@@ -205,9 +205,8 @@ struct NativeResources {
 /// The process-wide instance.
 NativeResources& Resources();
 
-/// NHLPORT_STAGE2_ALLOC=1 turns the Stage 2 allocator on. Test switch only: once the laptop has
-/// A/B'd it, the default flips to on and the switch goes away (Khat: full native, no switches
-/// except for testing). Read once.
+/// The Stage 2 allocator is on; NHLPORT_STAGE2_ALLOC=0 turns it off while the default is being
+/// validated. Read once.
 bool Stage2Enabled();
 
 } // namespace Core::NativeRc2

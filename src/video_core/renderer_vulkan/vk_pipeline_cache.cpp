@@ -403,7 +403,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(created.result));
     pipeline_cache = std::move(created.value);
-    preload_native_pipelines = EnvFlagOn("NHLPORT_NATIVE_PIPELINE_WARMUP");
+    preload_native_pipelines = Diag::ReadSwitch("NHLPORT_NATIVE_PIPELINE_WARMUP",
+                                                Diag::SwitchMode::On) == Diag::SwitchMode::On;
 
     // nhlport (CP60-18): unless NHLPORT_ASYNC_PIPELINE_WARMUP=0, load the saved pipelines on a worker
     // while the game boots; every lookup waits until it is done.

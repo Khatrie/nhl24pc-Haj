@@ -11,12 +11,13 @@ class Module;
 
 namespace Core::NativeRc2 {
 
-/// NHLPORT_NATIVE_IR=1: the RC2 module's graphics command lists run through the native IR
-/// translator. Each encoder handler still runs (its state is kept) but the PM4 it writes is
+/// The RC2 module's graphics command lists run through the native IR translator (mode 2 unless
+/// NHLPORT_NATIVE_IR names 1 or 3; 0 turns it off).
+/// Each encoder handler still runs (its state is kept) but the PM4 it writes is
 /// dropped; the list's records go to the GPU thread in a NativeIrList NOP instead.
 void InstallIfEnabled(Module* module);
 
-/// Stage 2 (NHLPORT_STAGE2_ALLOC=1): at RC2 module load, puts the native resource observer on the
+/// Stage 2 (on unless NHLPORT_STAGE2_ALLOC=0): at RC2 module load, puts the native resource observer on the
 /// eboot's default observer object (native_rc2_observer.cpp).
 void InstallResourceObserver(Module* module);
 
@@ -27,7 +28,7 @@ void EnsureResourceObserver();
 /// True once either install path has put the observer in place.
 bool ResourceObserverActive();
 
-/// Stage 2: true when NHLPORT_STAGE2_ALLOC=1 and [addr, addr + size) lies inside one RC2 upload
+/// Stage 2: true when Stage 2 is on and [addr, addr + size) lies inside one RC2 upload
 /// page (and is at most RingCopyMaxSize). Such a read-only bind is copied into the stream ring
 /// instead of going through the buffer cache. Called on the GPU and bind threads.
 bool RingBacked(u64 addr, u64 size);

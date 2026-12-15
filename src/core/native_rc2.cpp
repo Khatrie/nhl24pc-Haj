@@ -268,7 +268,7 @@ void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     const u64 dcb = At<u64>(encoder + EncoderDcb);
     static const bool use_stripes = [] {
         const auto* value = std::getenv("NHLPORT_NATIVE_ENCODER_STRIPES");
-        return value && *value == '1';
+        return !value || *value != '0';
     }();
     const u64 stripe = ((encoder >> 4) ^ (encoder >> 12) ^ (encoder >> 20)) &
                        (EncoderStripeCount - 1);
@@ -446,7 +446,10 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
 
 void InstallIfEnabled(Module* module) {
     const char* enabled = std::getenv("NHLPORT_NATIVE_IR");
-    if (!enabled || enabled[0] < '1' || enabled[0] > '3' || enabled[1] != '\0' ||
+    if (!enabled || !*enabled) {
+        enabled = "2";
+    }
+    if (enabled[0] < '1' || enabled[0] > '3' || enabled[1] != '\0' ||
         module->name != ModuleName || slot_code) {
         return;
     }
