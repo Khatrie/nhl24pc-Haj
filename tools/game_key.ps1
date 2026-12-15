@@ -19,19 +19,40 @@ public static class GK {
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out GKRECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
 }
 [StructLayout(LayoutKind.Sequential)] public struct GKRECT { public int L, T, R, B; }
 "@
 $game = if ($GamePid) { Get-Process -Id $GamePid } else { Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (-not $game) { throw "$ProcessName is not running" }
 if ($game.MainWindowHandle -eq [IntPtr]::Zero) { throw "Game PID $($game.Id) has no window" }
-[void][GK]::ShowWindow($game.MainWindowHandle, 9)
-[void][GK]::SetForegroundWindow($game.MainWindowHandle)
+# Windows only lets the foreground owner hand focus over: a lone SetForegroundWindow fails while
+# another window is in use, and the game ignores background key messages on its title screen.
+# An ALT tap and a temporary input attach to the foreground thread make the switch allowed.
+function Set-GameForeground {
+    $h = $game.MainWindowHandle
+    [void][GK]::ShowWindow($h, 9)
+    if ([GK]::GetForegroundWindow() -eq $h) { return }
+    $fgThread = [GK]::GetWindowThreadProcessId([GK]::GetForegroundWindow(), [IntPtr]::Zero)
+    $me = [GK]::GetCurrentThreadId()
+    $attached = $fgThread -ne 0 -and $fgThread -ne $me -and [GK]::AttachThreadInput($me, $fgThread, $true)
+    [GK]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [GK]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [void][GK]::BringWindowToTop($h)
+    [void][GK]::SetForegroundWindow($h)
+    if ($attached) { [void][GK]::AttachThreadInput($me, $fgThread, $false) }
+}
+Set-GameForeground
 Start-Sleep -Milliseconds 500
 foreach ($k in $Keys.ToCharArray()) {
     if ($k -eq ' ') { Start-Sleep -Milliseconds 700; continue }
     $vk = [byte][char]::ToUpper($k)
+    if ([GK]::GetForegroundWindow() -ne $game.MainWindowHandle) { Set-GameForeground; Start-Sleep -Milliseconds 200 }
     if ([GK]::GetForegroundWindow() -ne $game.MainWindowHandle) {
+        "posted $k without focus"
         $flags = 1 -bor ([int][GK]::MapVirtualKey($vk, 0) -shl 16)
         if (![GK]::PostMessage($game.MainWindowHandle, 0x100, [IntPtr][int]$vk, [IntPtr]$flags)) { throw 'Game key-down failed' }
         Start-Sleep -Milliseconds 150

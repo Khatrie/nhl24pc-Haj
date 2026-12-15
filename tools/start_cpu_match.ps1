@@ -74,10 +74,10 @@ if (-not $seen) {
 }
 Write-MatchTrace "warm-up done after $([int]$sw.Elapsed.TotalSeconds) s; waiting $StartDelaySec s"
 Start-Sleep -Seconds $StartDelaySec
-$key = Join-Path $Main 'tools\game_key.ps1'
+$key = Join-Path $PSScriptRoot 'game_key.ps1'
 $steps = @('n',15,'n',2,'n',2,'n',5,'c','n',1,'n',1,'n',1,'n',1,'n',5,'n')
 foreach ($s in $steps) {
-    if ($s -is [int]) { Start-Sleep -Seconds $s } else { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Keys $s | Out-Null; if ($LASTEXITCODE) { throw "Input failed for game PID $($p.Id)" }; Write-MatchTrace "pressed $s (game alive: $(-not $p.HasExited))" }
+    if ($s -is [int]) { Start-Sleep -Seconds $s } else { $how = & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Keys $s; if ($LASTEXITCODE) { throw "Input failed for game PID $($p.Id)" }; Write-MatchTrace "$(($how | Select-Object -Last 1)) (game alive: $(-not $p.HasExited))" }
 }
 Write-MatchTrace 'sequence sent - game is loading the match'
 # Self-healing start: the match is on when the frames CSV shows sustained on-ice work (1,000+
@@ -94,21 +94,6 @@ function Test-OnIce {
     $heavy = @($tail | Where-Object { $c = $_ -split ','; ([int]$c[$di] + $(if ($pi -ge 0) { [int]$c[$pi] } else { 0 })) -ge 1000 }).Count
     return $heavy -ge 0.8 * @($tail).Count
 }
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class SCM {
-  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr key, IntPtr flags);
-  [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint key, uint mode);
-}
-"@
-function Send-BackgroundKey([char]$k) {
-    $p.Refresh()
-    $vk = [int][char]::ToUpper($k)
-    $flags = 1 -bor ([int][SCM]::MapVirtualKey($vk, 0) -shl 16)
-    [void][SCM]::PostMessage($p.MainWindowHandle, 0x100, [IntPtr]$vk, [IntPtr]$flags)
-    Start-Sleep -Milliseconds 150
-    [void][SCM]::PostMessage($p.MainWindowHandle, 0x101, [IntPtr]$vk, [IntPtr]($flags -bor [int]0xc0000000))
-}
 $onIce = $null
 for ($attempt = 0; $attempt -le 5 -and -not $p.HasExited; $attempt++) {
     $deadline = (Get-Date).AddSeconds(30 + 15 * $attempt)
@@ -119,9 +104,9 @@ for ($attempt = 0; $attempt -le 5 -and -not $p.HasExited; $attempt++) {
     }
     if ($onIce -ne $false) { break }
     if ($attempt -eq 5) { break }
-    Write-MatchTrace "match not on ice yet; retry $($attempt + 1)/5: background Y then A x6"
-    Send-BackgroundKey 'c'
-    foreach ($i in 1..6) { Start-Sleep -Seconds 2; Send-BackgroundKey 'n' }
+    Write-MatchTrace "match not on ice yet; retry $($attempt + 1)/5: Y then A x6"
+    $how = foreach ($k in @('c') + @('n') * 6) { & powershell -NoProfile -ExecutionPolicy Bypass -File $key -GamePid $p.Id -Keys $k; Start-Sleep -Seconds 2 }
+    Write-MatchTrace "retry keys: $(($how | Where-Object { $_ }) -join ', ')"
 }
 if ($onIce -eq $false) {
     Write-MatchTrace 'match never reached the ice after 5 retries; closing the game'
