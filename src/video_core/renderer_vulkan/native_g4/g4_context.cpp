@@ -396,6 +396,9 @@ constexpr u64 RenderTargetSetCacheGet = 0x5c0d7c0;
 constexpr u64 DepthSampleSetup = 0x5bf8b70;
 
 constexpr u32 SlotSetRenderTargets = 50;
+constexpr u32 SlotSetRenderTargetsAndUavs = 51;
+constexpr u32 SlotSetRenderTargetsFromDesc = 53;
+constexpr u32 DispatchCounterSnapshot = 0x600a0;
 constexpr u32 PendingRenderTargetBarriers = 0x1f;
 
 /// Everything 0x5c052e0 + 0x5c0d870 produce for one render target set: the context register
@@ -516,9 +519,9 @@ void PlanEmit(u64 ctx, u64 set, u32 count, const u32* colors, const u32* depth, 
     for (u32 slot = 0; slot < NumColorTargets; ++slot) {
         PlanColorTarget(op, slot, slot < count ? colors + slot * 16 : nullptr);
     }
+    PlanColorTarget(op, NumColorTargets - 1, extra);
     u32 mask = count >= NumColorTargets ? 0xffffffffu : (1u << (4 * count)) - 1;
     if (extra) {
-        PlanColorTarget(op, NumColorTargets - 1, extra);
         mask |= 0xf0000000u;
     }
     op.writes.push_back({RtReg::CbTargetMask, mask});
@@ -617,6 +620,7 @@ void ApplyRenderTargets(u64 ctx, u64 set, RenderTargetPlan&& plan) {
     if (plan.depth_sample_setup) {
         CallImage<void>(DepthSampleSetup, ctx, u32{1}, u32{0}, u32{0});
     }
+    Wr<u32>(ctx + DispatchCounterSnapshot, Rd<u32>(ctx + Ctx::DispatchCounter));
 }
 
 /// The context register writes and size hints the fork's command processor takes from the
@@ -676,8 +680,10 @@ void NoteRenderTargetMismatch(u32 index, const OpSetContextRegs::Write& guest,
     g_rt_first_mismatch = {index, guest.offset, guest.value, native.offset, native.value};
     constexpr u64 MaxDumpDwords = 256;
     const u64 dwords = std::min<u64>((end - begin) / 4, MaxDumpDwords);
-    const auto* packets = reinterpret_cast<const u32*>(begin);
-    g_rt_dump.guest_packets.assign(packets, packets + dwords);
+    if (dwords != 0) {
+        const auto* packets = reinterpret_cast<const u32*>(begin);
+        g_rt_dump.guest_packets.assign(packets, packets + dwords);
+    }
     if (planned) {
         g_rt_dump.native_writes = planned->writes;
     }
@@ -685,16 +691,25 @@ void NoteRenderTargetMismatch(u32 index, const OpSetContextRegs::Write& guest,
 
 /// NHLPORT_G4_VERIFY_RT=1: runs the guest slot instead of the native one and checks that the
 /// packets it wrote and the state it left match the native plan for the same call.
-void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan) {
+template <u32 SlotIndex, typename... Args>
+void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan, Args... guest_args) {
     const u64 cb = CommandBufferOf(ctx);
     const u64 begin = Rd<u64>(cb + Cb::CmdPtr);
     const u64 chunk_end = Rd<u64>(cb + Cb::End);
-    using Slot = void(PS4_SYSV_ABI*)(u64, u64);
-    reinterpret_cast<Slot>(OriginalSlot(false, SlotSetRenderTargets))(ctx, set);
+    using Slot = void(PS4_SYSV_ABI*)(u64, Args...);
+    reinterpret_cast<Slot>(OriginalSlot(false, SlotIndex))(ctx, guest_args...);
     const u64 end = Rd<u64>(cb + Cb::CmdPtr);
+    const bool same_chunk = Rd<u64>(cb + Cb::End) == chunk_end && end >= begin;
+    const u32 snapshot = Rd<u32>(ctx + DispatchCounterSnapshot);
+    const u32 counter = Rd<u32>(ctx + Ctx::DispatchCounter);
+    if (snapshot != counter) {
+        NoteRenderTargetMismatch(0xffffffffu, {DispatchCounterSnapshot, snapshot},
+                                 {DispatchCounterSnapshot, counter}, RenderTargetVerifyDump::State,
+                                 begin, same_chunk ? end : begin, &plan.op);
+        return;
+    }
     OpSetContextRegs guest;
-    if (Rd<u64>(cb + Cb::End) != chunk_end || end < begin ||
-        !DecodeGuestRegisterPackets(begin, end, guest)) {
+    if (!same_chunk || !DecodeGuestRegisterPackets(begin, end, guest)) {
         ++g_counters.rt_verify_skipped;
         return;
     }
@@ -738,17 +753,23 @@ void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan) {
     ++g_counters.rt_verified;
 }
 
-void SetRenderTargetsNative(u64 ctx, u64 set) {
+bool VerifyRenderTargetsEnabled() {
     static const bool verify = [] {
         const auto* value = std::getenv("NHLPORT_G4_VERIFY_RT");
         return value && *value == '1';
     }();
+    return verify;
+}
+
+template <u32 SlotIndex, typename... Args>
+bool SetRenderTargetsNative(u64 ctx, u64 set, Args... guest_args) {
     RenderTargetPlan plan = PlanRenderTargets(ctx, set);
-    if (verify) {
-        VerifyRenderTargets(ctx, set, plan);
-        return;
+    if (VerifyRenderTargetsEnabled()) {
+        VerifyRenderTargets<SlotIndex>(ctx, set, plan, guest_args...);
+        return false;
     }
     ApplyRenderTargets(ctx, set, std::move(plan));
+    return true;
 }
 
 } // namespace
@@ -769,12 +790,14 @@ void PS4_SYSV_ABI CopyBufferWord(u64 ctx, u64 destination, u32 offset, u64 sourc
 }
 
 void PS4_SYSV_ABI SetRenderTargets(u64 ctx, u64 set) {
-    SetRenderTargetsNative(ctx, set);
+    SetRenderTargetsNative<SlotSetRenderTargets>(ctx, set, set);
 }
 
 // 0x5c055c0: slot 50, then the pixel shader UAV slots [first, first + count).
 void PS4_SYSV_ABI SetRenderTargetsAndUavs(u64 ctx, u64 set, u32 count, u32 first, const u64* uavs) {
-    SetRenderTargetsNative(ctx, set);
+    if (!SetRenderTargetsNative<SlotSetRenderTargetsAndUavs>(ctx, set, set, count, first, uavs)) {
+        return;
+    }
     const u64 b = Binding(ctx);
     for (u32 i = 0; i < count; ++i) {
         const u32 slot = first + i;
@@ -783,13 +806,14 @@ void PS4_SYSV_ABI SetRenderTargetsAndUavs(u64 ctx, u64 set, u32 count, u32 first
     }
 }
 
-// 0x5c05640: an empty description unbinds everything, otherwise the cached set for it is bound.
+// 0x5c05640: unbinds inline for an empty description; otherwise resolves the set and tail-calls 50.
 void PS4_SYSV_ABI SetRenderTargetsFromDesc(u64 ctx, u64 desc) {
-    u64 set = 0;
     if ((Rd<u64>(desc + RtDesc::FirstColor) | Rd<u64>(desc + RtDesc::Depth)) != 0) {
-        set = CallImage<u64>(RenderTargetSetCacheGet, Rd<u64>(ctx + Ctx::Device), desc);
+        const u64 set = CallImage<u64>(RenderTargetSetCacheGet, Rd<u64>(ctx + Ctx::Device), desc);
+        SetRenderTargets(ctx, set);
+        return;
     }
-    SetRenderTargetsNative(ctx, set);
+    SetRenderTargetsNative<SlotSetRenderTargetsFromDesc>(ctx, 0, desc);
 }
 
 void PS4_SYSV_ABI Dispatch(u64 ctx, u64 /*name*/, u32 x, u32 y, u32 z) {
