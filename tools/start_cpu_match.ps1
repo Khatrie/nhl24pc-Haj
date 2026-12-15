@@ -112,7 +112,11 @@ for ($attempt = 0; $attempt -le 5 -and -not $p.HasExited; $attempt++) {
 if ($onIce -eq $false) {
     Write-MatchTrace 'match never reached the ice after 5 retries; closing the game'
     [void]$p.CloseMainWindow()
-    if (!$p.WaitForExit(30000)) { $p.Kill() }
+    if (!$p.WaitForExit(30000)) {
+        $p.Kill()
+        if (!$p.WaitForExit(10000)) { throw "Game PID $($p.Id) did not exit after the match retry" }
+    }
+    Write-MatchTrace "game exited, code $($p.ExitCode)"
     exit 3
 }
 if ($onIce) { Write-MatchTrace 'match on ice' }
