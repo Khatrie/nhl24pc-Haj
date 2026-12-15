@@ -1415,3 +1415,137 @@ than one growing shape. Compare with the same goal on the emulated path to be su
 - The LUT's exact format and size (the description is copied from rodata at 0x171ecda, not
   decoded here).
 - That no other pass reads the LUT.
+
+## 2026-12-15 5:55 PM ET: Q23, the (1,16,32) dispatch with two 3D images
+
+Same rules as Q21/Q22: static read of eboot 1.00, C = read in the code, I = inferred.
+
+**Short answer.**
+- The dispatch with two 3D images is **not** HdrToSdrLutGeneration. It is the second half of the
+  **colour grading update** (`colorCorrection`, shader **ColorCubeResample** 0x90f1329a). It
+  reads the 33x33x33 image as a texture (t0, with a sampler) and writes the 32x32x32 image as a
+  UAV (u0). (C for the bindings; I that your hash 0x97428c32 is this shader.)
+- The 33x33x33 image is a **frame-graph transient** that the first half of the same update fills
+  on the GPU: shader **ColorCubeInterpolateCS** 0xbeb86cdc blends up to 16 colour grading LUT
+  textures into it (dispatch (1,11,33)). No CPU write, DMA or copyResource fills it. It only has
+  to live from that dispatch to the next one, so the frame graph is free to put 1920x1080 targets
+  at the same address later in the frame (C for the create and both dispatches; I for the
+  aliasing, which matches what you measured).
+- The update runs only when a hash of the grading inputs changes (or ColorGradingForceUpdateAlways
+  is set). The inputs include the blend weights of the grading LUTs, so it runs on **every frame
+  of a grading blend** (camera cuts, replays, scene changes) and not otherwise. Each update is a
+  pair of dispatches, which is your "pairs". `[dev+0x71c]` is not the cause: the device ctor sets
+  it to 0 and nothing else in the eboot writes it (C for the ctor, I for "nothing else").
+- So there are three LUTs, not two: the 33^3 transient, the persistent 32^3 colour cube
+  (ColorCubeResample output) and the separate 32^3 HdrToSdr LUT (GenerateMergePlanesLut output).
+
+### 1. HdrToSdrLutGeneration binds one image only (C)
+
+Execute 0x17205e0: resetShaders (vf 0x88), setCS 0xb034f3bc = GenerateMergePlanesLut (variant
+byte from `[pass+0x180]+0x17b`, the settings object, not pass+0x17b as Q22 said), **setUAV stage
+5 slot 0** = the LUT (vf 0x350), 16 bytes of constants `{100.0 / DisplayMappingSdrPeakLuma, 0, 0,
+0}` (vf 0x338), dispatch (1,16,32) with marker `HdrToSdrLutGeneration`, then clearResourceBindings
+(vf 0xa0). No setSRV, no sampler. So that pass has one 3D image, the UAV.
+
+That LUT is created on the first frame from the rodata description at 0x8f30580: type 2 (3D),
+format 0x1a, usage 0x88, **32 x 32 x 32**, 1 mip (setup 0x171ecda-0x171ed10). (C)
+
+It is the only (1,16,32) dispatch with immediate sizes in the eboot (I scanned every vf 0x390
+call), but ColorCubeResample computes its sizes and lands on (1,16,32) too (part 2).
+
+### 2. The colorCorrection pass: two dispatches (C)
+
+Setup `UpdateColorGrading` 0x702d950, called from the world render 0x70005fb when
+`[view+0xb9b3]` is set (once per view that has post FX):
+- Creates a **transient** texture with 0x5a5aee0 from a stack description: type 2 (3D), usage
+  0x88, **33 x 33 x 33** (rodata 0x8f0bc30 = 0x88, 0x21, 0x21, 0x21), 1 mip, format 0x1b or 0x12
+  depending on a device-caps test (0x702db13-0x702db1d). Write flag 0x22, handle at pass+0x172.
+- Imports a **persistent** texture (the first field of the colour grading state object) with
+  0x5a48750 and writes it with flag 0x20, handle at pass+0x178. That write handle also goes into
+  the view's blackboard entry (+0x20/+0x24 of entry 0xa8707ba), so later passes read the new
+  version.
+- Stores the async compute flag from GlobalPostProcessSettings+0x259
+  (`ColorGradingUseAsyncCompute`) at pass+0x158.
+
+Execute 0x702dd00 -> 0x702ddd0 -> 0x702e620, marker `colorCorrection`:
+1. **ColorCubeInterpolateCS** (0xbeb86cdc, variant = blend count | flags): SRV stage 5 slots
+   0..15 = the grading LUT textures being blended (count at +0xc0 of the blend list), 0x1a0 bytes
+   of constants from 0x702ea20, **UAV u0 = the 33^3 transient**, dispatch
+   (n/33, n/3, n) with n = `[S+0x18]`. With n = 33 that is (1,11,33).
+2. clearResourceBindings, then **ColorCubeResample** (0x90f1329a): constants again,
+   **SRV t0 = the 33^3 transient**, **UAV u0 = the persistent cube**, sampler s0 = static
+   description at 0xb9325b8, dispatch (m/32, m/2, m) with m = `[S+0x1c]`. With m = 32 that is
+   **(1,16,32)**.
+3. clearResourceBindings, resetGraphicsPipeline.
+
+So in your capture: **33^3 at 0x1100000000 = input (SRV)**, **32^3 at 0x10d2eb0000 = output
+(UAV)**. That the two sizes are 33 and 32 is I: they come from `[S+0x18]` and `[S+0x1c]`, filled
+at run time, and they match your measured images and dispatch.
+
+### 3. What fills the 33^3 each frame (C, I where marked)
+
+Only ColorCubeInterpolateCS, earlier in the same pass. The blend inputs are a list in the view's
+grading state (count at +0x978, weights and texture pointers from +0x8b8). With an empty list,
+the code builds a one-entry list with weight 1.0 and the default LUT at `[S+0x10]`
+(0x702e505-0x702e59b). Constants also carry GlobalPostProcessSettings colour transform values
+(Saturation +0x20, Brightness +0x40, Contrast +0x50, Hue +0xa4, UIBrightnessNorm +0x204,
+UserBrightnessLUTEnable +0x233; I that the object is GlobalPostProcessSettings: these offsets and
++0x255/+0x259 all match that class in our type dump).
+
+Because it is a transient with no reader after ColorCubeResample, the frame graph can give its
+memory to other transients after that pass. Your 1920x1080 R8 / D32S8 / B10G11R11 / RGBA16F
+targets at 0x1100000000 are that (I). The marker to look for is `colorCorrection`; both
+dispatches sit under it.
+
+### 4. Why it runs so often (C for the test, I for what changes it)
+
+0x702e43d-0x702e47d: it hashes 0x140 bytes of inputs (0x11e3250): the colour transform values
+above, the blend count, every blend weight and LUT pointer, and a few state bytes. It compares
+the hash with the cached value at `[S + 0x20 + idx*4]`, idx = `[dev+0x71c]` (G4GPU device vf14).
+It runs both dispatches when the hash differs or ColorGradingForceUpdateAlways
+(GlobalPostProcessSettings+0x255) is set, then stores the new hash.
+
+- `[dev+0x71c]`: the G4GPU device ctor 0x72af9e0 writes it to 0 (qword store at 0x72b1033). I
+  checked every instruction in the eboot with displacement 0x71c and none is another write to a
+  G4GPU device, so it stays 0 (I: a write through a computed pointer would not show in that
+  scan). It is not alternating.
+- So the update runs on any frame where the grading blend moves. A blend between grading
+  volumes or camera grading lasts many frames and changes the weights every frame, so you get a
+  run of updates, two dispatches each. 3,600 dispatches in 5 minutes is about 1,800 updates in
+  18,000 frames if you counted both dispatches (about 10% of frames), or 3,600 updates (20%) if you
+  counted only the (1,16,32) one. Either fits camera cuts, replays and goal sequences (I).
+- If the count looks too high, log the hash returned by 0x11e3250 at 0x702e44f and the blend
+  count (`+0x978` of the grading state) per frame. A hash that changes on every frame while the picture is static would mean a weight is
+  jittering, or that ColorGradingForceUpdateAlways is on in this config.
+
+The HdrToSdr LUT has its own, separate test (peak luma per idx, Q22 part 1). With idx fixed at 0
+and a fixed peak luma it should run once per run, so it should not be part of the 3,600.
+
+### 5. What this means for the native path and the Q22 flash (I)
+
+- Inside the colorCorrection pass you need a **UAV write -> SRV read barrier on the 33^3** between
+  the two dispatches, and a UAV write -> read barrier on the 32^3 cube before its readers. If
+  ColorGradingUseAsyncCompute is on, those readers are on the graphics queue, so it is a cross
+  queue wait.
+- A texture cache keyed by guest address will hit the 33^3 3D image and the 1920x1080 targets at
+  the same 0x1100000000. Each frame-graph create there is a new resource. If the native path
+  reuses a cached host image for an overlapping address with another shape, or keeps stale data,
+  ColorCubeResample samples garbage and the 32^3 cube is wrong until the next update. That would
+  give a whole-scene false colour that comes and goes with grading blends, with the HUD untouched,
+  like the Q22 flash. Treat this as the first lead now, ahead of the HdrToSdr LUT, because this
+  LUT is rebuilt often and the HdrToSdr one almost never.
+- Tests: (1) mark frames where `colorCorrection` ran and compare with the flash frames;
+  (2) dump the 32^3 cube after ColorCubeResample on a flash frame and a good frame;
+  (3) force a full wait between the two dispatches and after the second; (4) log the host image
+  bound for 0x1100000000 at Resample time and its shape (should be 3D 33^3 and freshly written by
+  Interpolate in the same pass).
+
+### What I could not confirm
+
+- That your shader hash 0x97428c32 is ColorCubeResample (I matched by bindings and sizes; your
+  hash is not the game's shader id).
+- The values of `[S+0x18]` = 33 and `[S+0x1c]` = 32, and the format enums 0x12 / 0x1a / 0x1b
+  (both your images read A2B10G10R10).
+- Which pass samples the 32^3 cube after the update. Its handle goes through the view blackboard
+  (copied at 0x701b3b5 into a later pass's inputs); I did not trace that pass.
+- That no computed-pointer write changes `[dev+0x71c]`.
