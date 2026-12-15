@@ -76,3 +76,19 @@ One question per line. Answers can go under each line or in a reply file.
      descriptor writes), how it is invalidated (texture move 0x3e920, buffer rebind 0x44ae0,
      onDestroy, image recreated by the texture cache), and what per-draw work is left. I will
      build, verify and measure it here (60 Hz CPU-vs-CPU, ABBA), and report results.
+- Q17 (VideoShared publish-at-submit, layouts wanted): live working-set watch (plan "Page-fault
+  owners"): VideoShared 0x10d4000000 takes ~650k page-protection faults per 105 s match from
+  guest code (Job threads), the largest emulation fault source now that SharedVectorBuffer is
+  native. To publish it at each GNM submit without hooks I need, for every CPU writer you listed
+  in Q12, the structures the publisher can read at submit time:
+  1. G4GPU draw contexts: where is the list of all live draw contexts (global or device field),
+     and for each InstanceBuffer / InlineVertexBuffer ring (ctx+0x2d0/+0x368/+0x400 and
+     +0x498/+0x530/+0x5c8): the ring object's fields for CPU base, GPU base, current write cursor
+     (or used bytes) and capacity, and when the cursor resets (frame index [ctx+0x230]).
+  2. Per-thread transient pages (vf43 0x5c01070, dev+0x3b70 + tid*0x30): confirm +0x18 base,
+     +0x28 cursor, +0x2c cap; how many records (max tid); and the retire/refill path 0x5a339e0
+     (does a page leave the record before its bytes are submitted?).
+  3. Anything else in VideoShared written per frame that is not a bump region (fixed-address
+     constants patched in place)? Those would still need tracking.
+  4. Same question, smaller: the guest buckets 0x2a11000000 (~400k faults), 0x5000000 (~200k)
+     and 0x1219000000 (~130k): which owners?

@@ -642,8 +642,14 @@ void SampleThreads(State& s) {
             : std::chrono::duration<double>(now - s.last_thread_sample).count();
     s.last_thread_sample = now;
 
+    // A system-wide thread snapshot costs ~7k page faults in this process (1.7M of 4.1M in a
+    // match, ws-watch2), so new threads are looked for every second only while the game boots.
+    static u32 calls = 0;
+    const bool scan = calls < 30 || calls % 10 == 0;
+    ++calls;
     const DWORD pid = GetCurrentProcessId();
-    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    const HANDLE snap =
+        scan ? CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) : INVALID_HANDLE_VALUE;
     if (snap != INVALID_HANDLE_VALUE) {
         THREADENTRY32 te{};
         te.dwSize = sizeof(te);
@@ -2101,6 +2107,180 @@ void RetargetHot(State& s) {
 
 } // namespace CpSampler
 
+// nhlport (NHLPORT_WS_WATCH=1): every page fault that adds a page to the working set (Windows
+// working-set watch), bucketed by the eboot's GPU heaps (cloud Q12) and by who faulted.
+namespace WsWatch {
+
+struct Range {
+    u64 base;
+    u64 size;
+    const char* name;
+};
+constexpr std::array Ranges{
+    Range{0x10cf800000, 0xc00000, "SystemShared"},
+    Range{0x10d2000000, 0x2000000, "VideoPrivate"},
+    Range{0x10d4000000, 0x4800000, "VideoShared"},
+    Range{0x10de000000, 0xae0000, "SharedVectorBuffer"},
+    Range{0x10e0000000, 0x10000000, "Heap10e0"},
+    Range{0x10f0000000, 0x10000000, "Rc2Heap"},
+    Range{0x1100000000, 0x40000000, "TransientTexturePool"},
+};
+constexpr u64 GuestLimit = 0x10000000000;
+constexpr size_t GuestOther = Ranges.size();
+constexpr size_t Host = Ranges.size() + 1;
+constexpr std::array<const char*, 3> PcKinds{"emulator", "guest", "other module"};
+
+std::atomic<bool> stop{false};
+std::thread thread;
+
+std::string RangeName(size_t index) {
+    return index < Ranges.size() ? Ranges[index].name
+                                 : (index == GuestOther ? "guest other" : "host");
+}
+
+void Run() {
+    Common::SetCurrentThreadName("nhlport:WsWatch");
+    const HANDLE process = GetCurrentProcess();
+    if (!InitializeProcessForWsWatch(process)) {
+        WriteLine(S(), fmt::format("# ws watch: InitializeProcessForWsWatch failed ({})",
+                                   GetLastError()));
+        return;
+    }
+    MODULEINFO exe{};
+    GetModuleInformation(process, GetModuleHandleW(nullptr), &exe, sizeof(exe));
+    const u64 exe_base = reinterpret_cast<u64>(exe.lpBaseOfDll);
+    const u64 exe_end = exe_base + exe.SizeOfImage;
+
+    std::vector<PSAPI_WS_WATCH_INFORMATION_EX> buffer(1 << 16);
+    std::array<std::array<u64, PcKinds.size()>, Ranges.size() + 2> counts{};
+    std::unordered_map<u64, u64> by_thread;
+    std::unordered_map<HMODULE, u64> by_module;
+    std::unordered_map<u64, u64> by_pc;
+    std::unordered_map<u64, u64> by_va_bucket;
+    u64 lost = 0;
+    u64 total = 0;
+    auto last_report = Clock::now();
+
+    const auto report = [&](const char* when) {
+        std::string line = fmt::format("# ws watch {}: {} faults, {} lost;", when, total, lost);
+        for (size_t r = 0; r < counts.size(); ++r) {
+            const u64 sum = counts[r][0] + counts[r][1] + counts[r][2];
+            if (sum != 0) {
+                line += fmt::format(" {} {} (emu {} guest {} mod {});", RangeName(r), sum,
+                                    counts[r][0], counts[r][1], counts[r][2]);
+            }
+        }
+        std::vector<std::pair<u64, u64>> threads{by_thread.begin(), by_thread.end()};
+        std::ranges::sort(threads, std::greater{}, &std::pair<u64, u64>::second);
+        line += " threads:";
+        for (size_t i = 0; i < std::min<size_t>(threads.size(), 8); ++i) {
+            std::string name = fmt::format("{}", threads[i].first);
+            if (const HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+                                            static_cast<DWORD>(threads[i].first))) {
+                PWSTR desc = nullptr;
+                if (SUCCEEDED(GetThreadDescription(h, &desc)) && desc && *desc) {
+                    name.clear();
+                    for (const wchar_t* c = desc; *c; ++c) {
+                        name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+                    }
+                }
+                LocalFree(desc);
+                CloseHandle(h);
+            }
+            line += fmt::format(" {} {};", name, threads[i].second);
+        }
+        std::vector<std::pair<HMODULE, u64>> modules{by_module.begin(), by_module.end()};
+        std::ranges::sort(modules, std::greater{}, &std::pair<HMODULE, u64>::second);
+        line += " modules:";
+        for (size_t i = 0; i < std::min<size_t>(modules.size(), 6); ++i) {
+            char path[MAX_PATH]{};
+            GetModuleFileNameA(modules[i].first, path, MAX_PATH);
+            line += fmt::format(" {} {};", std::filesystem::path{path}.filename().string(),
+                                modules[i].second);
+        }
+        const auto top = [](const std::unordered_map<u64, u64>& map, size_t n) {
+            std::vector<std::pair<u64, u64>> v{map.begin(), map.end()};
+            std::ranges::sort(v, std::greater{}, &std::pair<u64, u64>::second);
+            v.resize(std::min(v.size(), n));
+            return v;
+        };
+        line += " pcs:";
+        for (const auto [pc, n] : top(by_pc, 10)) {
+            HMODULE module{};
+            char path[MAX_PATH]{};
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(pc), &module)) {
+                GetModuleFileNameA(module, path, MAX_PATH);
+            }
+            line += fmt::format(" {}+{:#x} {};", std::filesystem::path{path}.filename().string(),
+                                pc - reinterpret_cast<u64>(module), n);
+        }
+        line += " va 16MB buckets:";
+        for (const auto [bucket, n] : top(by_va_bucket, 12)) {
+            line += fmt::format(" {:#x} {};", bucket << 24, n);
+        }
+        const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        line += fmt::format(" (kernel32 Thread32Next +{:#x} CreateToolhelp32Snapshot +{:#x})",
+                            reinterpret_cast<u64>(GetProcAddress(k32, "Thread32Next")) -
+                                reinterpret_cast<u64>(k32),
+                            reinterpret_cast<u64>(GetProcAddress(k32, "CreateToolhelp32Snapshot")) -
+                                reinterpret_cast<u64>(k32));
+        WriteLine(S(), line);
+    };
+
+    while (!stop.load(std::memory_order_relaxed)) {
+        DWORD bytes = static_cast<DWORD>(buffer.size() * sizeof(buffer[0]));
+        if (GetWsChangesEx(process, buffer.data(), &bytes)) {
+            for (const auto& entry : buffer) {
+                const u64 pc = reinterpret_cast<u64>(entry.BasicInfo.FaultingPc);
+                if (pc == 0) {
+                    break;
+                }
+                if (pc == 1) {
+                    ++lost;
+                    continue;
+                }
+                const u64 va = reinterpret_cast<u64>(entry.BasicInfo.FaultingVa);
+                size_t range = va < GuestLimit ? GuestOther : Host;
+                for (size_t r = 0; r < Ranges.size(); ++r) {
+                    if (va - Ranges[r].base < Ranges[r].size) {
+                        range = r;
+                        break;
+                    }
+                }
+                size_t kind = 1;
+                if (pc >= exe_base && pc < exe_end) {
+                    kind = 0;
+                } else if (pc >= GuestLimit) {
+                    kind = 2;
+                    HMODULE module{};
+                    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                           reinterpret_cast<LPCWSTR>(pc), &module)) {
+                        ++by_module[module];
+                    }
+                }
+                ++counts[range][kind];
+                ++by_pc[pc];
+                if (range == 2 || range >= GuestOther) {
+                    ++by_va_bucket[va >> 24];
+                }
+                ++by_thread[entry.FaultingThreadId];
+                ++total;
+            }
+        }
+        if (Clock::now() - last_report >= std::chrono::seconds(10)) {
+            last_report = Clock::now();
+            report("running");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    report("final");
+}
+
+} // namespace WsWatch
+
 void DumpStall(State& s, double stalled_s) {
     const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
                       "nhl24_stall.txt";
@@ -2443,6 +2623,10 @@ void Init() {
         CpSampler::thread = std::thread(CpSampler::Run, hz, out, s.session_id, s.t0);
         WriteLine(s, fmt::format("# cp sampler: {} Hz -> {}", hz, out.filename().string()));
     }
+    if (env_on("NHLPORT_WS_WATCH", false)) {
+        WsWatch::stop.store(false, std::memory_order_relaxed);
+        WsWatch::thread = std::thread(WsWatch::Run);
+    }
 #endif
     LOG_INFO(Config, "nhlport diag log: {}", (dir / "nhl24_diag.log").string());
 }
@@ -2520,6 +2704,10 @@ void Shutdown(const char* reason) {
     if (CpSampler::thread.joinable()) {
         CpSampler::stop.store(true, std::memory_order_relaxed);
         CpSampler::thread.join();
+    }
+    if (WsWatch::thread.joinable()) {
+        WsWatch::stop.store(true, std::memory_order_relaxed);
+        WsWatch::thread.join();
     }
 #endif
     s.gpu_poll_stop.store(true, std::memory_order_relaxed);

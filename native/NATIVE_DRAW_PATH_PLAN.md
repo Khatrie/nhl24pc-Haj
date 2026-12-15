@@ -284,3 +284,31 @@ had not reached); the snapshot now also holds those, so coverage grows with ever
 Results measured on the cold snapshot (everything before this section) include those compiles.
 release\user\cache is still the stale version-9 cache: the first session on the current build
 compiles everything once and saves it.
+
+## Page-fault owners (NHLPORT_WS_WATCH=1, 2026-12-15)
+
+`NHLPORT_WS_WATCH=1` records every page fault through the Windows working-set watch
+(`GetWsChangesEx`, faulting address, PC and thread) and writes per-range totals to
+nhl24_diag.log every 10 s. 60 Hz CPU-vs-CPU, warm clean cache, 105 s on ice:
+
+| range | ws-watch2 (native SVB) | ws-watch3-probe (SVB protected) |
+|---|---|---|
+| VideoShared 0x10d4000000 +72 MB (guest writes) | 659,879 | 640,119 |
+| SharedVectorBuffer | 1,332 | 1,260,447 |
+| other guest memory, guest PC | 991,084 | 971,412 |
+| other guest memory, emulator memcpy (VCRUNTIME) | ~370,000 | ~436,000 |
+| Rc2Heap 0x10f0000000 | 23,445 | 19,764 |
+| SystemShared / VideoPrivate / 0x10e0000000 | 391 / 400 / 543 | 425 / 1,347 / 598 |
+| diag sampler (Thread32Next) | 1,683,200 | 422,676 (fixed) |
+
+With the buffer protected again, its working-set faults (1,260,447) equal the tracker's own
+write-fault count (1,247,154): every protect/fault/unprotect cycle of the buffer and texture
+caches is an OS page fault. So the remaining guest faults are emulation (page tracking) and each
+range moved to publish-at-submit loses them, as SharedVectorBuffer did. Next by size: VideoShared
+(G4GPU instance and inline-vertex rings, cloud Q12), then the hot guest buckets 0x2a11000000
+(398k), 0x5000000 (207k), 0x10c7000000-0x10c8000000 (227k, RC2 upload pages) and 0x1219000000
+(132k).
+
+The diag sampler's per-second system-wide thread snapshot cost ~7k faults each (1.68M per
+match, the largest single owner, in every diagnosed run). It now scans every second for the
+first 30 s and every 10 s after.
