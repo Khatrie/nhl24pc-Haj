@@ -15,7 +15,7 @@
 //   131 setUserSrtData                           -> user SGPR shadow
 // Still engine code that writes packets (a NOP batch boundary, see g4_recorder.h), each listed
 // with what blocks it in README.md: 54 clear (OpClear is drafted, the render-target capture
-// is not), 38 buffer copy, 17/18 resets, 50/53 render targets, 64-71 draws, 31/33/132
+// is not), 17/18 resets, 50/53 render targets, 64-71 draws, 31/33/132
 // copies, 41 generateMips, 111 HTILE copy, 116/117 ordered append, 130 kick, 133 microcode,
 // 137 MSAA resolve.
 
@@ -42,6 +42,7 @@ u64 EngineFrame();
 
 /// Native slot bodies. Signatures follow CONTEXT_SLOTS.md section 9 (rdi = ctx).
 namespace Slots {
+void PS4_SYSV_ABI CopyBufferWord(u64 ctx, u64 destination, u32 offset, u64 source); // 38
 void PS4_SYSV_ABI Dispatch(u64 ctx, u64 name, u32 x, u32 y, u32 z);                // 114
 void PS4_SYSV_ABI DispatchIndirect(u64 ctx, u64 name, u64 args_buffer, u32 offset); // 115
 void PS4_SYSV_ABI EnableAutoSync(u64 ctx);                                          // 119
@@ -64,8 +65,9 @@ void FlushPendingBarriers(u64 ctx);
 
 /// Native ops appended so far per slot (bring-up coverage report).
 struct SlotCounters {
-    u64 dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{},
-        user_srt{}, record_failed{}, tracker_added{}, srv_decompress{}, srv_color{}, srv_depth{};
+    u64 dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{}, user_srt{},
+        record_failed{}, tracker_added{}, srv_decompress{}, srv_color{}, srv_depth{},
+        copy_buffer_word{};
 };
 SlotCounters GetSlotCounters();
 

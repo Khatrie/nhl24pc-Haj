@@ -20,9 +20,8 @@ std::mutex g_state_mutex;
 std::unordered_map<u64, std::unique_ptr<ContextState>> g_states;
 
 struct AtomicCounters {
-    std::atomic<u64> dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{},
-        decompress_skipped{}, user_srt{}, record_failed{}, tracker_added{},
-        srv_color{}, srv_depth{};
+    std::atomic<u64> dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{},
+        user_srt{}, record_failed{}, tracker_added{}, srv_color{}, srv_depth{}, copy_buffer_word{};
 } g_counters;
 
 // Context vtable slots of the decompress functions (C: g4_install.cpp entries 60/61).
@@ -357,6 +356,19 @@ void AutoSync(u64 ctx) {
 
 namespace Slots {
 
+void PS4_SYSV_ABI CopyBufferWord(u64 ctx, u64 destination, u32 offset, u64 source) {
+    constexpr u32 SourceAddressVtableOffset = 0xc8;
+    constexpr u32 DestinationBaseOffset = 0xb0;
+    constexpr u32 DmaIgnoredDestinationLo = 0x3022c;
+    const u64 source_address = CallVirtual<u64>(source, SourceAddressVtableOffset);
+    const u64 destination_address = Rd<u64>(destination + DestinationBaseOffset) + offset;
+    if (static_cast<u32>(destination_address) == DmaIgnoredDestinationLo) {
+        return;
+    }
+    Record(ctx, OpCopyBuffer{destination_address, source_address, sizeof(u32)});
+    ++g_counters.copy_buffer_word;
+}
+
 void PS4_SYSV_ABI Dispatch(u64 ctx, u64 /*name*/, u32 x, u32 y, u32 z) {
     OpDispatch op;
     OpGdsCounters load;
@@ -479,6 +491,7 @@ SlotCounters GetSlotCounters() {
     c.srv_color = g_counters.srv_color;
     c.srv_depth = g_counters.srv_depth;
     c.srv_decompress = c.srv_color + c.srv_depth;
+    c.copy_buffer_word = g_counters.copy_buffer_word;
     return c;
 }
 

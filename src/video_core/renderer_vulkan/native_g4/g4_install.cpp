@@ -26,7 +26,10 @@ struct SlotPatch {
     void* native;
 };
 
-const std::array<SlotPatch, 10> kPatches{{
+constexpr u32 BufferCopyWordSlot = 38;
+
+const std::array<SlotPatch, 11> kPatches{{
+    {BufferCopyWordSlot, 0x5c04810, 0x5c10a20, reinterpret_cast<void*>(&Slots::CopyBufferWord)},
     {60, 0x5c06620, 0x5c127c0, reinterpret_cast<void*>(&Slots::DecompressColor)},
     {61, 0x5c06c80, 0x5c13200, reinterpret_cast<void*>(&Slots::DecompressDepth)},
     {114, 0x5c09660, 0x5c15c30, reinterpret_cast<void*>(&Slots::Dispatch)},
@@ -71,8 +74,13 @@ InstallResult Install(u64 image_base) {
         g_original_gfx[i] = Rd<u64>(gfx + i * 8ull);
         g_original_compute[i] = Rd<u64>(compute + i * 8ull);
     }
-    // Check every slot first: a different build must not get a half-native vtable.
+    const char* copy_buffer_word = std::getenv("NHLPORT_G4_NATIVE_COPY_WORD");
+    const bool enable_copy = copy_buffer_word && *copy_buffer_word == '1';
+    // Check every enabled slot first: a different build must not get a half-native vtable.
     for (const SlotPatch& p : kPatches) {
+        if (p.slot == BufferCopyWordSlot && !enable_copy) {
+            continue;
+        }
         if (g_original_gfx[p.slot] != Image::At(p.gfx_expected) ||
             g_original_compute[p.slot] != Image::At(p.compute_expected)) {
             ++result.mismatched;
@@ -87,7 +95,8 @@ InstallResult Install(u64 image_base) {
     }
     const char* color = std::getenv("NHLPORT_G4_GUEST_COLOR");
     for (const SlotPatch& p : kPatches) {
-        if (p.slot == 60 && color && *color == '1') {
+        if ((p.slot == 60 && color && *color == '1') ||
+            (p.slot == BufferCopyWordSlot && !enable_copy)) {
             continue;
         }
         Wr<u64>(gfx + p.slot * 8ull, reinterpret_cast<u64>(p.native));
