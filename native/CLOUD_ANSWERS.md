@@ -256,3 +256,72 @@ which are filled by streaming, not per draw (I).
    (0x10cf800000+12 MB, 0x10d2000000+32 MB, 0x10d4000000+72 MB, 0x10e0000000+256 MB,
    0x10f0000000+256 MB, other). If most of the 320-800 faults per frame are in VideoShared,
    step 1 is the fix; if they are in 0x10e0000000, that heap's owner is the next thing to trace.
+
+## 2026-12-15 11:00 AM ET: Q13, the close-up band: who else reads SharedVectorBuffer
+
+C = read in eboot 1.00 code. I = inferred. Addresses eboot-relative. mgr = [eboot+0xbbdac10].
+
+**Short answer.** Yes on both counts. Every mesh draw reads the id's *previous* block as well as
+the current one (C), and the compute passes that read the buffer (skinning, cloth, hair) can run
+before the graphics submit (I: async compute). The band is most likely skinned crowd meshes whose
+compute skinning read a block that had not been published yet (I).
+
+### 1. All readers (C, 56 functions reference mgr; the ones that bind or index it)
+
+| reader | what it reads | stage |
+|---|---|---|
+| G4GPU draw bind 0x5acf940 / 0x5ad6bd0 / 0x5ad67a0 | whole-buffer SRV mgr+0xf8, plus per-draw offsets from **0x5be7260** | graphics, every G4 mesh draw |
+| shader constant function **0x5bc5820** (from 0x5bb8460) | same offsets for the RC2 path | graphics |
+| ComputeSkinning 0x6d49230 (+0x6d4b060, 0x6d4c5f0, 0x6d5b280, 0x6d5bc20, 0x6d66260, 0x6d6bca0 bind mgr+0xf8) | SRV, bone matrices | compute |
+| cloth csClothGpuSkin / csClothGpuWrapping 0x112d8d0 | SRV slot 2 (PASSES.md 112da3d) | compute |
+| hair 0x21d6f20 / 0x21dcbd0 | SRV, and the one UAV (0x21da6b4) | compute (118/119 scope markers) |
+| decals 0x12e5fd0 / 0x12e83c0 / 0x12f1140 / 0x12f2950 | SRV + offsets (0x12f1140 also reads prev) | graphics |
+| DynamicTextureArrayManager 0x5a35130, ReflectionDebugProbes 0x70443b0, Enlighten GI 0x6cf79f0 | SRV or offsets | graphics |
+
+**Not readers (C):** the crowd ("Swarm") renderer 0x6671c10 and the crowd compute passes
+0x65e4d00 / 0x65e5ba0 (crowdOffsetsCS, crowdRenderPostResSync), DOF, and the GPU particle code
+(0x18f5d80) have no reference to mgr. They use their own buffers (Q12). So the instanced crowd
+cannot pick up wrong SVB data directly; only crowd people drawn as ordinary skinned meshes can.
+
+### 2. The previous block is read every draw (C)
+
+0x5be7260 builds the per-draw offsets constant as an int4, at 0x5be7324-0x5be733d:
+`{ cur[idA], prev[idA], cur[idB], prev[idB] }`, with cur = `[[mgr+0x150] + id*4]`,
+prev = `[[mgr+0x170] + id*4]`, ids from the draw object's +0x78 / +0x80 (-1 when absent). It also
+sets the keep-alive byte `[[mgr+0x130] + id] = [mgr+0x190]` for both. 0x5bc5820 writes the same
+int4 for the RC2 path. The mesh draw-list builders 0x5a75440, 0x5a774e0, 0x5a796f0, 0x5a7c690,
+0x5a81150...0x5a83640 test `prev[id] != 0` and set draw flag bit 42 (0x5a75acd), which picks the
+permutation that also reads the previous transforms (I: motion vectors / velocity).
+
+So for every id the shader reads two blocks: this frame's reservation and last frame's. Last
+frame's block was published one submit earlier and must still hold its bytes on the device. The
+4-deep rotation in 0x5a16f10 keeps it untouched for 3 more reservations, so a correct
+publish-once path keeps it intact. Two ways the native path can break it (I):
+- the device copy of the prev block was never written (the id's previous reservation happened
+  before the native path started logging, or the log overflowed for that window and the full copy
+  ran before the CPU finished writing);
+- a pool block was re-handed to another id (0x5a16f10 step 3 frees and reallocates when the size
+  changes; svbBegin 0x5a17a50 releases LRU-stale blocks) and an older range publish of the
+  previous owner lands after the new owner's. Publish strictly in reservation order.
+
+### 3. Reads before the graphics submit (I)
+
+The compute readers (skinning, cloth, hair) run before the graphics draws that use their output.
+If they go out on the async compute queue (publish2's first differences were all at compute
+doorbells; hair uses the 118/119 compute-scope markers, C), a reservation made this frame is read
+by compute **before** the graphics submit. If the native path publishes only at the graphics
+submit, compute skinning reads the block as it was 4 reservations ago, or another object's data
+if the pool just handed that block out. The skinned output then has wrong bone matrices, which
+looks exactly like stretched geometry in the colours of whatever mesh it is. In a stoppage
+close-up with DOF on the crowd, the near crowd rows at head height are full skinned meshes (I),
+which fits a band across the upper third.
+
+### 4. What to check in one run
+
+1. Publish pending SVB ranges at every compute doorbell (sceGnmDingDong / async compute submit)
+   as well as at the graphics submit, before the queue's work is sent. If the band goes away,
+   that was it.
+2. If not: for the close-up frame, log every dispatch or draw that binds mgr+0xf8, its queue,
+   and whether any range reserved since the last publish is still pending at that moment.
+3. Separately check prev blocks: when a draw's int4 has prev != cur, verify that the prev
+   offset's range was published (it should be in the previous window's log).
