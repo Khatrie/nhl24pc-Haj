@@ -78,11 +78,9 @@ OpBatch* BatchPool::Find(u64 id, u32 gen) {
     }
     // A batch can still grow while its command buffer is open; the GPU thread only reaches the
     // NOP after the command buffer was submitted, and the engine appends nothing after submit.
-    for (auto o = open.begin(); o != open.end(); ++o) {
-        if (o->second.batch_id == id) {
-            open.erase(o);
-            break;
-        }
+    if (const auto pending = open.find(it->second->command_buffer);
+        pending != open.end() && pending->second.batch_id == id) {
+        open.erase(pending);
     }
     return it->second.get();
 }
