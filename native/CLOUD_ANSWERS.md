@@ -196,3 +196,63 @@ For a native record like slot 67's: slot 66 needs {Gnm prim type, INDEX_TYPE, in
 indexCount, instances}; slot 64/65 need {prim type, vertexCount, instances}. The V#s already
 reach the shader through the LCUE flat table, so they need no extra capture unless a bit-15 entry
 sends one to an SGPR.
+
+## 2026-12-15 10:45 AM ET: Q12, remaining CPU-written, GPU-read buffers (page-fault owners)
+
+C = read in eboot 1.00 code or in the khat2 shad_log. I = inferred. Addresses eboot-relative.
+
+**Short answer.** Apart from SharedVectorBuffer and the RC2 heap, every per-frame CPU-written,
+GPU-read buffer I can find lives in one of three GPU heaps that the PS4 renderer creates once at
+init. Making those three ranges publish-at-submit (same as the SVB path) should cover the rest.
+
+### 1. The three GPU heaps (C)
+
+`0x72af9e0` (PS4 renderer init, near "Ps4Renderer:TessFactorRingBuf") builds a heap set and
+stores it in the global **[eboot+0xbbdaf08]** (store at 0x72b2134). Each heap is made by the heap
+ctor **0x5bf2e70** (args: name, hash, size, block 0x400000, prot 0x33, memory type, min 0x100000):
+
+| field | name (string) | size | type | khat2 address | call |
+|---|---|---|---|---|---|
+| +0x10 | SystemShared (0x936b9cf) | 0xc00000 (12 MB) | 0 onion | 0x10cf800000 | 0x72b2001 |
+| +0x18 | VideoShared (0x936ba06) | 0x4800000 (72 MB) | 3 garlic | 0x10d4000000 | 0x72b2094 |
+| +0x20 | VideoPrivate (0x936ba12) | 0x2000000 (32 MB) | 3 garlic | 0x10d2000000 | 0x72b2127 |
+
+The CPU range comes from sceKernelReserveVirtualRange (import 0x8d8f900) + AllocateDirectMemory
++ MapDirectMemory2 prot 0x33, all on Job0 right after renderer init (shad_log lines ~3058-3082, C).
+The ctor reaches the reserve through Frostbite's VM-arena code (0xde68b0 and a vtable call; the
+arena functions 0xddc930 / 0xdecf70 / 0xdefd10 are the ones that call 0x8d8f900, I which one).
+No sceGnmRegisterResource for the heaps themselves; only the buffers carved out of them register.
+
+The other two big Job0 reservations near them: 0x10f0000000 (256 MB, holds NullSrv and the
+Rc2Null* resources, so the RC2 heap, C) and 0x10e0000000 (256 MB, owner not traced, I).
+
+### 2. Buffers in those heaps that the CPU writes every frame
+
+| buffer | owner | heap | CPU writer (C) | GPU writes? |
+|---|---|---|---|---|
+| **InstanceBuffer** rings, 3 per draw context, 0x40000 pages | G4GPU per-thread draw context, built by 0x5acd3c0 (from 0x5acba30), rings at ctx+0x2d0/+0x368/+0x400, index = frame [ctx+0x230] | VideoShared (khat2: 21 pages 0x10d4000000..0x10d45e8000, C) | bump in 0x5acf940 at 0x5ad00a4-0x5ad00f4 (count*N*16, 64-byte aligned; same function binds SVB mgr+0xf8); and 0x6d7ea50 at 0x6d80ffd (global ctx [0xb95ddc0]) | no writer found (I) |
+| **InlineVertexBuffer** rings, 3 per context, 0x8000 pages | same contexts, ctx+0x498/+0x530/+0x5c8 | VideoShared (21 pages interleaved with the above, C) | memcpy at 0x5ad2ae1-0x5ad2b41, then RC2 record op 0x1e (vertex buffer bind: +4 buffer, +0xc offset, +0x14 bytes, +0x18 stride) | no (I) |
+| Ring page grow | 0x5ace000 creates a new page through [ctx+0x270] vf 0x68 named as above | VideoShared | only at load or when a ring overflows | n/a |
+| **Per-thread transient pages** (draw-flush constant buffers, drawUP vertices) | G4GPU device vf43 **0x5c01070**: page record at dev+0x3b70 + tid*0x30 (+0x18 base, +0x28 cursor, +0x2c cap), 64-byte bump; refill 0x5a339e0 | page source vf0/vf1, heap not traced (I: VideoShared or SystemShared) | CB copies in 0x5c0b0d0; drawUP via [0xbcb6a70] vf 0x158 | no (I) |
+| Crowd ("Swarm") buffers: transformBuffer, prevTransformBuffer, animationBuffer, prevAnimationBuffer, variation1/2Buffer, userData32Buffer | crowd renderer setup 0x6671c10 (binds them by these names) | not traced (I) | CPU fills per frame (I; prev* are last frame's copies) | **yes for indirectionBuffer and the indirect args**: compute passes crowdFillBuffers, crowdTerrainCull, crowdCullDrawVw, crowdOffsetsCS (SwarmOffsetManagerCS UAV at 0x65e5807, C) |
+| Scaleform UI: MeshCache VB (0x8cfe050), VertBuffer (0x8d04550), UniformBuffer (0x8d064a0) | Scaleform render HAL | not traced (I) | CPU every UI frame (I) | no (I) |
+| Decal ring (DecalLifeTime_RingBuffer, 0x1300550; RingBufferSizeInVerts) | decal system | not traced (I) | CPU appends (I) | no (I) |
+| GPU particles: particleBuffer, g_particleSortedIndexBuffer, g_transformLifetimeVelBuffer (0x18f5d80) | particle system | not traced (I) | CPU writes emitter constants only (I) | **yes**, simulated and sorted on GPU (C names, I detail) |
+
+Static, not per-frame (no fault churn expected): shader microcode and constant-layout blocks that
+0x5c03000 / 0x5c030e0 / 0x5c0f2d0 / 0x5c0f3b0 / 0x5c23210 / 0x5c23490 carve from VideoShared at
+init; TextureStreamingPool / MeshStreamingPool (0x704b920) and SwarmTextureArrayPool (0x6541140),
+which are filled by streaming, not per draw (I).
+
+### 3. What to do
+
+1. Add VideoShared (0x10d4000000, 72 MB) and SystemShared (0x10cf800000, 12 MB) to the
+   publish-at-submit path as whole ranges, the same way as SVB. Read the bases from the heap
+   objects at [[eboot+0xbbdaf08]+0x10/+0x18/+0x20] rather than hard-coding the khat2 addresses.
+2. Treat GPU-written ranges inside them (crowd indirection/indirect args, GPU particle buffers)
+   as GPU-owned: publish CPU writes before the submit, never write back over them. The hair
+   rule for SVB applies here too.
+3. One cheap check first: bucket the remaining fault addresses by these five ranges
+   (0x10cf800000+12 MB, 0x10d2000000+32 MB, 0x10d4000000+72 MB, 0x10e0000000+256 MB,
+   0x10f0000000+256 MB, other). If most of the 320-800 faults per frame are in VideoShared,
+   step 1 is the fix; if they are in 0x10e0000000, that heap's owner is the next thing to trace.
