@@ -392,7 +392,7 @@ so the same 1080p target can sit at a different offset in the next stoppage.
    table above that is about ten keys, a few of each.
 4. Optional test: turn Ps4TransientTexturePoolEnable off and compare image creations and memory.
 
-## 2026-12-15 10:58 AM ET: Q16, per-object bind state (design)
+## 2026-12-15 10:53 AM ET: Q16, per-object bind state (design)
 
 C = read in the PRX / eboot code or in the fork at b17dbc41. I = inferred. Files are under
 src/video_core/renderer_vulkan/.
