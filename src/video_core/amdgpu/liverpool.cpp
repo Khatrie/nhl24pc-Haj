@@ -550,10 +550,30 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // never arrive and the game eventually deadlocks.
                     rasterizer->RunOrdered(
                         [] {
+                            static const bool timing =
+                                Diag::ReadSwitch("NHLPORT_FLIP_TIMING") == Diag::SwitchMode::On;
+                            using Clock = std::chrono::steady_clock;
+                            const auto start = timing ? Clock::now() : Clock::time_point{};
                             VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
                             Diag::OnGpuFrameBoundary();
+                            const auto boundary_done = timing ? Clock::now() : Clock::time_point{};
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                            const auto flip_done = timing ? Clock::now() : Clock::time_point{};
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                            if (timing) {
+                                const auto end = Clock::now();
+                                static u32 slow_flips{};
+                                if (end - start >= std::chrono::milliseconds{25} && slow_flips++ < 24) {
+                                    using Milliseconds = std::chrono::duration<double, std::milli>;
+                                    LOG_INFO(Render,
+                                             "Slow flip IRQ frame {} with {:.2f} ms boundary, "
+                                             "{:.2f} ms flip and {:.2f} ms EOP",
+                                             VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed),
+                                             Milliseconds(boundary_done - start).count(),
+                                             Milliseconds(flip_done - boundary_done).count(),
+                                             Milliseconds(end - flip_done).count());
+                                }
+                            }
                         },
                         0, ~0ULL);
                     break;

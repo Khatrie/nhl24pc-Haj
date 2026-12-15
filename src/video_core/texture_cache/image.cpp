@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <vector>
-#include <memory>
 #include "common/assert.h"
 #include "common/diag_log.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -142,6 +143,9 @@ void UniqueImage::Recycle(UniqueImage&& image) {
     if (!image.image) {
         return;
     }
+    static const vk::DeviceSize budget =
+        Diag::ReadSwitch("NHLPORT_IMAGE_RECYCLE_EXTEND") == Diag::SwitchMode::On ? 2 * RecycleBudget
+                                                                                 : RecycleBudget;
     std::vector<RecycledImage> evicted;
     RecycledImage entry{image.allocator, std::exchange(image.allocation, VK_NULL_HANDLE),
                         std::exchange(image.image, VK_NULL_HANDLE), image.image_ci,
@@ -152,7 +156,7 @@ void UniqueImage::Recycle(UniqueImage&& image) {
         std::scoped_lock lk{recycle_mutex};
         recycled_images.push_back(entry);
         recycled_bytes += entry.size_bytes;
-        while (recycled_bytes > RecycleBudget) {
+        while (recycled_bytes > budget) {
             recycled_bytes -= recycled_images.front().size_bytes;
             evicted.push_back(recycled_images.front());
             recycled_images.erase(recycled_images.begin());
@@ -181,11 +185,23 @@ void UniqueImage::TrimRecycled(std::chrono::milliseconds max_age) {
 void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    static const bool allocation_stats =
+        Diag::ReadSwitch("NHLPORT_IMAGE_ALLOCATION_STATS") == Diag::SwitchMode::On;
     {
         std::scoped_lock lk{recycle_mutex};
         const auto it = std::ranges::find_if(recycled_images, [&](const RecycledImage& entry) {
             return entry.allocator == allocator && SameImageCreateInfo(entry.image_ci, image_ci);
         });
+        if (allocation_stats) {
+            static u64 lookups = 0;
+            static u64 hits = 0;
+            hits += it != recycled_images.end();
+            if (++lookups % 2048 == 0) {
+                LOG_INFO(Render,
+                         "Vulkan image recycle had {} hits in {} lookups, {} entries using {} MiB",
+                         hits, lookups, recycled_images.size(), recycled_bytes >> 20);
+            }
+        }
         if (it != recycled_images.end()) {
             image = it->image;
             allocation = it->allocation;
@@ -208,22 +224,40 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     VkImage unsafe_image{};
     VmaAllocationInfo alloc_info{};
     using Clock = std::chrono::steady_clock;
-    const bool measure = Diag::Enabled();
+    const bool measure = Diag::Enabled() || allocation_stats;
     const auto start = measure ? Clock::now() : Clock::time_point{};
     VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                      &allocation, &alloc_info);
-    if (result != VK_SUCCESS) {
+    const bool retried = result != VK_SUCCESS;
+    if (retried) {
         TrimRecycled();
         result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
                                 &allocation, &alloc_info);
     }
-    if (measure) {
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-        Diag::C::vma_image_create_ns.fetch_add(elapsed, std::memory_order_relaxed);
-    }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
+    if (measure) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+        Diag::C::vma_image_create_ns.fetch_add(elapsed.count(), std::memory_order_relaxed);
+        if (allocation_stats && (retried || elapsed >= std::chrono::milliseconds{4})) {
+            static std::atomic<u32> slow_allocations{};
+            const u32 count = slow_allocations.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 48 || count % 128 == 0) {
+                VmaAllocationInfo2 detail{};
+                vmaGetAllocationInfo2(allocator, allocation, &detail);
+                const auto elapsed_ms = std::chrono::duration<double, std::milli>(elapsed).count();
+                LOG_INFO(
+                    Render,
+                    "Vulkan image allocation #{} took {:.2f} ms, {}x{}x{} {}, {} layers, "
+                    "{} mips, {} bytes in {}-byte block, memory type {}, dedicated {}, retry {}",
+                    count, elapsed_ms, image_ci.extent.width, image_ci.extent.height,
+                    image_ci.extent.depth, vk::to_string(image_ci.format), image_ci.arrayLayers,
+                    image_ci.mipLevels, alloc_info.size, detail.blockSize, alloc_info.memoryType,
+                    detail.dedicatedMemory != VK_FALSE, retried);
+            }
+        }
+    }
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
 }

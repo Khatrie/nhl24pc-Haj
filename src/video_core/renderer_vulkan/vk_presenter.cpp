@@ -702,11 +702,17 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
 
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
+    static const bool timing = Diag::ReadSwitch("NHLPORT_FLIP_TIMING") == Diag::SwitchMode::On;
+    using Clock = std::chrono::steady_clock;
+    const auto timestamp = [] { return timing ? Clock::now() : Clock::time_point{}; };
+    const auto start = timestamp();
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
     const auto image_id = texture_cache.FindImage(desc);
     texture_cache.UpdateImage(image_id);
+    const auto texture_done = timestamp();
 
     Frame* frame = GetRenderFrame();
+    const auto acquired = timestamp();
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -812,7 +818,22 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
+    const auto recorded = timestamp();
     draw_scheduler.Flush(info);
+    if (timing) {
+        const auto end = Clock::now();
+        static std::atomic<u32> slow_prepares{};
+        if (end - start >= std::chrono::milliseconds{25} &&
+            slow_prepares.fetch_add(1, std::memory_order_relaxed) < 24) {
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            LOG_INFO(Render_Vulkan,
+                     "Slow present preparation with {:.2f} ms texture, {:.2f} ms frame acquisition, "
+                     "{:.2f} ms recording and {:.2f} ms flush",
+                     Milliseconds(texture_done - start).count(),
+                     Milliseconds(acquired - texture_done).count(),
+                     Milliseconds(recorded - acquired).count(), Milliseconds(end - recorded).count());
+        }
+    }
     return frame;
 }
 
@@ -1177,6 +1198,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 }
 
 Frame* Presenter::GetRenderFrame() {
+    static const bool timing = Diag::ReadSwitch("NHLPORT_FLIP_TIMING") == Diag::SwitchMode::On;
+    using Clock = std::chrono::steady_clock;
+    const auto start = timing ? Clock::now() : Clock::time_point{};
     // Wait for free presentation frames
     Frame* frame;
     {
@@ -1194,6 +1218,7 @@ Frame* Presenter::GetRenderFrame() {
         free_queue.pop();
     }
 
+    const auto acquired = timing ? Clock::now() : Clock::time_point{};
     const vk::Device device = instance.GetDevice();
     vk::Result result{};
 
@@ -1218,11 +1243,26 @@ Frame* Presenter::GetRenderFrame() {
         }
     }
 
+    const auto fence_done = timing ? Clock::now() : Clock::time_point{};
     if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != swapchain.GetHDR()) {
         RecreateFrame(frame, expected_frame_width, expected_frame_height);
     }
 
+    if (timing) {
+        const auto end = Clock::now();
+        static std::atomic<u32> slow_frames{};
+        if (end - start >= std::chrono::milliseconds{25} &&
+            slow_frames.fetch_add(1, std::memory_order_relaxed) < 24) {
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            LOG_INFO(Render_Vulkan,
+                     "Slow present frame reuse on {} with {:.2f} ms queue, {:.2f} ms fence "
+                     "and {:.2f} ms resize",
+                     Common::GetCurrentThreadName(), Milliseconds(acquired - start).count(),
+                     Milliseconds(fence_done - acquired).count(),
+                     Milliseconds(end - fence_done).count());
+        }
+    }
     return frame;
 }
 
