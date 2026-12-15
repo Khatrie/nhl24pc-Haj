@@ -989,3 +989,118 @@ What I suggest trying next, in this order:
 - The exact pose and bone counts in a match: read u16 obj+0xd1f8 and u32 obj+0xd1e8 at run time.
 - What 0x74d5c50 does at unmap for mode 4, and the copy method inside slot 33 (compute copy vs DMA).
 - Which game functions call memcpy at the libc PCs.
+
+
+## 2026-12-15 1:00 PM ET: Q20, G4 ring publication ordering
+
+Static read of eboot 1.00 (RVAs from image base 0). Context and ring layout as in Q17 part 1
+(owner `[eboot+0xbbea7f8]`, contexts at owner+0x800, rings at ctx+0x2d0 and ctx+0x498 plus
+f*0x98). C = confirmed in code, I = inferred.
+
+Short answer: async compute cannot read these allocations, because only graphics draws ever
+reference them. Neither ring is ever bound for GPU writes, and the CPU only writes them. The
+risky case is the rebuild: when the context vector is rebuilt, the old contexts' ring pages are
+unmapped and released at once, with no fence in this layer. Your snapshot at graphics submit is
+the right model, as long as the native copy lives until that submit retires.
+
+### 1. Can async compute read a ring allocation before the graphics submit? No (C, one part I)
+
+- Only four places in the whole eboot compute a ring address (I searched every `imul r, r, 0x98`
+  that sits next to a ring field offset, C):
+  - 0x5ace954, ctx vf5 (begin-frame reset of ring f).
+  - 0x5ad00aa, instance bump in 0x5acf940.
+  - 0x5ad2ae7, inline bump in 0x5acf940.
+  - 0x6d81005, instance bump in 0x6d7ea50 (global context `[0xb95ddc0]`).
+- 0x5acf940 is the draw recorder, called only from ctx vf8 0x5acea20 (0x5acece9) and vf9
+  0x5aceec0 (0x5acf089). The only ops it and the rest of the ctx methods (0x5ace600-0x5ad6000)
+  write are graphics ops (numbers from native_ir/ir_format.h): 2/3 render pass, 4/5/6/7 draws, 23,
+  24, 25, 30, 33, 34, 35, 36 and 37. No Dispatch (8/9) and no Compute* ops (38-40) (C).
+- 0x6d7ea50 writes 4, 6, 10, 22, 25, 26, 27, 29, 32, 34, 36 and 37. Also graphics only (C).
+- How each allocation is referenced (C):
+  - Instance: the ring's view pointer (ring+0x10) is appended to the draw's local descriptor list
+    (0x5ad0b5c-0x5ad0b7b: count at list+0x40/+0x44, so op 36 GraphicsLocalTables), and the
+    element offset `offset >> 4` goes into the draw record at +0xa0 (0x5ad04ad-0x5ad04b0).
+  - Inline: op 30 VertexBufferViewDescs with resource, offset, bytes and stride (0x5ad2ace-0x5ad2b41).
+- The CPU pointer and offset stay in locals of 0x5acf940. I found no store of them anywhere else
+  (I: there is no global or list to look up, so nothing else can refer to them).
+- The async compute path (G4GPU compute context 0xa4b15f0, kicked through 0x7cfdd70) works on
+  G4GPU buffer objects, not on these RC2 ring pages (I).
+
+So the bytes for draw D are final when D's command list is handed to the RC2 execute at queue
+slot 8 (Q17 timing). A snapshot at the graphics submit is late enough, and no earlier submit needs
+them.
+
+### 2. Are the rings ever written by the GPU, or read by the CPU after submit? No (C for binds, I for reads)
+
+Ring BufferDesc (RC2 ResourceDesc layout from STAGE2_RESOURCES 1.1), built in ctx ctor 0x5acd3c0:
+
+| | Instance (ctx+0x320, set at 0x5acdb2f-0x5acdba7) | Inline (ctx+0x4e8, set at 0x5acdbcc-0x5acdc45) |
+|---|---|---|
+| bytes | 0x40000 | 0x8000 |
+| bind flags (+0x14) | 0x0008 = SRV only | 0x0001 = VBV only |
+| format (+0x16) | 0x02 | 0x00 |
+| heap kind (+0x17) | 1 (CPU-written) | 1 |
+| name | "InstanceBuffer" | "InlineVertexBuffer" |
+
+- No 0x80 (UAV) bit, so RC2 cannot make a writable view of a ring page (C for the flags; I that
+  the PRX refuses a UAV view without the bit, per the allowed-view mask at +0x24).
+- Ring+0x10 picks the page's view by bit 0 of the bind flags (Q17): resource+0x50 (plain buffer
+  V#) for instance, +0x70 (VBV) for inline. Both are read-only descriptors (C).
+- No copy, clear or transition op in the ctx code names a ring page (C for the ctx methods). Ring
+  page resource pointers live only in the ring struct and its page vector (I).
+- CPU: the instance path writes the instance data and zero padding (0x5ad1b5e-0x5ad1b85); the
+  inline path memcpys into the ring. Neither reads the bytes back (C for those two functions).
+  Ring+0x18 (CPU base) is read only at the four sites in part 1 (C).
+
+So the laptop can treat both rings as CPU-write, GPU-read-only memory.
+
+### 3. Context vector rebuild: what protects the old rings? Nothing in this layer (C)
+
+When it runs (C):
+- Owner vf7 0x5acb530 (begin frame) calls 0x5ac4200 first. That bumps the frame counter
+  owner+0x310 (0x5ac44f7), copies settings, and calls owner vf29 0x5acba30 through the vtable
+  (0x5ac4517). Then it calls ctx vf5 on every context.
+- vf29 compares the old and new render settings (owner+0x98 vs +0xa0: fields +0x70, +0x94,
+  +0x98, +0x9c, +0xa8, +0xd0, +0x111; 0x5acbaaf-0x5acbb15). If nothing changed, it keeps the
+  vector. Otherwise it rebuilds. The only other caller is the one-time setup at 0x5a3b2fd.
+
+What the rebuild does (C):
+1. For each old context, it calls vf1 0x1a86d0 (`lock xadd [ctx+8], -1`). At zero it calls vf3
+   0x5ace740, which runs the dtor 0x5ace600 and frees the context (0x5acbb39-0x5acbb44).
+2. The dtor calls 0x5ad7e50 on all six rings. For every page that calls resource vf 0x78 (I:
+   unmap), then resource vf 8 (release) (0x5ad7e90-0x5ad7eb1). This covers all 3 frames' rings,
+   including the two the GPU may still be reading.
+3. It builds N+1 new contexts (0x730 bytes each). Their rings start with new pages from ctor
+   0x5ace000 calls, and `[0xb95ddc0]` is set to the new last one without an AddRef (0x5acbcb2).
+
+Fences:
+- Nothing in vf29, the dtor or 0x5ad7e50 waits on a label, fence or frame counter (C).
+- STAGE2_RESOURCES says RC2 release is immediate in the PRX (C there). So the old pages can be
+  freed, and their memory reused, while frames N-1 and N-2 are still in flight on the GPU.
+- A context's refcount starts at 0 (0x5acd410), the vector AddRefs it to 1, and I found no other
+  AddRef (I). So the vector release is the last one.
+- On the PS4 this only works if the GPU is idle when the settings change (I: these settings look
+  like resolution or mode settings, and a mode change probably drains the GPU first). I could not
+  find that drain.
+
+What I suggest for the native path (I):
+- Snapshot at graphics submit, as you do now. The snapshot belongs to that submit, so the guest
+  freeing or reusing the page later does not matter.
+- Keep each snapshot and the host buffer it lives in until that submit's fence retires, not until
+  the guest frees the page. Use the same 3-frame retire you already use for released RC2
+  resources (STAGE2_RESOURCES 6.1 step 3).
+- On the RC2 observer's onDestroy for a ring page, drop the tracking for its guest range but do not
+  free host memory that an in-flight submit still uses.
+- Re-read owner+0x800/+0x808 at every submit (Q17), since a rebuild swaps every context.
+- Normal per-frame reuse is safe without a guest fence: ring f is reset only in ctx vf5 three
+  frames later (Q17). If the guest ever runs more than 2 frames ahead of the GPU, the guest would
+  overwrite live data. The snapshot avoids that too.
+
+### What I could not confirm
+
+- What guarantees GPU idle when vf29 rebuilds (a drain in the settings-change path, or none).
+- That resource vf 0x78 is unmap and vf 8 is release (slot meanings from the call pattern only).
+- That nothing outside the eboot (for example the RC2 PRX) keeps its own reference to a ring page
+  or reads it on the CPU.
+- That the compiler never computes a ring address another way (for example with lea chains). The
+  search covered `imul r, r, 0x98` only, which is how every known site does it.
