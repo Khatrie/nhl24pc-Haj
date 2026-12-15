@@ -391,3 +391,141 @@ so the same 1080p target can sit at a different offset in the next stoppage.
 3. Pre-create at load the keys seen in a full match (log them once: key and count). From the
    table above that is about ten keys, a few of each.
 4. Optional test: turn Ps4TransientTexturePoolEnable off and compare image creations and memory.
+
+## 2026-12-15 10:58 AM ET: Q16, per-object bind state (design)
+
+C = read in the PRX / eboot code or in the fork at b17dbc41. I = inferred. Files are under
+src/video_core/renderer_vulkan/.
+
+### 1. What is fixed and what changes in an RC2 draw
+
+| input | where it comes from | across frames for one object |
+|---|---|---|
+| RC2 pipeline object (`rc2_pipeline`) | op 13 record, a long-lived PRX object | fixed (C: created at load, released with the material) |
+| raster / depth / blend state | ops 39/40/42 → `native_regs.Digest()` | fixed per pass (I) |
+| attachment formats | op 2 RTV/DSV blocks | fixed per pass |
+| op 36 local tables | handle = (heap bit 0, page = list id bits 13-24, offset) into this frame's shaderVisibleBindings copy | **handle changes every frame** (list ids and offsets are per list, C); the 32-byte words it points at are the view objects' own T#/V# bytes, copied from view pointer k of the list's chain at [L+0x98] (C), so **the words are fixed** while the resource lives |
+| op 37 permanent tables | BindingTable object, address [obj+0x48] | object and words fixed (C for the object; writer not mapped, so I for the words) |
+| op 35 local constants | upload page address \| size, written by the CPU this frame | **address changes every draw**; size (bits 48-63) fixed per object and shader (I) |
+| op 29 / 31 vertex views, op 32/33 index view | view object pointers / packed `addr\|stride\|count<<40` | fixed for static meshes (C for the encoding); the G4 InlineVertexBuffer path changes per frame (Q12) |
+| draw args (count, first, base vertex, instances) | the draw record | per draw, already dynamic in Vulkan |
+
+**Can the bind state be keyed by view pointers?** It can (C: slot k of list L = view pointer k of
+[L+0x98], and the pointer is stable for the resource's lifetime), but I suggest keying by the
+32-byte words instead, for three reasons:
+1. The op 36 handle carries the *list id*, not the list pointer. A table built in another list
+   (shared material tables, called lists) is reachable only through that list object, which the
+   snapshot does not hold. The words are already readable at the page address the translator
+   resolves today (`DescriptorPageAddress`, encoder+0x958).
+2. View pointers are reused after a resource is released (the view allocator at
+   [res+0xd0]+0x2f0 frees them, C), so a pointer key needs onDestroy, texture move (0x3e920) and
+   buffer rebind (0x44ae0) invalidation to be correct. A word key does not: a moved texture or a
+   rebound buffer has a new address inside its T#/V#, so it is a new key by construction, and a
+   reused address with identical words binds what the slow path would bind anyway.
+3. It is the same key the fork's per-stage texture memo already uses (`BuildTexBindKey`, T# bytes
+   + `Shader::Info*`), with the same staleness checks (`ImageSetGeneration`, `image_uid`,
+   `backing`). The whole-draw cache below extends that memo to buffers, samplers, the pipeline and
+   the vertex inputs.
+
+### 2. The design
+
+**2.1 Shape, once per RC2 pipeline object (built on a miss).** During the slow path, record where
+each sharp the fork resolved was read from: `(range index i, byte offset in range i, size 16 or
+32)` for sharps read from a table range, or `(user-data dword j)` for sharps that sit directly in
+user data (op 35 V#s land here: `PrepareUserData` puts `r.raw` into the shadow for
+GraphicsLocalConstants). Store it as `NativeShape` keyed by `rc2_pipeline` and the fork pipeline's
+`Shader::Info*` set. Where to capture: `Rasterizer::ResolveResources(..., native=true)` already
+walks every buffer/image/sampler sharp for the stage; add the source tag there (the sharp's
+`sharp_idx` / `ptr` resolve gives the guest address; compare it with `ranges[i].address..+size`).
+
+**2.2 Key, per draw (fast).** XXH3 over:
+`rc2_pipeline, state_digest, GraphicsKey formats, index.is_32bit`, then for each shape entry the
+16/32 bytes at `ranges[i].address + offset` (op 36/37) or the op 35 *size* bits only (never the
+address), then the vertex V# words (`vertex_sharps` from `BuildVertexTable`) and the IB packed
+value. Store the full key bytes in the entry and compare on hit (as `tex_bind_key` does). This is
+~10-30 cache lines per draw, well under a microsecond (I).
+
+If a shape entry says a sharp was read *from* an op 35 range (a V# stored inside constant data),
+hash that range's bytes too. I expect none (I); count them.
+
+**2.3 Entry (`NativeBindState`), owned by ForkPipelines in bridge/fork_backend.cpp:**
+- `vk::Pipeline`, `vk::PipelineLayout`, the `GraphicsPipeline*` (skips `GetGraphics`, the
+  pipeline-lookup lock and `TryReuseGraphicsPipeline`; the key already covers what the
+  specialization reads, because it covers the sharps and the register digest);
+- the template payload bytes for the push-descriptor set exactly as
+  `Pipeline::BindResources` builds them (vk_pipeline_common.cpp, `descriptor_entries` offsets), plus
+  `push_data` as built by `MakeUserData`;
+- **op 35 patch list**: `{payload offset of that binding's VkDescriptorBufferInfo, range index i,
+  delta = sharp base - range.address, bytes}` for each buffer whose sharp came from an op 35 range;
+- image list `{ImageId, image_uid, backing, view, subresource, layout, written}` (the memo's
+  `TexBindEntry::slots` fields) and `ImageSetGeneration` at build;
+- buffer list `{VideoCore::Buffer*, offset, size, written, guest address}` for non-op-35 buffers,
+  plus the buffer cache's delete/merge generation at build (add a counter bumped where the cache
+  frees or joins buffers);
+- vertex binds: the `pending_binds` buffers/offsets/sizes/strides and the vertex input
+  attributes/bindings;
+- `last_sync_frame`.
+
+**2.4 Fast path in `IrTranslator::Draw` (native_ir/ir_translator.cpp:709).** Keep topology and
+`SetBindRanges` as they are. Before `PrepareUserData`, build the key; on hit:
+1. Validate: `ImageSetGeneration` equal, else check each image as `FindTexBind` does; buffer
+   generation equal. On any mismatch, fall back to the slow path and rebuild the entry.
+2. Op 35 patches: for each patch, copy `[range.address + delta, +bytes)` into the stream ring
+   (the path the upload-page set already uses, core/native_rc2_resources.h) and write the ring
+   buffer + offset into the payload copy. 1-3 per draw (I).
+3. Once per frame per entry (`last_sync_frame != frame`): run the buffer cache's sync for its
+   non-op-35 buffers that are not in a published range (SVB, upload ring, and after Q12 the
+   VideoShared/SystemShared heaps). Static mesh buffers then cost nothing after the first draw of
+   the frame. If that is still too much, mark a range clean until the observer's resource slot 44
+   write hook (0x45100) or a fault reports it.
+4. Barriers: `NoteNativeBuffer` for each listed buffer (keeps `IsBufferAccessed` and
+   `bound_buffers` right), and the image layout transitions from the stored list through
+   `ForkBackend::Transition` (no `FindImage`).
+5. Record: bind pipeline if changed, `pushConstants`, `pushDescriptorSetWithTemplateKHR` with the
+   patched payload, vertex/index binds, draw. New sink call:
+   `BindingSink::RecordCached(const NativeBindState&, std::span<const u8> payload)`, implemented
+   in `ForkPipelines` → `Rasterizer::RecordCachedNativeBinds` next to `RecordNativeBinds`
+   (vk_rasterizer.cpp:972).
+6. `EndDraw` as now, but `ResetBindings` only needs to clear what step 4 added.
+
+**2.5 Building an entry (slow path, unchanged plus capture).** After `BindNativeDraw()` succeeds,
+copy out of the Rasterizer: `set_writes` → payload (template layout), `buffer_infos` with each
+one's guest address (add a parallel vector filled in `BindBuffers` when `binding_native`),
+`image_bindings`/views (as `StoreTexBind` does), `push_data`, `pending_binds`. Mark op 35
+buffers by comparing guest addresses with this draw's op 35 ranges.
+
+**2.6 Invalidation.**
+- Fork image recreated, evicted or re-backed: `ImageSetGeneration` / `image_uid` / `backing` (as
+  the memo). Dirty images (CPU upload or streaming pending): check the image's dirty flag in the
+  validate step and take the slow path for that draw, so `RefreshImage` still runs.
+- Buffer cache delete/join: the new generation counter.
+- onDestroy, texture move 0x3e920, buffer rebind 0x44ae0: nothing extra for correctness (word
+  key, point 1.2). Use onDestroy only to age entries out.
+- Size: clear when over a cap, as `tex_bind_entries` does at 1<<15, or LRU by `last_sync_frame`.
+- Pipeline cache rebuilds (shader recompiles, specialization change): drop entries whose
+  `GraphicsPipeline*` the cache retires.
+
+### 3. What is left per draw, and the estimate (I)
+
+Key hash + compare, the validate loop, 1-3 ring copies, payload memcpy + patch, push constants,
+push descriptor, vertex/index bind, draw, EndDraw. Against bind-prof1 this removes most of
+`GetGraphics` 8.7, `ResolveNativeDraw` 5.4, `BindTextures` 7.0, `ObtainBuffer` 6.5,
+`SynchronizeMemory` 3.2 and part of `BindResources`/`ResetBindings`: roughly 25-30 of the 42
+points in the chain, so about 9.2 → 5.5-6.5 µs per draw at a high hit rate. The hit rate decides
+it: static geometry, players and crowd meshes repeat their words every frame; anything that builds
+tables per frame with new contents (UI, particles) stays on the slow path.
+
+### 4. Build order and what to measure
+
+1. Counters first: lookups, hits, misses by reason (new key, image stale, buffer generation,
+   dirty image, op 35 source), entries, and per-draw time on hit vs miss.
+2. Entry with pipeline + images + samplers + non-op-35 buffers, op 35 through the ring patch.
+3. Vertex inputs.
+4. ABBA 60 Hz CPU-vs-CPU on the cache on/off (test switch only), 2000+ draw frames: bind-thread
+   µs/draw, `bt_full_ms`, p99, and a screenshot comparison of a close-up and a crowd shot (a wrong
+   hit shows up as a wrong texture or stretched mesh, so compare images, not only timing).
+
+If the hit rate is high but the time does not drop enough, the next cost is the per-draw push of
+the full descriptor set. Then group draws by entry inside a pass and push only the op 35
+bindings that changed (I: push-descriptor updates of a subset of bindings keep the others, check
+the driver).
