@@ -114,3 +114,11 @@ One question per line. Answers can go under each line or in a reply file.
   with a clean prologue to hook like 0x5a16f10), and does the GPU write that buffer too? Smaller:
   RVA 0x5bf9abe/0x5bf9cc2/0x5c070f2/0x5c0ec82, and guest PCs 0x809ac9d1-0x809aca97 (which module
   is mapped there?).
+- Q20 (G4 ring publication ordering): Can an async compute submission read an
+  `InstanceBuffer` or `InlineVertexBuffer` ring allocation before the graphics
+  submit that uses it? Are either of those ring allocations ever bound for GPU
+  writes or read on the CPU after submission? Also, when the draw-context vector
+  is rebuilt, what fences protect the old ring allocations from being recycled
+  before the last graphics submission retires? The laptop experiment snapshots
+  at graphics submit and keeps shared edge pages tracked; it does not yet rely on
+  these assumptions for a default path.
