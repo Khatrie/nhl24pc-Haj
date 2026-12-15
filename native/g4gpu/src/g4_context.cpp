@@ -29,6 +29,7 @@ struct AtomicCounters {
 } g_counters;
 std::mutex g_rt_mismatch_mutex;
 std::array<u32, 5> g_rt_first_mismatch{};
+RenderTargetVerifyDump g_rt_dump;
 
 // Context vtable slots of the decompress functions (C: g4_install.cpp entries 60/61).
 inline constexpr u32 SlotDecompressColor = 60;
@@ -662,12 +663,24 @@ bool DecodeGuestRegisterPackets(u64 begin, u64 end, OpSetContextRegs& out) {
 }
 
 void NoteRenderTargetMismatch(u32 index, const OpSetContextRegs::Write& guest,
-                              const OpSetContextRegs::Write& native) {
-    if (g_counters.rt_mismatched++ != 0) {
+                              const OpSetContextRegs::Write& native, u32 kind, u64 begin = 0,
+                              u64 end = 0, const OpSetContextRegs* planned = nullptr) {
+    ++g_counters.rt_mismatched;
+    std::scoped_lock lk{g_rt_mismatch_mutex};
+    ++g_rt_dump.by_kind[kind];
+    if (g_rt_dump.captured) {
         return;
     }
-    std::scoped_lock lk{g_rt_mismatch_mutex};
+    g_rt_dump.captured = true;
+    g_rt_dump.kind = kind;
     g_rt_first_mismatch = {index, guest.offset, guest.value, native.offset, native.value};
+    constexpr u64 MaxDumpDwords = 256;
+    const u64 dwords = std::min<u64>((end - begin) / 4, MaxDumpDwords);
+    const auto* packets = reinterpret_cast<const u32*>(begin);
+    g_rt_dump.guest_packets.assign(packets, packets + dwords);
+    if (planned) {
+        g_rt_dump.native_writes = planned->writes;
+    }
 }
 
 /// NHLPORT_G4_VERIFY_RT=1: runs the guest slot instead of the native one and checks that the
@@ -692,13 +705,15 @@ void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan) {
         const u32 index = static_cast<u32>(std::min(guest.writes.size(), native.writes.size()));
         NoteRenderTargetMismatch(
             index, index < guest.writes.size() ? guest.writes[index] : OpSetContextRegs::Write{},
-            index < native.writes.size() ? native.writes[index] : OpSetContextRegs::Write{});
+            index < native.writes.size() ? native.writes[index] : OpSetContextRegs::Write{},
+            RenderTargetVerifyDump::Length, begin, end, &native);
         return;
     }
     for (u32 i = 0; i < native.writes.size(); ++i) {
         if (guest.writes[i].offset != native.writes[i].offset ||
             guest.writes[i].value != native.writes[i].value) {
-            NoteRenderTargetMismatch(i, guest.writes[i], native.writes[i]);
+            NoteRenderTargetMismatch(i, guest.writes[i], native.writes[i],
+                                     RenderTargetVerifyDump::Value, begin, end, &native);
             return;
         }
     }
@@ -714,7 +729,10 @@ void VerifyRenderTargets(u64 ctx, u64 set, const RenderTargetPlan& plan) {
         (extra_allowed || Rd<std::int8_t>(ctx + Ctx::AaFragmentsLog2) == plan.aa_fragments_log2);
     if (!extents_match || !state_matches) {
         NoteRenderTargetMismatch(0xffffffffu, {extents_match ? 1u : 0u, 0},
-                                 {state_matches ? 1u : 0u, 0});
+                                 {state_matches ? 1u : 0u, 0},
+                                 extents_match ? RenderTargetVerifyDump::State
+                                               : RenderTargetVerifyDump::Extent,
+                                 begin, end, &native);
         return;
     }
     ++g_counters.rt_verified;
@@ -882,6 +900,11 @@ void PS4_SYSV_ABI SetUserSrtData(u64 ctx, u32 gnm_stage, u64 data, u32 dwords) {
 }
 
 } // namespace Slots
+
+RenderTargetVerifyDump GetRenderTargetVerifyDump() {
+    std::scoped_lock lk{g_rt_mismatch_mutex};
+    return g_rt_dump;
+}
 
 SlotCounters GetSlotCounters() {
     SlotCounters c;

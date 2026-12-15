@@ -22,8 +22,10 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 #include "g4_lcue.h"
+#include "g4_ops.h"
 
 namespace Vulkan::NativeG4 {
 
@@ -76,5 +78,17 @@ struct SlotCounters {
     std::array<u32, 5> rt_first_mismatch{};
 };
 SlotCounters GetSlotCounters();
+
+/// NHLPORT_G4_VERIFY_RT: mismatches per kind, and the guest packets and native writes of the
+/// first one.
+struct RenderTargetVerifyDump {
+    enum Kind : u32 { Length, Value, Extent, State, Kinds };
+    std::array<u64, Kinds> by_kind{};
+    bool captured{};
+    u32 kind{};
+    std::vector<u32> guest_packets;
+    std::vector<OpSetContextRegs::Write> native_writes;
+};
+RenderTargetVerifyDump GetRenderTargetVerifyDump();
 
 } // namespace Vulkan::NativeG4
