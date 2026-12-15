@@ -1549,3 +1549,88 @@ and a fixed peak luma it should run once per run, so it should not be part of th
 - Which pass samples the 32^3 cube after the update. Its handle goes through the view blackboard
   (copied at 0x701b3b5 into a later pass's inputs); I did not trace that pass.
 - That no computed-pointer write changes `[dev+0x71c]`.
+
+## 2026-12-15 6:10 PM ET: Q23 addendum, what writes the 33^3 cube before 0x97428c32
+
+Same rules: static read of eboot 1.00, C = read in the code, I = inferred.
+
+**Short answer.**
+- The producer is a **compute dispatch, not a draw or a copy**: **ColorCubeInterpolateCS**
+  (shader id 0xbeb86cdc), the dispatch **immediately before** 0x97428c32 on the same context.
+  It binds the 33^3 at 0x1100000000 as **UAV u0** and writes it with image stores. It is not a
+  layered render-target draw into 33 slices. (C)
+- The two dispatches cannot be separated: they sit in one function (0x702e620) with no branch
+  between them, and the hash test that skips the update skips both. So every 0x97428c32
+  dispatch in your stream has an Interpolate dispatch right before it. (C)
+- Your write log most likely misses it because it is an **image store from a compute shader**:
+  it lands in the host image, not in guest memory, so a log of guest-memory writes (CPU, DMA,
+  storage-buffer flushes) never shows it. The 0x3f48-byte storage-buffer write by 0x2c569595 at
+  the end of the frame is a different, later transient that the frame graph put at the same
+  address, which is the aliasing from Q23 part 3. (I)
+- My Q23 answer stands. This addendum only adds how to find the producer in your stream.
+
+### 1. The producer (C)
+
+0x702e620, called from the `colorCorrection` pass execute (0x702dd00 -> 0x702ddd0):
+
+| Order | Call | What |
+|---|---|---|
+| 1 | vf 0x88 resetShaders, vf 0x380 setCS 0xbeb86cdc | ColorCubeInterpolateCS, variant = blend count and flags |
+| 2 | 0x702ea20 -> vf 0x338 | 0x1a0 bytes of constants, stage 5 |
+| 3 | vf 0x340 setSRV stage 5 slots 0..k-1 | k = blend count (0..16) grading LUT textures |
+| 4 | vf 0x350 setUAV stage 5 slot 0 | **the 33^3 transient** (the same frame-graph handle that 0x97428c32 reads) |
+| 5 | vf 0x390 dispatch | (n/33, n/3, n), n = `[S+0x18]`; **(1,11,33)** for n = 33 (I for n) |
+| 6 | vf 0xa0 clearResourceBindings | |
+| 7 | vf 0x380 setCS 0x90f1329a, constants, SRV t0 = 33^3, UAV u0 = 32^3, sampler s0 | ColorCubeResample = your 0x97428c32 |
+| 8 | vf 0x390 dispatch | (m/32, m/2, m), m = `[S+0x1c]` = (1,16,32) |
+
+Both dispatches pass the name `colorCorrection` to the dispatch slot, and markers are compiled
+out (slot 45 is `ret`), so look for the name, not a marker. (C)
+
+Its source resources are the colour grading LUT textures of the view's blend list (weights and
+texture pointers from +0x8b8 of the view's grading state, count at +0x978). With an empty list
+the code passes one entry, weight 1.0, the default LUT at `[S+0x10]`. When k is 0 at step 3,
+no SRV is bound and the shader variant does without one. (C for the code, I for how the shader
+uses k)
+
+The UAV and the later SRV are the same object: execute resolves pass+0x172 once and passes it as
+rdx, 0x702e620 keeps it at [rbp-0x50] and binds it at 0x702e911 (UAV) and 0x702e9a1 (SRV). So it
+is at the same guest address for both. (C)
+
+### 2. Why your capture shows nothing writing 0x1100000000 (I)
+
+Most likely first:
+1. **Image stores are not guest-memory writes.** Interpolate writes the 33^3 through a texture
+   UAV. In the emulated path that write stays in the host image of the texture cache unless
+   something reads the range back. A log built from memory writes (page faults, DMA, buffer
+   flushes) sees the 0x3f48-byte storage-buffer write but not this one. Check by listing the
+   **dispatches** right before 0x97428c32, not the writes: you should see one with group counts
+   (1,11,33) whose UAV T# base is 0x1100000000.
+2. **The UAV view is decoded at another address.** If the logger reads the UAV descriptor and
+   gets the base without the 256-byte shift, or a 2D-array view of the 3D image, it will not
+   match 0x1100000000. Compare the raw T# words of Interpolate's u0 and Resample's t0; they
+   should describe the same base.
+3. **A different queue.** If ColorGradingUseAsyncCompute (GlobalPostProcessSettings+0x259) is
+   on, the pass is recorded for async compute. Both dispatches are on the same context, so this
+   would not split them, but if your capture shows Resample on one ring, look for Interpolate on
+   that same ring, not on graphics.
+4. **Outside the captured window.** Not possible for this pair: the two dispatches are recorded
+   back to back with nothing between them but a clearResourceBindings.
+
+The hash-match skip is not a cause either: when the hash matches, neither dispatch runs, so a
+Resample without its Interpolate cannot happen. (C)
+
+### 3. What this means for the flash (I)
+
+If your native path keys images by guest address and its last known write to 0x1100000000 is
+the end-of-frame storage buffer from 0x2c569595, Resample can sample that buffer's bytes, or an
+image built from them, instead of Interpolate's output. That is a whole-scene false colour on
+update frames, as in Q22. Check that the 33^3 image Resample samples is the one Interpolate
+wrote a moment before, not a reloaded or re-created image, and that there is a compute UAV ->
+SRV barrier between them.
+
+### What I could not confirm
+
+- n = 33 at `[S+0x18]` (filled at run time), so the (1,11,33) group counts are inferred.
+- How your logger records UAV image writes; cause 1 is a guess about the logger.
+- Whether ColorGradingUseAsyncCompute is on in this config.
