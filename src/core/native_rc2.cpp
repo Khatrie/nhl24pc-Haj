@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -61,19 +64,52 @@ struct Segment {
     ListSnapshot* snapshot = nullptr;
 };
 
-std::mutex mutex;
-std::unordered_map<u64, Segment> segments;
+struct alignas(64) EncoderSegments {
+    std::mutex mutex;
+    std::unordered_map<u64, Segment> segments;
+};
+
+constexpr size_t EncoderStripeCount = 16;
+std::array<EncoderSegments, EncoderStripeCount> encoder_segments;
+std::mutex patch_mutex;
+std::mutex signature_mutex;
 std::map<u64, u64> handler_thunks;
 std::unique_ptr<Xbyak::CodeGenerator> slot_code;
 std::unique_ptr<Xbyak::CodeGenerator> handler_code;
 u64 exec_begin{};
 u64 exec_end{};
-u32 chunk_switches{};
+std::atomic<u32> chunk_switches{};
 u64 module_base{};
 u32 native_mask = ~0u;
 bool skip_mode{};
 u64 excluded_signature = ~0ull;
 std::unordered_map<u64, u32> signatures;
+
+struct EncoderLockSample {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start{};
+    Clock::time_point acquired{};
+
+    ~EncoderLockSample() {
+        if (acquired == Clock::time_point{}) {
+            return;
+        }
+        static std::atomic<u64> samples{};
+        static std::atomic<u64> wait_ns{};
+        static std::atomic<u64> hold_ns{};
+        const auto now = Clock::now();
+        const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - start);
+        const auto hold = std::chrono::duration_cast<std::chrono::nanoseconds>(now - acquired);
+        wait_ns.fetch_add(wait.count(), std::memory_order_relaxed);
+        hold_ns.fetch_add(hold.count(), std::memory_order_relaxed);
+        const u64 count = samples.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count % 4096 == 0) {
+            LOG_INFO(Render_Vulkan, "Native encoder mutex: {} samples, wait {} ns, hold {} ns",
+                     count, wait_ns.load(std::memory_order_relaxed) / count,
+                     hold_ns.load(std::memory_order_relaxed) / count);
+        }
+    }
+};
 
 template <typename T>
 T& At(u64 address) {
@@ -216,6 +252,7 @@ bool NativeForList(const u8* first) {
         rec += *reinterpret_cast<const u16*>(rec + 1);
     }
     const u32 bucket = static_cast<u32>((signature * 0x9E3779B97F4A7C15ull) >> 59);
+    std::scoped_lock lock{signature_mutex};
     if (signatures.size() < 256 && signatures.try_emplace(signature, bucket).second) {
         LOG_INFO(Render_Vulkan, "native RC2 list bucket {:2} sig {:#x} info {:#x}", bucket,
                  signature, info);
@@ -228,14 +265,34 @@ bool NativeForList(const u8* first) {
 /// run is copied into the encoder's snapshot instead.
 void PS4_SYSV_ABI BeforeHandler(u64 encoder, const u8* record) {
     const u64 dcb = At<u64>(encoder + EncoderDcb);
-    std::unique_lock lock{mutex};
-    Segment& segment = segments[encoder];
+    static const bool use_stripes = [] {
+        const auto* value = std::getenv("NHLPORT_NATIVE_ENCODER_STRIPES");
+        return value && *value == '1';
+    }();
+    const u64 stripe = ((encoder >> 4) ^ (encoder >> 12) ^ (encoder >> 20)) &
+                       (EncoderStripeCount - 1);
+    auto& encoders = encoder_segments[use_stripes ? stripe : 0];
+    static const bool measure_lock = [] {
+        const auto* value = std::getenv("NHLPORT_NATIVE_ENCODER_STATS");
+        return value && *value == '1';
+    }();
+    thread_local u32 sequence = 0;
+    const bool sample_lock = measure_lock && skip_mode && (++sequence & 1023u) == 0;
+    EncoderLockSample timing;
+    if (sample_lock) {
+        timing.start = EncoderLockSample::Clock::now();
+    }
+    std::unique_lock lock{encoders.mutex};
+    if (sample_lock) {
+        timing.acquired = EncoderLockSample::Clock::now();
+    }
+    Segment& segment = encoders.segments[encoder];
     if (segment.pending) {
         if (segment.dcb == dcb && segment.begin == At<u64>(dcb + DcbBegin) &&
             segment.end == At<u64>(dcb + DcbEnd)) {
             At<u64>(dcb + DcbCursor) = KeepSideEffects(segment.pending, At<u64>(dcb + DcbCursor));
         } else {
-            if (chunk_switches++ < 8) {
+            if (chunk_switches.fetch_add(1, std::memory_order_relaxed) < 8) {
                 LOG_WARNING(Render_Vulkan, "native RC2: DCB chunk switched inside op {} record",
                             record[0]);
             }
@@ -335,7 +392,7 @@ u64 EmitHandlerThunk(Xbyak::CodeGenerator& c, u64 original) {
 void PS4_SYSV_ABI PatchEncoder(u64 encoder) {
     // Encoders exist only after createDevice, so this is a safe point for the late install.
     EnsureResourceObserver();
-    std::scoped_lock lock{mutex};
+    std::scoped_lock lock{patch_mutex};
     u64* table = reinterpret_cast<u64*>(encoder + EncoderHandlerTable);
     for (u32 op = 0; op < EncoderHandlers; ++op) {
         const u64 handler = table[op];
