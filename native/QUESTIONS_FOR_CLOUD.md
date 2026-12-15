@@ -157,3 +157,11 @@ One question per line. Answers can go under each line or in a reply file.
   frame) plus 0x1010 bytes at +0xd0. Which G4 pass produces the 33^3 grading
   volume each frame (name/marker, draw vs dispatch vs copyResource, its source
   resource)? If it is a layered render-target draw into 33 slices, say so.
+- Q24 (pregame crowd, laptop capture ice-visual-life7 frames 55-176): in the Vegas
+  pregame intro the dark arena first shows the crowd as dots of light (phone-light
+  show?), then for ~2 s after the lights come up, randomly oriented thin white/blue
+  sticks/streaks cover the whole crowd while players render normally. Does the intro
+  give crowd members held props (light sticks, towels, phones) or a light-show
+  particle/sprite effect, and how are they drawn (crowd instance pose buffers from
+  0x65d8930, a sprite/particle pass, or a separate prop mesh)? We need to know if
+  long thin white streaks are designed or a sign of bad pose matrices.
