@@ -257,7 +257,7 @@ which are filled by streaming, not per draw (I).
    0x10f0000000+256 MB, other). If most of the 320-800 faults per frame are in VideoShared,
    step 1 is the fix; if they are in 0x10e0000000, that heap's owner is the next thing to trace.
 
-## 2026-12-15 11:00 AM ET: Q13, the close-up band: who else reads SharedVectorBuffer
+## 2026-12-15 10:47 AM ET: Q13, the close-up band: who else reads SharedVectorBuffer
 
 C = read in eboot 1.00 code. I = inferred. Addresses eboot-relative. mgr = [eboot+0xbbdac10].
 
@@ -326,7 +326,7 @@ which fits a band across the upper third.
 3. Separately check prev blocks: when a draw's int4 has prev != cur, verify that the prev
    offset's range was published (it should be in the previous window's log).
 
-## 2026-12-15 11:15 AM ET: Q14, render targets created after the match starts
+## 2026-12-15 10:49 AM ET: Q14, render targets created after the match starts
 
 C = read in eboot 1.00 code or the khat2 shad_log. I = inferred. Addresses eboot-relative.
 
