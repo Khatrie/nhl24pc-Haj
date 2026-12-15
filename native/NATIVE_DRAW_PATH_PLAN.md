@@ -261,3 +261,26 @@ translate-resolve-bind chain per draw. The plan is to build each RC2 draw's bind
 game object (pipeline object + its view pointers, cloud Stage 2 answer) and per draw only patch
 what changes (push constants, per-frame upload-page addresses), instead of flattening user data,
 walking sharps, looking up images and buffers and recomputing the pipeline every draw.
+
+## Pipeline warm-up was preloading nothing (2026-12-15)
+
+Every run logged `Preloaded 0 pipelines ... 2928 stale pipelines`. The test roots' frozen user
+snapshot (taken 2026-12-02) and release\user (last written 2026-12-11) hold only shader binary
+version 9 metas and version 3 (non-native) graphics keys; the build is at binary version 10 and
+gameplay uses native-pipeline keys (version 4). So nothing preloaded, every run translated and
+built ~950 pipelines while loading and ~350-500 during the match (frames up to 879 ms), and
+because each test root starts from the snapshot, what a run saved was thrown away.
+
+With the snapshot's cache replaced by one this build saved (old one kept as
+`_frozen_user\cache.v9-bak`): `Preloaded 2358 pipelines`, warm-up 10.1 s in the background.
+
+| first 85 s on ice | compiles before ice | compiles on ice | compile ms | FPS | p99 | max | >100 ms |
+|---|---|---|---|---|---|---|---|
+| sv-abba-n2 (cold) | 937 | 374 | 2459 | 55.87 | 35.5 | 879 | 10 |
+| warm-cache1 | 7 | 105 | 283 | 56.83 | 31.0 | 141 | 2 |
+
+All 103 native pipelines compiled on ice in warm-cache1 were new keys (scenes the seeding run
+had not reached); the snapshot now also holds those, so coverage grows with every seeding run.
+Results measured on the cold snapshot (everything before this section) include those compiles.
+release\user\cache is still the stale version-9 cache: the first session on the current build
+compiles everything once and saves it.
