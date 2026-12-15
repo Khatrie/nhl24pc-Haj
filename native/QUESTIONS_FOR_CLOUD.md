@@ -57,3 +57,22 @@ One question per line. Answers can go under each line or in a reply file.
 - Q15 (G4 draw slots 64-66): slots 67 (DRAW_INDEX_AUTO) and 68 (DRAW_INDIRECT) are decoded.
   What do slots 64, 65 and 66 emit (indexed draw, index buffer setup, instance count), in
   dwords per call, and which context fields (index base, size, type) they read?
+- Q16 (design task, the main 60 fps blocker): the bind thread is the limit in 2000+ draw frames
+  (9.2 us/draw; 16.7 ms at ~2800 draws needs <= 6). The profile is in NATIVE_DRAW_PATH_PLAN.md
+  "Bind-thread profile on the native SharedVectorBuffer build": the cost is spread over the
+  whole per-draw chain IrTranslator::Draw -> ForkPipelines::GetGraphics
+  (PipelineCache::GetGraphicsPipeline/TryReuseGraphicsPipeline) -> ForkPipelines::Prepare
+  (Rasterizer::ResolveNativeDraw, BindResources: BindTextures, BufferCache::ObtainBuffer,
+  ResetBindings) in src/video_core/renderer_vulkan/native_ir/ and vk_rasterizer.cpp. Using
+  your Stage 2 answer (texture objects, view pointers stable for a resource's lifetime, SHM map
+  at queue+0x10390, descriptor table slot k = view pointer k of [L+0x98]):
+  1. Which parts of an RC2 draw's state are fixed per (pipeline object, list's view-pointer
+     chain) and which change per draw or per frame (upload-page constant addresses, push data,
+     vertex offsets)? In particular, do the RC2 records give the descriptor tables as view
+     pointers before they are flattened into T#/V# words, so a native bind state could be keyed
+     by pointers instead of by the T#/S#/V# words?
+  2. Propose (as a patch or a precise design against the files above) a per-object cache: key,
+     what it stores (Vulkan pipeline, image views, sampler handles, buffer bindings, the
+     descriptor writes), how it is invalidated (texture move 0x3e920, buffer rebind 0x44ae0,
+     onDestroy, image recreated by the texture cache), and what per-draw work is left. I will
+     build, verify and measure it here (60 Hz CPU-vs-CPU, ABBA), and report results.

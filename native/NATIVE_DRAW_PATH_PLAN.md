@@ -226,3 +226,38 @@ frames' extra cost.
 A native-on/native-off screenshot comparison (sv-vis2-*, 240 s each, a shot every 3 s, 73
 shots per run including close-ups, replays, intermission and a goal) showed no corruption in
 either run; the one band seen in sv-default-smoke shot 3 has not reproduced (open, cloud Q13).
+
+## Bind-thread profile on the native SharedVectorBuffer build (bind-prof1, 2026-12-15)
+
+`NHLPORT_CP_SAMPLE=1 NHLPORT_CP_SAMPLE_THREAD=bind`, 150 s 60 Hz CPU-vs-CPU match, 91,706
+samples. In slow frames the command thread waits for free bind-queue slots (`bt_full_ms` 7.5-8.5
+vs 3.6-4.8 ms on time), so the bind thread is the limit. Seconds with >= 40k draws/s (58,763
+samples; ~40% of them are the thread idle in on-time frames), inclusive share of all samples:
+
+| stage | % |
+|---|---|
+| IrTranslator::Draw | 42.2 |
+| ForkPipelines::Prepare (ResolveNativeDraw + BindResources) | 24.1 |
+| BindResources | 22.5 |
+| ForkPipelines::GetGraphics (pipeline lookup) | 8.7 |
+| BindTextures | 7.0 |
+| BufferCache::ObtainBuffer | 6.5 |
+| ResolveNativeDraw | 5.4 |
+| TryReuseGraphicsPipeline | 5.0 |
+| draw command writing (VWriter) | 4.0 |
+| BufferCache::SynchronizeMemory (page watchers + protect ~3.0 of it) | 3.2 |
+| BindDispatchDirect | 3.4 |
+| ResetBindings | 2.3 |
+| ForkBackend::EndDraw | 2.1 |
+| GuestCopyWorker::EndBatch (self) | 1.6 |
+| DescriptorHeap::Commit | 1.5 |
+
+Pipeline reuse: 94% of lookups reuse (75% by signature walk, 23% by recomputing the
+specialization, 0.06% by identical flattened user data); 3.4% state and 2.7% specialization
+misses run the full lookup. The digest skipped the register read on 94%.
+
+No single stage is above ~7%: the 35% cut that 2800 draws at 16.7 ms needs is the whole
+translate-resolve-bind chain per draw. The plan is to build each RC2 draw's bind state once per
+game object (pipeline object + its view pointers, cloud Stage 2 answer) and per draw only patch
+what changes (push constants, per-frame upload-page addresses), instead of flattening user data,
+walking sharps, looking up images and buffers and recomputing the pipeline every draw.
