@@ -122,3 +122,10 @@ One question per line. Answers can go under each line or in a reply file.
   before the last graphics submission retires? The laptop experiment snapshots
   at graphics submit and keeps shared edge pages tracked; it does not yet rely on
   these assumptions for a default path.
+- Q21 (visual corruption, priority): During ring-resident-on the user saw broken
+  goal UI and random full-screen rainbow noise flashes. Goal UI strips also
+  occurred before ring publication. Which exact G4 pass names, resource IDs or
+  shader identifiers identify the goal overlay capture/composite and final
+  full-screen color passes? Is there a common recycled/aliased target, resolve,
+  or transition to trace for both? Please give concrete markers and expected
+  producer/consumer order so we can capture consecutive frames selectively.
