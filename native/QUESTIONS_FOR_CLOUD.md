@@ -106,3 +106,11 @@ One question per line. Answers can go under each line or in a reply file.
   only 32-byte aligned (min alignment 0x20), so ring pages share 4 KB protection pages with
   other VideoShared buffers. The other 71% of VideoShared faults are the in-place buffers of Q17
   part 3: top writing PCs will follow.
+- Q19 (the one VideoShared writer that matters): ws-watch4 (eboot base 0x54e0000): 413,195 of
+  VideoShared's 471,537 non-ring page faults per 105 s match come from one store loop at eboot RVA
+  0x65d91db / 0x65d91e1 / 0x65d91e8 (Job threads). Which function is that, which buffer does it
+  fill (crowd transform/animation buffers?), where do its destination address and byte count
+  come from per frame (an object field the publisher can read at submit, or a function entry
+  with a clean prologue to hook like 0x5a16f10), and does the GPU write that buffer too? Smaller:
+  RVA 0x5bf9abe/0x5bf9cc2/0x5c070f2/0x5c0ec82, and guest PCs 0x809ac9d1-0x809aca97 (which module
+  is mapped there?).

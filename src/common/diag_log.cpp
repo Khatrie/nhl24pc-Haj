@@ -2132,6 +2132,8 @@ constexpr std::array<const char*, 3> PcKinds{"emulator", "guest", "other module"
 
 std::atomic<bool> stop{false};
 std::thread thread;
+std::atomic<bool (*)(u64)> classifier{nullptr};
+std::atomic<const char*> classifier_name{""};
 
 std::string RangeName(size_t index) {
     return index < Ranges.size() ? Ranges[index].name
@@ -2157,12 +2159,15 @@ void Run() {
     std::unordered_map<HMODULE, u64> by_module;
     std::unordered_map<u64, u64> by_pc;
     std::unordered_map<u64, u64> by_va_bucket;
+    std::unordered_map<u64, u64> video_shared_pcs;
     u64 lost = 0;
     u64 total = 0;
+    u64 classified = 0;
     auto last_report = Clock::now();
 
     const auto report = [&](const char* when) {
-        std::string line = fmt::format("# ws watch {}: {} faults, {} lost;", when, total, lost);
+        std::string line = fmt::format("# ws watch {}: {} faults, {} lost; {} {};", when, total,
+                                       lost, classifier_name.load(), classified);
         for (size_t r = 0; r < counts.size(); ++r) {
             const u64 sum = counts[r][0] + counts[r][1] + counts[r][2];
             if (sum != 0) {
@@ -2216,6 +2221,10 @@ void Run() {
             line += fmt::format(" {}+{:#x} {};", std::filesystem::path{path}.filename().string(),
                                 pc - reinterpret_cast<u64>(module), n);
         }
+        line += " VideoShared PCs outside the classifier:";
+        for (const auto [pc, n] : top(video_shared_pcs, 16)) {
+            line += fmt::format(" {:#x} {};", pc, n);
+        }
         line += " va 16MB buckets:";
         for (const auto [bucket, n] : top(by_va_bucket, 12)) {
             line += fmt::format(" {:#x} {};", bucket << 24, n);
@@ -2262,6 +2271,12 @@ void Run() {
                     }
                 }
                 ++counts[range][kind];
+                const auto classify = classifier.load(std::memory_order_relaxed);
+                if (classify && classify(va)) {
+                    ++classified;
+                } else if (range == 2) {
+                    ++video_shared_pcs[pc];
+                }
                 ++by_pc[pc];
                 if (range == 2 || range >= GuestOther) {
                     ++by_va_bucket[va >> 24];
@@ -2791,6 +2806,13 @@ static void MarkFrame(std::string note, bool screenshot) {
     WriteStamped(s, "marker",
                  fmt::format("#{} at frame {} (gpu frame {}): {}", s.marker_count, frame,
                              VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), note));
+}
+
+void SetFaultClassifier(const char* name, bool (*classify)(u64 va)) {
+#ifdef _WIN32
+    WsWatch::classifier_name.store(name, std::memory_order_relaxed);
+    WsWatch::classifier.store(classify, std::memory_order_relaxed);
+#endif
 }
 
 void Marker(std::string note) {

@@ -413,6 +413,9 @@ void Eventf(const char* category, fmt::format_string<Args...> format, Args&&... 
 
 /// User marker: the user saw something (glitch, flicker, stutter). The next frame row is flagged.
 void Marker(std::string note);
+
+/// The working-set watch (NHLPORT_WS_WATCH) also counts the faults this returns true for.
+void SetFaultClassifier(const char* name, bool (*classify)(u64 va));
 /// Marker + screenshot + draw log of the next 3 frames + raw dump of the images bound to the UI
 /// composite dispatch (NHLPORT_DIAG_F1_CS = hex shader hash, default 0x2c569595, 0 = no dump).
 /// Raised by the F1 hotkey and by the file <user>/captures/capture (content = note).

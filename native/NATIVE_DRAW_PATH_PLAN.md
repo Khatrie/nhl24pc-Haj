@@ -312,3 +312,31 @@ range moved to publish-at-submit loses them, as SharedVectorBuffer did. Next by 
 The diag sampler's per-second system-wide thread snapshot cost ~7k faults each (1.68M per
 match, the largest single owner, in every diagnosed run). It now scans every second for the
 first 30 s and every 10 s after.
+
+## Per-draw bind cache: rejected (2026-12-15)
+
+Built from the cloud's Q16 design (patch kept as native/NATIVE_DRAW_CACHE_REJECTED.patch):
+whole-draw entries keyed by GraphicsKey, viewport push values, vertex V# words and the sharp
+words the shader's user-data walker reads; ring-backed buffers masked and re-copied per hit,
+flatbuf rebuilt per hit, other guest buffers re-resolved, images validated like the texture memo.
+- First version: players' geometry stretched to the screen edges (seen live). Cause: entries took
+  each stage's user-data span from the shared Shader::Info, which a legacy lookup could rewrite
+  between the lookup-lock release and the store, so hits walked the wrong user data. Fixed (span
+  from the draw's own native registers); verify mode (every hit compared with the slow path) then
+  showed 0 mismatches in 278,528 hits.
+- 64% hit rate, but a hit cost ~17k bind-thread cycles, the same as the slow path (it still walks
+  the user data, copies the flatbuf and re-resolves every guest buffer).
+- ABBA (60 Hz CPU-vs-CPU, warm clean cache): on 54.57 FPS, p99 49.6 ms, 9.92 >50 ms/1000, bind
+  10.15 us/draw, 2000+ draws 37.97 FPS; off 57.87 FPS, p99 25.9 ms, 1.83/1000, 8.37 us/draw,
+  2000+ draws 48.15 FPS. Not kept.
+
+The baseline (off) legs are the current reference: with the warm cache and the diag fix, 2000+
+draw frames run 48.15 FPS at 6.60 us/draw bind, p99 41 ms; 1000-1999 draw frames 59.71 FPS,
+p99 17.26 ms.
+
+## VideoShared writers (ws-watch4, eboot base 0x54e0000)
+
+G4 ring pages 166,577 of 638,114 VideoShared faults. Outside the rings, three PCs at eboot RVA
+0x65d91db / 0x65d91e1 / 0x65d91e8 take 413,195 (one store loop), then RVA 0x5bf9abe 6,911,
+0x5bf9cc2 3,479, 0x5c070f2 3,344, 0x5c0ec82 2,116, and PCs at 0x809aca6c-0x809aca97 (a module
+outside the eboot) ~30k.

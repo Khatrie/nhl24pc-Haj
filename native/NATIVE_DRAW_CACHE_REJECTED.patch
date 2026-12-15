@@ -1,0 +1,1652 @@
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index fa112523e..facd39ee9 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -123,6 +123,11 @@ public:
+                                                              bool is_written,
+                                                              bool is_texel_buffer = false);
+ 
++    /// nhlport (native draw cache): the arena the SharedVectorBuffer was moved into, else null.
++    [[nodiscard]] const Buffer* SharedVectorArena() const noexcept {
++        return shared_vector_arena;
++    }
++
+     /// Attempts to obtain a buffer without modifying the cache contents.
+     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size,
+                                                                      ImageBufferTiming* timing,
+diff --git a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+index ba7e38741..486a923fc 100644
+--- a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+@@ -529,7 +529,15 @@ bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs
+     if (lookup_lock.owns_lock()) {
+         lookup_lock.unlock();
+     }
+-    return rasterizer.BindNativeDraw();
++    const bool bound = rasterizer.BindNativeDraw();
++    rasterizer.FinishNativeDraw(&info, bound);
++    return bound;
++}
++
++const GraphicsPipelineInfo* ForkPipelines::PrepareCached(const GraphicsKey& key,
++                                                         const AmdGpu::Regs& regs,
++                                                         const NativeDrawInputs& inputs) {
++    return rasterizer.LookupNativeDraw(key, regs, inputs);
+ }
+ 
+ void ForkPipelines::Record(const GraphicsPipelineInfo& info) {
+diff --git a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
+index 8937b06c3..d45ac4d2d 100644
+--- a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
++++ b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
+@@ -37,6 +37,8 @@ public:
+ 
+     const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key,
+                                             const AmdGpu::Regs& regs) override;
++    const GraphicsPipelineInfo* PrepareCached(const GraphicsKey& key, const AmdGpu::Regs& regs,
++                                              const NativeDrawInputs& inputs) override;
+     bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) override;
+     void Record(const GraphicsPipelineInfo& info) override;
+ 
+diff --git a/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp b/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
+index 5d06f2db7..28fba1d85 100644
+--- a/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
+@@ -640,11 +640,11 @@ void IrTranslator::SyncCommandBuffer() {
+     index.needs_bind = true;
+ }
+ 
+-bool IrTranslator::PreparePipeline() {
++bool IrTranslator::BuildGraphicsKey(GraphicsKey& key) {
+     if (!rc2_pipeline) {
+         return false;
+     }
+-    GraphicsKey key{};
++    key = GraphicsKey{};
+     key.pipeline = rc2_pipeline;
+     key.color_count = static_cast<u8>(pass.desc.color_count);
+     bool have_samples = false;
+@@ -665,6 +665,10 @@ bool IrTranslator::PreparePipeline() {
+         }
+     }
+     key.state_digest = native_regs.Digest();
++    return true;
++}
++
++bool IrTranslator::PreparePipeline(const GraphicsKey& key) {
+     pipeline_info = be.pipelines->GetGraphics(key, native_regs.Get());
+     return pipeline_info && pipeline_info->pipeline;
+ }
+@@ -679,9 +683,10 @@ bool IrTranslator::PrepareUserData() {
+         Stub(Op::Pipeline, "resource meta program with descriptor copies");
+         return false;
+     }
++    vertex_count = 0;
+     if (vertex_rec_valid) {
+-        const u32 count = BuildVertexTable(vertex_rec.data(), rc2_pipeline, vertex_sharps);
+-        native_regs.SetVertexTable(count ? reinterpret_cast<u64>(vertex_sharps.data()) : 0);
++        vertex_count = BuildVertexTable(vertex_rec.data(), rc2_pipeline, vertex_sharps);
++        native_regs.SetVertexTable(vertex_count ? reinterpret_cast<u64>(vertex_sharps.data()) : 0);
+     }
+     return true;
+ }
+@@ -728,8 +733,18 @@ void IrTranslator::Draw(const DrawRec& d, bool indexed) {
+ 
+     // 1. Everything that may touch the caches (and end rendering) first. Shader permutations
+     // depend on the user data, so it is built before the pipeline lookup.
+-    if (!PrepareUserData() || (indexed && !PrepareIndexBuffer()) || !PreparePipeline() ||
+-        !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
++    GraphicsKey key;
++    if (!PrepareUserData() || (indexed && !PrepareIndexBuffer()) || !BuildGraphicsKey(key)) {
++        ++stats.draws_skipped;
++        return;
++    }
++    pipeline_info = be.bindings->PrepareCached(
++        key, native_regs.Get(),
++        NativeDrawInputs{
++            indexed,
++            {reinterpret_cast<const u32*>(vertex_sharps.data()), size_t{4} * vertex_count}});
++    if (!pipeline_info &&
++        (!PreparePipeline(key) || !be.bindings->Prepare(*pipeline_info, native_regs.Get()))) {
+         ++stats.draws_skipped;
+         return;
+     }
+diff --git a/src/video_core/renderer_vulkan/native_ir/ir_translator.h b/src/video_core/renderer_vulkan/native_ir/ir_translator.h
+index 5166aae5c..e49abd17a 100644
+--- a/src/video_core/renderer_vulkan/native_ir/ir_translator.h
++++ b/src/video_core/renderer_vulkan/native_ir/ir_translator.h
+@@ -103,7 +103,8 @@ private:
+ 
+     // --- draws ------------------------------------------------------------------------------
+     void Draw(const DrawRec& d, bool indexed);
+-    bool PreparePipeline();
++    bool BuildGraphicsKey(GraphicsKey& key);
++    bool PreparePipeline(const GraphicsKey& key);
+     bool PrepareUserData();
+     bool PrepareIndexBuffer();
+     void SyncCommandBuffer();
+@@ -172,6 +173,7 @@ private:
+     std::array<u8, MaxVertexRecord> vertex_rec{};
+     bool vertex_rec_valid = false;
+     std::array<VertexSharp, MaxVertexAttributes> vertex_sharps{};
++    u32 vertex_count = 0;
+ 
+     // Index buffer (ops 32/33). Resolved again on every indexed draw (the cache uploads CPU
+     // writes on lookup), rebound only when the result changes.
+diff --git a/src/video_core/renderer_vulkan/native_ir/native_backend.h b/src/video_core/renderer_vulkan/native_ir/native_backend.h
+index 856216115..a31bed02b 100644
+--- a/src/video_core/renderer_vulkan/native_ir/native_backend.h
++++ b/src/video_core/renderer_vulkan/native_ir/native_backend.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <span>
+ #include <vector>
+ 
+ #include "common/types.h"
+@@ -165,10 +166,23 @@ struct BindRange {
+ constexpr u32 MaxBindRanges = 32;
+ using BindRanges = std::array<BindRange, MaxBindRanges>;
+ 
++/// What a draw reads besides the native registers, for a sink that remembers a draw's bindings.
++struct NativeDrawInputs {
++    bool indexed = false;
++    std::span<const u32> vertex_words; ///< the V# table the fetch shader reads
++};
++
+ /// Resolves and records the draw's descriptors and vertex inputs from the native registers.
+ class BindingSink {
+ public:
+     virtual ~BindingSink() = default;
++    /// Prepares the draw from what an earlier identical draw bound. Returns its pipeline, or
++    /// nullptr when the pipeline lookup and Prepare have to run. Same contract as Prepare when it
++    /// returns a pipeline.
++    virtual const GraphicsPipelineInfo* PrepareCached(const GraphicsKey&, const AmdGpu::Regs&,
++                                                      const NativeDrawInputs&) {
++        return nullptr;
++    }
+     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
+     /// must survive into the draw may be recorded here. False skips the draw.
+     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 9db67513f..420e7261f 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -151,6 +151,23 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+         native_bind_cache = NativeBindCache::Off;
+         break;
+     }
++    switch (Diag::ReadSwitch("NHLPORT_NATIVE_DRAW_CACHE", Diag::SwitchMode::On)) {
++    case Diag::SwitchMode::On:
++        native_draw_mode = NativeDrawMode::On;
++        break;
++    case Diag::SwitchMode::Ab:
++        native_draw_mode = NativeDrawMode::Ab;
++        break;
++    default:
++        native_draw_mode = NativeDrawMode::Off;
++        break;
++    }
++    if (const char* v = std::getenv("NHLPORT_NATIVE_DRAW_CACHE_VERIFY");
++        v && v[0] == '1' && native_draw_mode != NativeDrawMode::Off) {
++        native_draw_verify = true;
++        native_log_transits = true;
++        LOG_INFO(Render_Vulkan, "native draw cache: every hit is verified against the slow path");
++    }
+     // nhlport (CP60-10 step 1): resolve each graphics draw into a DrawPacket before binding,
+     // off unless NHLPORT_DRAW_PACKET=1 (or "ab" to follow the in-run A/B arm).
+     {
+@@ -931,6 +948,16 @@ void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGp
+     if (binding_native && tex_bind_entries.size() >= (1u << 15)) {
+         tex_bind_entries.clear();
+     }
++    native_capture.active = native_pending.valid && binding_native;
++    if (native_capture.active) {
++        native_capture.ok = true;
++        native_capture.generation = texture_cache.ImageSetGeneration();
++        native_capture.uncacheable = texture_cache.UncacheableLookups();
++        native_capture.buffers.clear();
++        native_capture.images.clear();
++        native_capture.dynamic_dwords.clear();
++        native_capture.vertex_bound.clear();
++    }
+     ResolveResources(pipeline, resource_packet, regs, binding_native);
+     native_packet.pipeline = pipeline;
+     native_packet.is_indexed = false;
+@@ -941,14 +968,827 @@ bool Rasterizer::BindNativeDraw() {
+     const bool bound = BindResources(native_packet.pipeline);
+     binding_native = false;
+     if (!bound) {
++        native_capture.active = false;
+         return false;
+     }
+     const bool defer = std::exchange(defer_binds, true);
++    const size_t vertex_first = bound_buffers.size();
+     BindVertexBuffers(native_packet);
+     defer_binds = defer;
++    if (native_capture.active) {
++        native_capture.vertex_bound.assign(bound_buffers.begin() + vertex_first,
++                                           bound_buffers.end());
++    }
+     return true;
+ }
+ 
++namespace {
++
++/// The flattened user data dwords a sharp is read from, -1 for dwords that are immediates.
++template <typename T>
++std::array<s32, 8> SharpDwords(const Shader::SharpFetch<T>& fetch, u32 count) {
++    using Summary = typename Shader::SharpFetch<T>::Summary;
++    std::array<s32, 8> out;
++    out.fill(-1);
++    if (fetch.summary == Summary::Invalid) {
++        return out;
++    }
++    for (u32 i = 0; i < count; ++i) {
++        if (fetch.summary == Summary::SingleLoad) {
++            out[i] = fetch.offsets[0] + i;
++        } else if ((fetch.load_mask >> i) & 1) {
++            out[i] = fetch.offsets[i];
++        }
++    }
++    return out;
++}
++
++struct WalkedInfo {
++    const std::vector<u32>& flattened_ud_buf;
++    VAddr pgm_base;
++};
++
++} // Anonymous namespace
++
++void Rasterizer::GatherNativeWords(const NativeDrawGroup& group, std::vector<u32>& words) {
++    words.clear();
++    for (const auto& stage : group.stages) {
++        auto& flat = native_flat[stage.slot];
++        if (native_walked[stage.slot] != stage.info) {
++            flat.resize(stage.flat_size);
++            std::memcpy(flat.data(), stage.user_data.data(), stage.user_data.size_bytes());
++            if (const auto walker = stage.info->srt_info.walker_func) {
++                walker(stage.user_data.data(), flat.data());
++            }
++            native_walked[stage.slot] = stage.info;
++        }
++        for (size_t k = 0; k < stage.positions.size(); ++k) {
++            words.push_back(flat[stage.positions[k]] & stage.masks[k]);
++        }
++    }
++}
++
++const NativeIr::GraphicsPipelineInfo* Rasterizer::LookupNativeDraw(
++    const NativeIr::GraphicsKey& key, const AmdGpu::Regs& regs,
++    const NativeIr::NativeDrawInputs& in) {
++    native_pending.valid = false;
++    if (!NativeDrawEnabled()) {
++        return nullptr;
++    }
++    auto& stats = native_draw_stats;
++    if (++stats.lookups % (1u << 20) == 0) {
++        ReportNativeDraw();
++    }
++    if (regs.clipper_control.user_clip_plane_enable != 0) {
++        ++stats.miss_other;
++        return nullptr;
++    }
++    const bool timing = Diag::Enabled();
++    const u64 tsc = timing ? Common::FencedRDTSC() : 0;
++
++    const Shader::PushData viewport = MakeUserData(regs);
++    auto& extra = native_extra;
++    extra.clear();
++    const auto put = [&extra](const void* data, size_t size) {
++        const auto* bytes = static_cast<const u8*>(data);
++        extra.insert(extra.end(), bytes, bytes + size);
++    };
++    const u8 indexed = in.indexed ? 1 : 0;
++    put(&indexed, sizeof(indexed));
++    put(&viewport.xoffset, 4 * sizeof(float));
++    put(&regs.ta_bc_base, sizeof(regs.ta_bc_base));
++    put(in.vertex_words.data(), in.vertex_words.size_bytes());
++    const u64 hash = NativeIr::GraphicsKeyHash{}(key) ^
++                     (XXH3_64bits(extra.data(), extra.size()) * 0x9e3779b97f4a7c15ull);
++
++    native_walked.fill(nullptr);
++    native_verify.valid = false;
++    native_transits.clear();
++    native_verify_buffers_mark = bound_buffers.size();
++    native_verify_images_mark = bound_images.size();
++    bool keyed = false;
++    bool grouped = false;
++    const auto bucket = native_draws.find(hash);
++    if (bucket != native_draws.end()) {
++        for (const auto& group_ptr : bucket->second) {
++            NativeDrawGroup& group = *group_ptr;
++            if (group.key != key || group.extra != extra) {
++                continue;
++            }
++            grouped = true;
++            GatherNativeWords(group, native_words);
++            const auto found =
++                group.entries.find(XXH3_64bits(native_words.data(), native_words.size() * 4));
++            if (found == group.entries.end() || found->second->words != native_words) {
++                continue;
++            }
++            keyed = true;
++            if (ApplyNativeDraw(group, *found->second)) {
++                const NativeIr::GraphicsPipelineInfo* info = found->second->info;
++                ++stats.hits;
++                if (timing) {
++                    stats.hit_tsc += Common::FencedRDTSC() - tsc;
++                    ++stats.hit_timed;
++                }
++                if (!native_draw_verify) {
++                    return info;
++                }
++                SnapshotNativeBinds(native_verify, info);
++                native_verify.entry = found->second.get();
++                bound_buffers.erase(bound_buffers.begin() + native_verify_buffers_mark,
++                                    bound_buffers.end());
++                bound_images.erase(bound_images.begin() + native_verify_images_mark,
++                                   bound_images.end());
++                native_transits.clear();
++                break;
++            }
++            --native_draw_count;
++            group.entries.erase(found);
++            break;
++        }
++    }
++    if (!keyed) {
++        ++stats.miss_new_key;
++        const auto [last_it, first] = native_last.try_emplace(key.pipeline);
++        auto& last = last_it->second;
++        NativeMissPart part = MissFirst;
++        if (!first) {
++            constexpr size_t ViewportEnd = 1 + 4 * sizeof(float);
++            const size_t border_end = ViewportEnd + sizeof(regs.ta_bc_base);
++            const auto differs = [&](size_t begin, size_t end) {
++                return last.extra.size() < end || extra.size() < end ||
++                       std::memcmp(last.extra.data() + begin, extra.data() + begin, end - begin) !=
++                           0;
++            };
++            if (last.key.state_digest != key.state_digest) {
++                part = MissDigest;
++            } else if (last.key != key) {
++                part = MissFormats;
++            } else if (differs(0, 1)) {
++                part = MissIndexed;
++            } else if (differs(1, ViewportEnd)) {
++                part = MissViewport;
++            } else if (differs(ViewportEnd, border_end)) {
++                part = MissBorderColor;
++            } else if (last.extra != extra) {
++                part = MissVertexWords;
++            } else {
++                part = grouped ? MissSharpWords : MissNotStored;
++            }
++        }
++        ++stats.miss_parts[part];
++        last.key = key;
++        last.extra = extra;
++    }
++    native_pending.valid = true;
++    native_pending.hash = hash;
++    native_pending.key = key;
++    native_pending.extra = extra;
++    native_pending.tsc = tsc;
++    native_pending.regs = &regs;
++    return nullptr;
++}
++
++bool Rasterizer::ApplyNativeDraw(const NativeDrawGroup& group, NativeDrawEntry& entry) {
++    auto& stats = native_draw_stats;
++    if (entry.image_generation != texture_cache.ImageSetGeneration()) {
++        ++stats.miss_image_stale;
++        return false;
++    }
++    if (entry.arena != buffer_cache.SharedVectorArena()) {
++        ++stats.miss_buffer_generation;
++        return false;
++    }
++    bool dirty = false;
++    for (const auto& slot : entry.images) {
++        if (!slot.image_id) {
++            continue;
++        }
++        auto& image = texture_cache.GetImage(slot.image_id);
++        const bool redirected = slot.requested != slot.image_id;
++        const auto depth_id = texture_cache.GetAssociatedDepth(
++            redirected ? texture_cache.GetImage(slot.requested) : image);
++        if (image.image_uid != slot.image_uid || image.backing != slot.backing ||
++            (image.backing->num_samples > 1) != (image.info.num_samples > 1) ||
++            (redirected ? depth_id != slot.image_id : bool(depth_id)) ||
++            image.binding.needs_rebind) {
++            ++stats.miss_image_stale;
++            return false;
++        }
++        dirty |= True(image.flags & VideoCore::ImageFlagBits::CpuDirty);
++    }
++    stats.dirty_image_hits += dirty;
++
++    set_write_index = 0;
++    set_writes.assign(entry.writes.begin(), entry.writes.end());
++    buffer_infos.assign(entry.buffer_infos.begin(), entry.buffer_infos.end());
++    image_infos.assign(entry.image_infos.begin(), entry.image_infos.end());
++    push_data = entry.push_data;
++
++    buffer_cache.BeginStreamBatch();
++    for (const auto& buffer : entry.buffers) {
++        if (!buffer.fresh) {
++            if (buffer.tracked) {
++                needs_barrier |= runtime.IsBufferAccessed(buffer.bound.buffer, buffer.bound.offset,
++                                                          buffer.bound.size, buffer.is_written);
++                bound_buffers.push_back(buffer.bound);
++            }
++            continue;
++        }
++        const Shader::Info* stage = nullptr;
++        for (const auto& candidate : group.stages) {
++            if (candidate.slot == buffer.stage_slot) {
++                stage = candidate.info;
++                break;
++            }
++        }
++        const auto& desc = stage->buffers[buffer.desc_index];
++        if (desc.IsSpecial()) {
++            const u64 alignment = instance.StorageMinAlignment();
++            auto& info = buffer_infos[buffer.info_index];
++            switch (desc.buffer_type) {
++            case Shader::BufferType::GdsBuffer: {
++                const auto* gds_buf = buffer_cache.GetGdsBuffer();
++                info = vk::DescriptorBufferInfo{gds_buf->Handle(), 0, gds_buf->SizeBytes()};
++                needs_barrier |=
++                    runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
++                bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(),
++                                           vk::AccessFlagBits2::eShaderRead |
++                                               (desc.is_written ? vk::AccessFlagBits2::eShaderWrite
++                                                                : vk::AccessFlagBits2::eNone));
++                break;
++            }
++            case Shader::BufferType::Flatbuf: {
++                auto& vk_buffer = buffer_cache.GetStreamBuffer();
++                const auto& flat = native_flat[buffer.stage_slot];
++                const u32 ubo_size = flat.size() * sizeof(u32);
++                const u64 offset = vk_buffer.Copy(flat.data(), ubo_size, alignment);
++                info = vk::DescriptorBufferInfo{vk_buffer.Handle(), offset, ubo_size};
++                break;
++            }
++            case Shader::BufferType::BdaPagetable: {
++                const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
++                info = vk::DescriptorBufferInfo{bda_buffer->Handle(), 0, bda_buffer->SizeBytes()};
++                break;
++            }
++            default: {
++                const auto* fault_buffer = buffer_cache.GetFaultBuffer();
++                info =
++                    vk::DescriptorBufferInfo{fault_buffer->Handle(), 0, fault_buffer->SizeBytes()};
++                break;
++            }
++            }
++            continue;
++        }
++        const WalkedInfo walked{native_flat[buffer.stage_slot], stage->pgm_base};
++        const auto vsharp = desc.GetSharp(walked);
++        Diag::BufferStepTimer steps;
++        buffer_infos[buffer.info_index] =
++            BindGuestBuffer(*stage, desc, vsharp, buffer.binding_buffer, push_data, steps);
++    }
++    buffer_cache.EndStreamBatch();
++
++    for (const auto& slot : entry.images) {
++        if (!slot.image_id) {
++            continue;
++        }
++        auto& image = texture_cache.GetImage(slot.image_id);
++        image.binding.is_bound = 1u;
++        bound_images.emplace_back(slot.image_id);
++        texture_cache.RebindTexture(slot.image_id);
++        TransitBoundImage(image, false, slot.range);
++        image_infos[slot.info_index].imageLayout = image.backing->state.layout;
++    }
++
++    if (entry.vertex_fresh) {
++        const bool defer = std::exchange(defer_binds, true);
++        BindVertexBuffers(entry.attributes, entry.bindings, entry.guest_buffers);
++        defer_binds = defer;
++    } else {
++        pending_binds = entry.vertex_binds;
++        for (const auto& buffer : entry.vertex_bound) {
++            needs_barrier |= runtime.IsBufferAccessed(buffer.buffer, buffer.offset, buffer.size);
++            bound_buffers.push_back(buffer);
++        }
++    }
++
++    for (size_t i = 0; i < set_writes.size(); ++i) {
++        auto& write = set_writes[i];
++        if (write.descriptorType == vk::DescriptorType::eStorageBuffer) {
++            write.pBufferInfo = buffer_infos.data() + entry.write_infos[i];
++        } else {
++            write.pImageInfo = image_infos.data() + entry.write_infos[i];
++        }
++    }
++    return true;
++}
++
++void Rasterizer::FinishNativeDraw(const NativeIr::GraphicsPipelineInfo* info, bool bound) {
++    const bool active = std::exchange(native_capture.active, false);
++    if (!native_pending.valid) {
++        return;
++    }
++    native_pending.valid = false;
++    auto& stats = native_draw_stats;
++    if (native_verify.valid) {
++        if (bound) {
++            CompareNativeBinds(info);
++        } else {
++            LOG_WARNING(Render_Vulkan,
++                        "native draw cache verify: the slow path skipped a draw the cache replayed "
++                        "(RC2 pipeline {:#x})",
++                        native_pending.key.pipeline);
++        }
++        native_verify.valid = false;
++    }
++    if (native_pending.tsc != 0) {
++        stats.miss_tsc += Common::FencedRDTSC() - native_pending.tsc;
++        ++stats.miss_timed;
++    }
++    if (!bound || !active) {
++        return;
++    }
++    const auto skip = [&stats](NativeDrawSkip reason) {
++        ++stats.skipped[static_cast<size_t>(reason)];
++    };
++    if (!native_capture.ok) {
++        skip(native_capture.skip);
++        return;
++    }
++    if (texture_cache.ImageSetGeneration() != native_capture.generation ||
++        texture_cache.UncacheableLookups() != native_capture.uncacheable) {
++        skip(NativeDrawSkip::Changed);
++        return;
++    }
++    const auto* pipeline = static_cast<const GraphicsPipeline*>(info->backend);
++
++    NativeDrawGroup layout;
++    layout.key = native_pending.key;
++    layout.extra = native_pending.extra;
++    u8 slot = 0;
++    for (const auto* stage : pipeline->GetStages()) {
++        const u8 stage_slot = slot++;
++        if (!stage) {
++            continue;
++        }
++        if (stage->hw_stage != Shader::HwStage::Vertex &&
++            stage->hw_stage != Shader::HwStage::Fragment) {
++            skip(NativeDrawSkip::Stage);
++            return;
++        }
++        // The shader info's own user_data span is rewritten by any lookup, legacy draws included,
++        // once the lookup lock is released; the draw's registers are the native ones.
++        const std::span<const u32> user_data =
++            AmdGpu::GetParams(
++                *native_pending.regs->ProgramForStage(static_cast<u32>(stage->hw_stage)))
++                .user_data;
++        if (user_data.empty() || user_data.size() > stage->srt_info.flattened_bufsize_dw ||
++            stage->flattened_ud_buf.size() != stage->srt_info.flattened_bufsize_dw) {
++            skip(NativeDrawSkip::Stage);
++            return;
++        }
++        enum : u8 { Fixed = 1, DynamicLow = 2, DynamicHigh = 4 };
++        std::vector<u8> role(stage->srt_info.flattened_bufsize_dw);
++        bool in_range = true;
++        const auto mark = [&](s32 dword, u8 bits) {
++            if (dword < 0) {
++                return;
++            }
++            if (dword >= static_cast<s32>(role.size())) {
++                in_range = false;
++                return;
++            }
++            role[dword] |= bits;
++        };
++        for (u32 i = 0; i < stage->buffers.size(); ++i) {
++            const auto& desc = stage->buffers[i];
++            if (desc.IsSpecial()) {
++                continue;
++            }
++            const auto dwords = SharpDwords(desc.sharp_fetch, 4);
++            const bool dynamic = std::ranges::any_of(
++                native_capture.dynamic_dwords, [&](const std::pair<u8, u32>& d) {
++                    return d.first == stage_slot && d.second == i;
++                });
++            stats.dynamic_buffers += dynamic;
++            mark(dwords[0], dynamic ? DynamicLow : Fixed);
++            mark(dwords[1], dynamic ? DynamicHigh : Fixed);
++            mark(dwords[2], Fixed);
++            mark(dwords[3], Fixed);
++        }
++        for (const auto& desc : stage->images) {
++            const u32 count = desc.is_r128 ? 4 : 8;
++            const auto dwords = SharpDwords(desc.sharp_fetch, count);
++            for (u32 i = 0; i < count; ++i) {
++                mark(dwords[i], Fixed);
++            }
++        }
++        for (const auto& desc : stage->samplers) {
++            const auto dwords = SharpDwords(desc.sharp_fetch, 4);
++            for (u32 i = 0; i < 4; ++i) {
++                mark(dwords[i], Fixed);
++            }
++            if (desc.post_op == Shader::SharpFetchPostOp::DisableAnisoIfSingleLod) {
++                mark(desc.post_op_tsharp_dw3_off, Fixed);
++            }
++        }
++        if (!in_range) {
++            skip(NativeDrawSkip::Other);
++            return;
++        }
++        NativeDrawStage& out = layout.stages.emplace_back();
++        out.slot = stage_slot;
++        out.info = stage;
++        out.user_data = user_data;
++        out.flat_size = stage->srt_info.flattened_bufsize_dw;
++        for (u32 pos = 0; pos < role.size(); ++pos) {
++            if (role[pos] == 0) {
++                continue;
++            }
++            if ((role[pos] & Fixed) && (role[pos] & (DynamicLow | DynamicHigh))) {
++                skip(NativeDrawSkip::Other);
++                return;
++            }
++            out.positions.push_back(static_cast<u16>(pos));
++            out.masks.push_back((role[pos] & Fixed)        ? ~0u
++                                : (role[pos] & DynamicLow) ? 0u
++                                                           : 0xffff0000u);
++        }
++    }
++
++    native_walked.fill(nullptr);
++    GatherNativeWords(layout, native_words);
++    for (const auto& stage : layout.stages) {
++        const auto& flat = native_flat[stage.slot];
++        for (const u16 pos : stage.positions) {
++            if (flat[pos] != stage.info->flattened_ud_buf[pos]) {
++                skip(NativeDrawSkip::Other);
++                return;
++            }
++        }
++        const bool has_flatbuf = std::ranges::any_of(stage.info->buffers, [](const auto& desc) {
++            return desc.buffer_type == Shader::BufferType::Flatbuf;
++        });
++        if (has_flatbuf && flat != stage.info->flattened_ud_buf) {
++            skip(NativeDrawSkip::Other);
++            return;
++        }
++    }
++
++    if (native_draw_count >= NativeDrawEntryLimit) {
++        native_draws.clear();
++        native_draw_count = 0;
++    }
++    auto& groups = native_draws[native_pending.hash];
++    NativeDrawGroup* group = nullptr;
++    for (auto& candidate : groups) {
++        if (candidate->key == layout.key && candidate->extra == layout.extra &&
++            candidate->stages == layout.stages) {
++            group = candidate.get();
++            break;
++        }
++    }
++    if (!group) {
++        group = groups.emplace_back(std::make_unique<NativeDrawGroup>(std::move(layout))).get();
++    }
++
++    auto entry = std::make_unique<NativeDrawEntry>();
++    entry->info = info;
++    entry->pipeline = pipeline;
++    entry->words = native_words;
++    entry->image_generation = native_capture.generation;
++    entry->arena = buffer_cache.SharedVectorArena();
++    entry->writes.assign(set_writes.begin(), set_writes.end());
++    entry->write_infos.reserve(set_writes.size());
++    for (const auto& write : set_writes) {
++        entry->write_infos.push_back(
++            static_cast<u32>(write.descriptorType == vk::DescriptorType::eStorageBuffer
++                                 ? write.pBufferInfo - buffer_infos.data()
++                                 : write.pImageInfo - image_infos.data()));
++    }
++    entry->buffer_infos.assign(buffer_infos.begin(), buffer_infos.end());
++    entry->image_infos.assign(image_infos.begin(), image_infos.end());
++    entry->push_data = push_data;
++    for (const auto& buffer : native_capture.buffers) {
++        ++stats.stored_special[static_cast<size_t>(buffer.special)];
++    }
++    entry->buffers = native_capture.buffers;
++    entry->images = native_capture.images;
++    entry->attributes = native_packet.attributes;
++    entry->bindings = native_packet.bindings;
++    entry->guest_buffers = native_packet.guest_buffers;
++    entry->vertex_binds = pending_binds;
++    entry->vertex_bound = native_capture.vertex_bound;
++    entry->vertex_fresh = std::ranges::any_of(entry->vertex_bound, [this](const BoundBuffer& b) {
++        return b.buffer != buffer_cache.SharedVectorArena();
++    });
++    const u64 words_hash = XXH3_64bits(entry->words.data(), entry->words.size() * 4);
++    native_draw_count += group->entries.insert_or_assign(words_hash, std::move(entry)).second;
++    ++stats.stored;
++}
++
++namespace {
++
++template <typename Handle>
++u64 RawHandle(Handle handle) {
++    return reinterpret_cast<u64>(static_cast<typename Handle::CType>(handle));
++}
++
++const char* BufferTypeName(Shader::BufferType type) {
++    switch (type) {
++    case Shader::BufferType::Guest:
++        return "guest";
++    case Shader::BufferType::Flatbuf:
++        return "flatbuf";
++    case Shader::BufferType::BdaPagetable:
++        return "bda";
++    case Shader::BufferType::FaultBuffer:
++        return "fault";
++    case Shader::BufferType::GdsBuffer:
++        return "gds";
++    case Shader::BufferType::SharedMemory:
++        return "shared";
++    default:
++        return "clip";
++    }
++}
++
++constexpr std::array<const char*, 17> VerifyFieldNames{
++    "pipeline",      "pipeline layout", "push data",    "write count",    "write layout",
++    "buffer handle", "buffer offset",   "buffer range", "buffer bytes",   "image view",
++    "image layout",  "image sampler",   "vertex input", "vertex buffers", "bound buffers",
++    "bound images",  "transitions",
++};
++
++} // Anonymous namespace
++
++void Rasterizer::SnapshotNativeBinds(NativeVerifySnapshot& out,
++                                     const NativeIr::GraphicsPipelineInfo* info) {
++    buffer_cache.DrainGuestCopies();
++    auto& stream = buffer_cache.GetStreamBuffer();
++    const auto read = [&stream](vk::Buffer buffer, u64 offset, u64 size) {
++        NativeVerifyBind bind{buffer, offset, size, {}};
++        if (buffer == stream.Handle() && size != VK_WHOLE_SIZE &&
++            offset + size <= stream.mapped_data.size()) {
++            bind.bytes.assign(stream.mapped_data.begin() + offset,
++                              stream.mapped_data.begin() + offset + size);
++        }
++        return bind;
++    };
++    out.valid = true;
++    out.info = info;
++    out.entry = nullptr;
++    out.push_data = push_data;
++    out.writes.assign(set_writes.begin(), set_writes.end());
++    out.write_infos.clear();
++    for (const auto& write : set_writes) {
++        out.write_infos.push_back(
++            static_cast<u32>(write.descriptorType == vk::DescriptorType::eStorageBuffer
++                                 ? write.pBufferInfo - buffer_infos.data()
++                                 : write.pImageInfo - image_infos.data()));
++    }
++    out.buffers.clear();
++    for (const auto& buffer : buffer_infos) {
++        out.buffers.push_back(read(buffer.buffer, buffer.offset, buffer.range));
++    }
++    out.images.assign(image_infos.begin(), image_infos.end());
++    out.pending = pending_binds;
++    out.vertex_buffers.clear();
++    for (size_t i = 0; i < pending_binds.buffers.size(); ++i) {
++        out.vertex_buffers.push_back(
++            read(pending_binds.buffers[i], pending_binds.offsets[i], pending_binds.sizes[i]));
++    }
++    out.bound_buffers.clear();
++    for (size_t i = native_verify_buffers_mark; i < bound_buffers.size(); ++i) {
++        const auto& bound = bound_buffers[i];
++        const bool is_stream = bound.buffer == &stream;
++        out.bound_buffers.push_back({reinterpret_cast<u64>(bound.buffer),
++                                     is_stream ? 0 : bound.offset, bound.size,
++                                     static_cast<u64>(VkAccessFlags2(bound.src_access))});
++    }
++    std::ranges::sort(out.bound_buffers);
++    out.bound_images.clear();
++    for (size_t i = native_verify_images_mark; i < bound_images.size(); ++i) {
++        out.bound_images.push_back(bound_images[i].index);
++    }
++    std::ranges::sort(out.bound_images);
++    out.transits = native_transits;
++    std::ranges::sort(out.transits);
++}
++
++void Rasterizer::CompareNativeBinds(const NativeIr::GraphicsPipelineInfo* slow_info) {
++    SnapshotNativeBinds(native_verify_slow, slow_info);
++    const auto& hit = native_verify;
++    const auto& slow = native_verify_slow;
++    const u64 rc2 = native_pending.key.pipeline;
++    bool any = false;
++    const auto fail = [&](NativeVerifyField field, const std::string& detail) {
++        any = true;
++        ++native_verify_mismatches[field];
++        if (native_verify_logged < 20) {
++            ++native_verify_logged;
++            LOG_WARNING(Render_Vulkan,
++                        "native draw cache verify #{}: {} differs, RC2 pipeline {:#x}: {}",
++                        native_verify_logged, VerifyFieldNames[field], rc2, detail);
++        }
++    };
++    const auto buffer_kind = [&hit](u32 info_index) -> std::string {
++        for (const auto& buffer : hit.entry->buffers) {
++            if (buffer.info_index == info_index) {
++                const char* kind = buffer.special != Shader::BufferType::Guest
++                                       ? BufferTypeName(buffer.special)
++                                   : buffer.dynamic ? "dynamic"
++                                   : buffer.tracked ? "owned"
++                                                    : "guest";
++                return fmt::format("stage {} buffer {} kind {}", buffer.stage_slot,
++                                   buffer.desc_index, kind);
++            }
++        }
++        return "static buffer";
++    };
++
++    if (hit.info->pipeline != slow.info->pipeline) {
++        fail(VerifyPipeline, fmt::format("{:#x} vs {:#x}", RawHandle(hit.info->pipeline),
++                                         RawHandle(slow.info->pipeline)));
++    }
++    if (hit.info->layout != slow.info->layout) {
++        fail(VerifyLayout, fmt::format("{:#x} vs {:#x}", RawHandle(hit.info->layout),
++                                       RawHandle(slow.info->layout)));
++    }
++    for (const auto [name, a, b] :
++         {std::tuple{"xoffset", hit.push_data.xoffset, slow.push_data.xoffset},
++          std::tuple{"yoffset", hit.push_data.yoffset, slow.push_data.yoffset},
++          std::tuple{"xscale", hit.push_data.xscale, slow.push_data.xscale},
++          std::tuple{"yscale", hit.push_data.yscale, slow.push_data.yscale}}) {
++        if (std::memcmp(&a, &b, sizeof(a)) != 0) {
++            fail(VerifyPushData, fmt::format("{} {} vs {}", name, a, b));
++        }
++    }
++    for (size_t i = 0; i < hit.push_data.buf_offsets.size(); ++i) {
++        if (hit.push_data.buf_offsets[i] != slow.push_data.buf_offsets[i]) {
++            fail(VerifyPushData,
++                 fmt::format("buffer offset {} {} vs {}", i, hit.push_data.buf_offsets[i],
++                             slow.push_data.buf_offsets[i]));
++        }
++    }
++    if (hit.writes.size() != slow.writes.size()) {
++        fail(VerifyWriteCount, fmt::format("{} vs {}", hit.writes.size(), slow.writes.size()));
++    }
++    for (size_t i = 0; i < std::min(hit.writes.size(), slow.writes.size()); ++i) {
++        const auto& a = hit.writes[i];
++        const auto& b = slow.writes[i];
++        if (a.dstBinding != b.dstBinding || a.descriptorType != b.descriptorType ||
++            a.descriptorCount != b.descriptorCount) {
++            fail(VerifyWriteLayout,
++                 fmt::format("write {}: binding {} type {} count {} vs binding {} type {} count {}",
++                             i, a.dstBinding, vk::to_string(a.descriptorType), a.descriptorCount,
++                             b.dstBinding, vk::to_string(b.descriptorType), b.descriptorCount));
++            continue;
++        }
++        const u32 ai = hit.write_infos[i];
++        const u32 bi = slow.write_infos[i];
++        if (a.descriptorType == vk::DescriptorType::eStorageBuffer) {
++            const auto& x = hit.buffers[ai];
++            const auto& y = slow.buffers[bi];
++            const std::string where = fmt::format("binding {} {}", a.dstBinding, buffer_kind(ai));
++            if (x.buffer != y.buffer) {
++                fail(VerifyBufferHandle, fmt::format("{}: {:#x} vs {:#x}", where,
++                                                     RawHandle(x.buffer), RawHandle(y.buffer)));
++            } else if (x.range != y.range) {
++                fail(VerifyBufferRange, fmt::format("{}: {} vs {}", where, x.range, y.range));
++            } else if (!x.bytes.empty() || !y.bytes.empty()) {
++                if (x.bytes != y.bytes) {
++                    size_t first = 0;
++                    while (first < std::min(x.bytes.size(), y.bytes.size()) &&
++                           x.bytes[first] == y.bytes[first]) {
++                        ++first;
++                    }
++                    fail(VerifyBufferBytes, fmt::format("{}: {} bytes, first difference at byte {}",
++                                                        where, x.bytes.size(), first));
++                }
++            } else if (x.offset != y.offset) {
++                fail(VerifyBufferOffset,
++                     fmt::format("{}: {:#x} vs {:#x}", where, x.offset, y.offset));
++            }
++        } else {
++            const auto& x = hit.images[ai];
++            const auto& y = slow.images[bi];
++            const std::string where = fmt::format("binding {} image info {}", a.dstBinding, ai);
++            if (x.imageView != y.imageView) {
++                fail(VerifyImageView, fmt::format("{}: {:#x} vs {:#x}", where,
++                                                  RawHandle(x.imageView), RawHandle(y.imageView)));
++            }
++            if (x.imageLayout != y.imageLayout) {
++                fail(VerifyImageLayout,
++                     fmt::format("{}: {} vs {}", where, vk::to_string(x.imageLayout),
++                                 vk::to_string(y.imageLayout)));
++            }
++            if (x.sampler != y.sampler) {
++                fail(VerifyImageSampler, fmt::format("{}: {:#x} vs {:#x}", where,
++                                                     RawHandle(x.sampler), RawHandle(y.sampler)));
++            }
++        }
++    }
++
++    const auto& pa = hit.pending;
++    const auto& pb = slow.pending;
++    bool same_input = pa.vertex_input == pb.vertex_input &&
++                      pa.bindings.size() == pb.bindings.size() &&
++                      pa.attributes.size() == pb.attributes.size();
++    for (size_t i = 0; same_input && i < pa.bindings.size(); ++i) {
++        same_input = pa.bindings[i].binding == pb.bindings[i].binding &&
++                     pa.bindings[i].stride == pb.bindings[i].stride &&
++                     pa.bindings[i].inputRate == pb.bindings[i].inputRate &&
++                     pa.bindings[i].divisor == pb.bindings[i].divisor;
++    }
++    for (size_t i = 0; same_input && i < pa.attributes.size(); ++i) {
++        same_input = pa.attributes[i].location == pb.attributes[i].location &&
++                     pa.attributes[i].binding == pb.attributes[i].binding &&
++                     pa.attributes[i].format == pb.attributes[i].format &&
++                     pa.attributes[i].offset == pb.attributes[i].offset;
++    }
++    if (!same_input) {
++        fail(VerifyVertexInput,
++             fmt::format("input {} vs {}, bindings {} vs {}, attributes {} vs {}", pa.vertex_input,
++                         pb.vertex_input, pa.bindings.size(), pb.bindings.size(),
++                         pa.attributes.size(), pb.attributes.size()));
++    }
++    bool same_buffers = pa.vertex_buffers == pb.vertex_buffers &&
++                        pa.vertex_buffers2 == pb.vertex_buffers2 &&
++                        pa.buffers.size() == pb.buffers.size();
++    std::string vertex_detail = "flags or count";
++    for (size_t i = 0; same_buffers && i < pa.buffers.size(); ++i) {
++        const auto& x = hit.vertex_buffers[i];
++        const auto& y = slow.vertex_buffers[i];
++        const bool bytes = !x.bytes.empty() || !y.bytes.empty();
++        if (pa.buffers[i] != pb.buffers[i] || pa.sizes[i] != pb.sizes[i] ||
++            pa.strides[i] != pb.strides[i] || (bytes ? x.bytes != y.bytes : x.offset != y.offset)) {
++            same_buffers = false;
++            vertex_detail = fmt::format(
++                "buffer {}: handle {:#x} vs {:#x}, offset {:#x} vs {:#x}, size {} vs {}, stride {} "
++                "vs {}, bytes {}",
++                i, RawHandle(pa.buffers[i]), RawHandle(pb.buffers[i]), x.offset, y.offset,
++                pa.sizes[i], pb.sizes[i], pa.strides[i], pb.strides[i],
++                bytes ? (x.bytes == y.bytes ? "equal" : "differ") : "not copied");
++        }
++    }
++    if (!same_buffers) {
++        fail(VerifyVertexBuffers, vertex_detail);
++    }
++    if (hit.bound_buffers != slow.bound_buffers) {
++        fail(VerifyBoundBuffers,
++             fmt::format("{} entries vs {}", hit.bound_buffers.size(), slow.bound_buffers.size()));
++    }
++    if (hit.bound_images != slow.bound_images) {
++        fail(VerifyBoundImages,
++             fmt::format("{} entries vs {}", hit.bound_images.size(), slow.bound_images.size()));
++    }
++    if (hit.transits != slow.transits) {
++        fail(VerifyTransits,
++             fmt::format("{} requests vs {}", hit.transits.size(), slow.transits.size()));
++    }
++    ++native_verified;
++    if (native_verified % (1u << 14) == 0) {
++        std::string line;
++        for (size_t i = 0; i < VerifyFieldCount; ++i) {
++            line += fmt::format(" {} {}", VerifyFieldNames[i], native_verify_mismatches[i]);
++        }
++        LOG_INFO(Render_Vulkan, "native draw cache verify: {} hits compared, mismatches:{}",
++                 native_verified, line);
++    }
++    (void)any;
++}
++
++void Rasterizer::ReportNativeDraw() {
++    const auto& s = native_draw_stats;
++    LOG_INFO(
++        Render_Vulkan,
++        "native draw cache: {} lookups, {} hits ({:.1f}%), misses: new key {}, image stale {}, "
++        "buffer generation {}, other {}; hits with CPU-dirty images {}; stored {}, entries {}, "
++        "dynamic buffers {}; not stored: special {}, storage image {}, changed {}, stage {}, "
++        "other {}; bind-thread cycles per draw: hit {}, miss {}",
++        s.lookups, s.hits, 100.0 * static_cast<double>(s.hits) / static_cast<double>(s.lookups),
++        s.miss_new_key, s.miss_image_stale, s.miss_buffer_generation, s.miss_other,
++        s.dirty_image_hits, s.stored, native_draw_count, s.dynamic_buffers, s.skipped[0],
++        s.skipped[1], s.skipped[2], s.skipped[3], s.skipped[4],
++        s.hit_timed ? s.hit_tsc / s.hit_timed : 0, s.miss_timed ? s.miss_tsc / s.miss_timed : 0);
++    LOG_INFO(Render_Vulkan,
++             "native draw cache, special buffers [guest flatbuf bda fault gds shared clip]: stored "
++             "{} {} {} {} {} {} {}; not stored {} {} {} {} {} {} {}",
++             s.stored_special[0], s.stored_special[1], s.stored_special[2], s.stored_special[3],
++             s.stored_special[4], s.stored_special[5], s.stored_special[6], s.skipped_special[0],
++             s.skipped_special[1], s.skipped_special[2], s.skipped_special[3], s.skipped_special[4],
++             s.skipped_special[5], s.skipped_special[6]);
++    LOG_INFO(Render_Vulkan,
++             "native draw cache, new key vs the previous miss of the same RC2 pipeline: first {}, "
++             "digest {}, formats {}, indexed {}, viewport {}, border color {}, vertex words {}, "
++             "sharp words {}, same key but not stored {}",
++             s.miss_parts[MissFirst], s.miss_parts[MissDigest], s.miss_parts[MissFormats],
++             s.miss_parts[MissIndexed], s.miss_parts[MissViewport], s.miss_parts[MissBorderColor],
++             s.miss_parts[MissVertexWords], s.miss_parts[MissSharpWords],
++             s.miss_parts[MissNotStored]);
++}
++
+ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot) {
+     auto execute = [this, list = std::move(snapshot),
+                     seed = NativeIr::CaptureSeed(liverpool->regs)] {
+@@ -2146,9 +2986,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+         }
+         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+                           stage->samplers.size());
++        native_capture.stage_slot = static_cast<u8>(stage_index - 1);
+         BindBuffers(*stage, sharps, binding, push_data);
+         BindTextures(*stage, sharps, binding);
+         uses_dma |= stage->uses_dma;
++        if (native_capture.active && (stage->uses_dma || !stage->fmasks.empty())) {
++            SkipNativeCapture(NativeDrawSkip::Other);
++        }
+     }
+     buffer_cache.EndStreamBatch();
+ 
+@@ -2160,10 +3004,13 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
+ }
+ 
+ void Rasterizer::BindVertexBuffers(const DrawPacket& packet) {
+-    const auto& attributes = packet.attributes;
+-    const auto& bindings = packet.bindings;
+-    const auto& guest_buffers = packet.guest_buffers;
++    BindVertexBuffers(packet.attributes, packet.bindings, packet.guest_buffers);
++}
+ 
++void Rasterizer::BindVertexBuffers(
++    const VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
++    const VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
++    const VertexInputs<AmdGpu::Buffer>& guest_buffers) {
+     if (instance.IsVertexInputDynamicState()) {
+         // Update current vertex inputs (recorded in the draw tail).
+         pending_binds.vertex_input = true;
+@@ -2896,6 +3743,68 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+     return true;
+ }
+ 
++vk::DescriptorBufferInfo Rasterizer::BindGuestBuffer(
++    const Shader::Info& stage, const Shader::BufferResource& desc, const AmdGpu::Buffer& vsharp,
++    u32 binding_buffer, Shader::PushData& push_data, Diag::BufferStepTimer& steps) {
++    const u64 alignment = instance.StorageMinAlignment();
++    const auto src_access =
++        vk::AccessFlagBits2::eShaderRead |
++        (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
++    if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
++        guest_bind = GuestBind::Null;
++        return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
++    }
++    const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
++    if (size != vsharp.GetSize()) {
++        LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}", vsharp.GetSize(), size,
++                  stage.pgm_hash);
++    }
++    steps.Lap(Diag::BufferStep::Sharp);
++    TraceLargeBind(vsharp.base_address, size, desc.is_written);
++    if (!desc.is_written && Core::NativeRc2::RingBacked(vsharp.base_address, size)) {
++        // Stage 2: RC2 constants live in upload pages the CPU fills before the list
++        // runs and reuses only 3 frames later. Copy the bound range into the stream
++        // ring so the page is never tracked, protected or cached.
++        auto& vk_buffer = buffer_cache.GetStreamBuffer();
++        const u64 offset = vk_buffer.Copy(vsharp.base_address, size, alignment);
++        push_data.AddOffset(binding_buffer, 0);
++        NoteRingCopy(size);
++        steps.Lap(Diag::BufferStep::ObtainStream);
++        Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
++        guest_bind = GuestBind::Ring;
++        return {vk_buffer.Handle(), offset, size};
++    }
++    const auto [buffer, offset] =
++        buffer_cache.ObtainBuffer(vsharp.base_address, size, desc.is_written, desc.is_formatted);
++    if (buffer == &buffer_cache.GetStreamBuffer()) {
++        steps.Lap(Diag::BufferStep::ObtainStream);
++        Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
++    } else {
++        steps.Lap(Diag::BufferStep::ObtainCached);
++        Diag::CountProfile(Diag::C::draw_profile.cached_buffers, 1);
++    }
++    const u64 offset_aligned = Common::AlignDown(offset, alignment);
++    const u64 adjust = offset - offset_aligned;
++    if (adjust % 4 != 0) {
++        LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
++                    stage.pgm_hash);
++    }
++    push_data.AddOffset(binding_buffer, adjust);
++    bound_buffers.emplace_back(buffer, offset, size, src_access);
++    if (desc.is_written) {
++        Diag::CountProfile(Diag::C::draw_profile.written_buffers, 1);
++        // Raw storage-buffer writes can also make an aliased cached image stale.
++        VideoCore::Perf::inval_source = "shader-buffer";
++        texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
++    }
++    steps.Lap(Diag::BufferStep::GpuInvalidate);
++    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
++    steps.Lap(Diag::BufferStep::AccessCheck);
++    guest_bind = buffer == buffer_cache.SharedVectorArena() && !desc.is_written ? GuestBind::Owned
++                                                                                : GuestBind::Cached;
++    return {buffer->Handle(), offset_aligned, size + adjust};
++}
++
+ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sharps,
+                              Shader::Backend::Bindings& binding, Shader::PushData& push_data) {
+     const Diag::BindPhaseTimer timer{Diag::BindPhase::Buffers};
+@@ -2907,6 +3816,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
+             vk::AccessFlagBits2::eShaderRead |
+             (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
+         if (desc.IsSpecial()) {
++            if (native_capture.active && (desc.buffer_type == Shader::BufferType::SharedMemory ||
++                                          (desc.buffer_type == Shader::BufferType::ClipPlanes &&
++                                           bind_res->clip_planes_enabled))) {
++                SkipNativeCapture(NativeDrawSkip::Special);
++            }
+             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
+                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
+                 buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
+@@ -2948,60 +3862,42 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
+                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
+             }
+             steps.Lap(Diag::BufferStep::Special);
++            if (native_capture.active && native_capture.ok &&
++                desc.buffer_type != Shader::BufferType::ClipPlanes) {
++                native_capture.buffers.push_back(NativeDrawBuffer{
++                    .fresh = true,
++                    .is_written = desc.is_written,
++                    .stage_slot = native_capture.stage_slot,
++                    .desc_index = static_cast<u16>(&desc - stage.buffers.data()),
++                    .binding_buffer = binding.buffer,
++                    .info_index = static_cast<u32>(buffer_infos.size() - 1),
++                    .special = desc.buffer_type,
++                });
++            }
+         } else {
+             const auto vsharp = sharps.buffers[&desc - stage.buffers.data()];
+-            if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+-                buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+-            } else {
+-                const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+-                if (size != vsharp.GetSize()) {
+-                    LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
+-                              vsharp.GetSize(), size, stage.pgm_hash);
++            buffer_infos.push_back(
++                BindGuestBuffer(stage, desc, vsharp, binding.buffer, push_data, steps));
++            if (native_capture.active && native_capture.ok) {
++                NativeDrawBuffer captured{
++                    .is_written = desc.is_written,
++                    .stage_slot = native_capture.stage_slot,
++                    .desc_index = static_cast<u16>(&desc - stage.buffers.data()),
++                    .binding_buffer = binding.buffer,
++                    .info_index = static_cast<u32>(buffer_infos.size() - 1),
++                };
++                captured.fresh = guest_bind == GuestBind::Ring || guest_bind == GuestBind::Cached;
++                captured.tracked = guest_bind == GuestBind::Owned;
++                if (captured.tracked) {
++                    captured.bound = bound_buffers.back();
+                 }
+-                steps.Lap(Diag::BufferStep::Sharp);
+-                TraceLargeBind(vsharp.base_address, size, desc.is_written);
+-                if (!desc.is_written && Core::NativeRc2::RingBacked(vsharp.base_address, size)) {
+-                    // Stage 2: RC2 constants live in upload pages the CPU fills before the list
+-                    // runs and reuses only 3 frames later. Copy the bound range into the stream
+-                    // ring so the page is never tracked, protected or cached.
+-                    auto& vk_buffer = buffer_cache.GetStreamBuffer();
+-                    const u64 offset = vk_buffer.Copy(vsharp.base_address, size, alignment);
+-                    push_data.AddOffset(binding.buffer, 0);
+-                    buffer_infos.emplace_back(vk_buffer.Handle(), offset, size);
+-                    NoteRingCopy(size);
+-                    steps.Lap(Diag::BufferStep::ObtainStream);
+-                    Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+-                } else {
+-                    const auto [buffer, offset] = buffer_cache.ObtainBuffer(
+-                        vsharp.base_address, size, desc.is_written, desc.is_formatted);
+-                    if (buffer == &buffer_cache.GetStreamBuffer()) {
+-                        steps.Lap(Diag::BufferStep::ObtainStream);
+-                        Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+-                    } else {
+-                        steps.Lap(Diag::BufferStep::ObtainCached);
+-                        Diag::CountProfile(Diag::C::draw_profile.cached_buffers, 1);
+-                    }
+-                    const u64 offset_aligned = Common::AlignDown(offset, alignment);
+-                    const u64 adjust = offset - offset_aligned;
+-                    if (adjust % 4 != 0) {
+-                        LOG_WARNING(Render_Vulkan,
+-                                    "Buffer binding in shader {:#x} isn't dword aligned",
+-                                    stage.pgm_hash);
+-                    }
+-                    push_data.AddOffset(binding.buffer, adjust);
+-                    buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+-                    bound_buffers.emplace_back(buffer, offset, size, src_access);
+-                    if (desc.is_written) {
+-                        Diag::CountProfile(Diag::C::draw_profile.written_buffers, 1);
+-                        // Raw storage-buffer writes can also make an aliased cached image stale.
+-                        VideoCore::Perf::inval_source = "shader-buffer";
+-                        texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
+-                    }
+-                    steps.Lap(Diag::BufferStep::GpuInvalidate);
+-                    needs_barrier |=
+-                        runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+-                    steps.Lap(Diag::BufferStep::AccessCheck);
++                captured.dynamic = guest_bind == GuestBind::Ring;
++                if (guest_bind == GuestBind::Ring) {
++                    native_capture.dynamic_dwords.emplace_back(
++                        static_cast<u8>(native_capture.stage_slot),
++                        static_cast<u32>(&desc - stage.buffers.data()));
+                 }
++                native_capture.buffers.push_back(captured);
+             }
+         }
+ 
+@@ -3108,6 +4004,53 @@ void Rasterizer::StoreTexBind(const Shader::Info& stage, u64 generation, u32 num
+     ++tex_bind_stats.stored;
+ }
+ 
++void Rasterizer::TransitBoundImage(VideoCore::Image& image, bool is_storage,
++                                   const VideoCore::SubresourceRange& range) {
++    const auto binding = image.binding;
++
++    // The image is either bound as storage in a separate descriptor or bound as render
++    // target in feedback loop. Depth images are excluded because they can't be bound as
++    // storage and feedback loop doesn't make sense for them
++    if (native_log_transits) {
++        const u64 kind =
++            (binding.force_general || binding.is_target) && !image.info.props.is_depth
++                ? (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target
++                       ? 0
++                       : 1)
++                : (is_storage ? 2 : 3);
++        native_transits.push_back({reinterpret_cast<u64>(&image), kind,
++                                   u64{range.base.level} | u64{range.base.layer} << 16 |
++                                       u64{range.extent.levels} << 32 |
++                                       u64{range.extent.layers} << 48});
++    }
++    if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
++        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
++                vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
++        } else {
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
++                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
++        }
++    } else {
++        if (is_storage) {
++            needs_barrier |= runtime.Transit(
++                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
++                vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
++        } else {
++            const auto new_layout = image.info.props.is_depth
++                                        ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
++                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
++            needs_barrier |=
++                runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
++                                vk::AccessFlagBits2::eShaderRead, range);
++        }
++    }
++    image.usage.storage |= is_storage;
++    image.usage.texture |= !is_storage;
++}
++
+ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& sharps,
+                               Shader::Backend::Bindings& binding) {
+     static const bool log_bind = [] {
+@@ -3148,6 +4091,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
+     u32 desc_index = 0;
+     for (const auto& image_desc : stage.images) {
+         const u32 num_bindings = res->image_bindings[&image_desc - stage.images.data()];
++        if (native_capture.active &&
++            (num_bindings > 1 || image_desc.is_written ||
++             image_desc.mip_fallback_mode != Shader::MipStorageFallbackMode::None)) {
++            SkipNativeCapture(NativeDrawSkip::StorageImage);
++        }
+         if (num_bindings == 0) {
+             tex_bind_requested[num_images] = {};
+             image_bindings[num_images++].image_id = {};
+@@ -3197,6 +4145,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
+         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+         if (!image_id) {
+             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
++            if (native_capture.active && native_capture.ok) {
++                native_capture.images.push_back(
++                    NativeDrawImage{.info_index = static_cast<u32>(image_infos.size() - 1)});
++            }
+         } else {
+             bool use_cached = cached != nullptr;
+             if (auto& old_image = texture_cache.GetImage(image_id);
+@@ -3241,41 +4193,25 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
+                 view = *texture_cache.FindTexture(image_id, desc).image_view;
+                 tex_bind_views[i] = view;
+             }
+-            const auto binding = image.binding;
+-
+-            // The image is either bound as storage in a separate descriptor or bound as render
+-            // target in feedback loop. Depth images are excluded because they can't be bound as
+-            // storage and feedback loop doesn't make sense for them
+-            if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
+-                if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+-                        vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
+-                } else {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+-                        desc.view_info.range);
+-                }
+-            } else {
+-                if (is_storage) {
+-                    needs_barrier |= runtime.Transit(
+-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+-                        desc.view_info.range);
++            TransitBoundImage(image, is_storage, desc.view_info.range);
++
++            image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
++            if (native_capture.active && native_capture.ok) {
++                if (is_storage || (!use_cached && !cacheable)) {
++                    SkipNativeCapture(is_storage ? NativeDrawSkip::StorageImage
++                                                 : NativeDrawSkip::Changed);
+                 } else {
+-                    const auto new_layout = image.info.props.is_depth
+-                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+-                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+-                    needs_barrier |= runtime.Transit(
+-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
++                    native_capture.images.push_back(NativeDrawImage{
++                        .requested = cached ? cached->slots[i].requested : tex_bind_requested[i],
++                        .image_id = image_id,
++                        .image_uid = image.image_uid,
++                        .backing = image.backing,
++                        .view = view,
++                        .range = desc.view_info.range,
++                        .info_index = static_cast<u32>(image_infos.size() - 1),
++                    });
+                 }
+             }
+-            image.usage.storage |= is_storage;
+-            image.usage.texture |= !is_storage;
+-
+-            image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
+         }
+     }
+     if (cacheable && num_images != 0 && texture_cache.ImageSetGeneration() == generation_before &&
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 536c53e2d..0bef91412 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -19,6 +19,7 @@
+ #include "common/unique_function.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/page_manager.h"
++#include "video_core/renderer_vulkan/native_ir/native_backend.h"
+ #include "video_core/renderer_vulkan/vk_bind_queue.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -130,6 +131,15 @@ public:
+     bool BindNativeDraw();
+     /// Records the vertex inputs and descriptors BindNativeDraw bound.
+     void RecordNativeBinds(const GraphicsPipeline* pipeline);
++    /// nhlport (native draw cache): prepares the draw from what an earlier draw with the same
++    /// pipeline, registers, sharps and vertex words bound. Returns that draw's pipeline, with its
++    /// bindings ready for RecordNativeBinds, or nullptr when the lookup and the resolve have to
++    /// run (the miss is remembered for FinishNativeDraw).
++    const NativeIr::GraphicsPipelineInfo* LookupNativeDraw(const NativeIr::GraphicsKey& key,
++                                                           const AmdGpu::Regs& regs,
++                                                           const NativeIr::NativeDrawInputs& in);
++    /// Stores what the draw that missed bound, when it can be repeated.
++    void FinishNativeDraw(const NativeIr::GraphicsPipelineInfo* info, bool bound);
+     /// Tracks a buffer the native draw reads or writes outside its descriptors.
+     void NoteNativeBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool is_written);
+     /// Records the queued barriers when a bound resource needs one.
+@@ -515,13 +525,25 @@ private:
+ 
+     bool FilterDraw();
+ 
++    enum class GuestBind : u8 { Null, Cached, Ring, Owned };
++    GuestBind guest_bind{};
++    vk::DescriptorBufferInfo BindGuestBuffer(const Shader::Info& stage,
++                                             const Shader::BufferResource& desc,
++                                             const AmdGpu::Buffer& vsharp, u32 binding_buffer,
++                                             Shader::PushData& push_data,
++                                             Diag::BufferStepTimer& steps);
+     void BindBuffers(const Shader::Info& stage, const StageResources& sharps,
+                      Shader::Backend::Bindings& binding, Shader::PushData& push_data);
++    void TransitBoundImage(VideoCore::Image& image, bool is_storage,
++                           const VideoCore::SubresourceRange& range);
+     void BindTextures(const Shader::Info& stage, const StageResources& sharps,
+                       Shader::Backend::Bindings& binding);
+     bool BindResources(const Pipeline* pipeline);
+ 
+     void BindVertexBuffers(const DrawPacket& packet);
++    void BindVertexBuffers(const VertexInputs<vk::VertexInputAttributeDescription2EXT>& attributes,
++                           const VertexInputs<vk::VertexInputBindingDescription2EXT>& bindings,
++                           const VertexInputs<AmdGpu::Buffer>& guest_buffers);
+     void BindIndexBuffer(const DrawPacket& packet);
+     /// nhlport (T1-03a): records the vertex-input state and vertex/index binds prepared by the
+     /// two functions above. Called at the start of the draw tail (after the last FlushBarriers).
+@@ -667,6 +689,213 @@ private:
+     } pending_binds;
+     bool defer_binds{true};
+ 
++    /// nhlport (native draw cache, NHLPORT_NATIVE_DRAW_CACHE): what a native draw bound, kept
++    /// under the pipeline, registers, vertex words and the words of every sharp the shader
++    /// resolved. A game object draws with the same words frame after frame; its next draw skips
++    /// the pipeline lookup and the resolve and re-does only what depends on memory or images.
++    enum class NativeDrawMode : u8 { Off, On, Ab };
++    enum class NativeDrawSkip : u8 { Special, StorageImage, Changed, Stage, Other };
++    struct NativeDrawBuffer {
++        /// Not static: resolved from the sharp again on every draw (ring-backed constants, buffers
++        /// outside the owned SharedVectorBuffer, written buffers).
++        bool fresh{};
++        bool is_written{};
++        u8 stage_slot{};
++        u16 desc_index{};
++        u32 binding_buffer{};
++        u32 info_index{};
++        BoundBuffer bound{};
++        bool tracked{};
++        Shader::BufferType special{};
++        bool dynamic{};
++    };
++    enum NativeMissPart : u8 {
++        MissFirst,
++        MissDigest,
++        MissFormats,
++        MissIndexed,
++        MissViewport,
++        MissBorderColor,
++        MissVertexWords,
++        MissSharpWords,
++        MissNotStored,
++        MissPartCount,
++    };
++    struct NativeLastDraw {
++        NativeIr::GraphicsKey key;
++        std::vector<u8> extra;
++    };
++    struct NativeDrawImage {
++        VideoCore::ImageId requested;
++        VideoCore::ImageId image_id;
++        u64 image_uid{};
++        const void* backing{};
++        vk::ImageView view;
++        VideoCore::SubresourceRange range;
++        u32 info_index{};
++    };
++    /// The flattened user data dwords one stage's sharps are read from, as the shader's walker
++    /// writes them. The dwords of a ring-backed buffer's base address are masked out.
++    struct NativeDrawStage {
++        u8 slot{};
++        const Shader::Info* info{};
++        std::span<const u32> user_data;
++        u32 flat_size{};
++        std::vector<u16> positions;
++        std::vector<u32> masks;
++        bool operator==(const NativeDrawStage& other) const {
++            return slot == other.slot && info == other.info &&
++                   user_data.data() == other.user_data.data() && positions == other.positions &&
++                   masks == other.masks;
++        }
++    };
++    struct NativeDrawEntry {
++        const NativeIr::GraphicsPipelineInfo* info{};
++        const GraphicsPipeline* pipeline{};
++        std::vector<u32> words;
++        u64 image_generation{};
++        const VideoCore::Buffer* arena{};
++        std::vector<vk::WriteDescriptorSet> writes;
++        std::vector<u32> write_infos;
++        std::vector<vk::DescriptorBufferInfo> buffer_infos;
++        std::vector<vk::DescriptorImageInfo> image_infos;
++        Shader::PushData push_data{};
++        std::vector<NativeDrawBuffer> buffers;
++        std::vector<NativeDrawImage> images;
++        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
++        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
++        VertexInputs<AmdGpu::Buffer> guest_buffers;
++        PendingBinds vertex_binds;
++        std::vector<BoundBuffer> vertex_bound;
++        bool vertex_fresh{};
++        bool stale{};
++    };
++    struct NativeDrawGroup {
++        NativeIr::GraphicsKey key;
++        std::vector<u8> extra;
++        std::vector<NativeDrawStage> stages;
++        std::unordered_map<u64, std::unique_ptr<NativeDrawEntry>> entries;
++    };
++    struct NativeDrawCapture {
++        bool active{};
++        bool ok{};
++        NativeDrawSkip skip{};
++        u64 generation{};
++        u64 uncacheable{};
++        u8 stage_slot{};
++        std::vector<NativeDrawBuffer> buffers;
++        std::vector<NativeDrawImage> images;
++        std::vector<std::pair<u8, u32>> dynamic_dwords;
++        std::vector<BoundBuffer> vertex_bound;
++    };
++    struct NativeDrawPending {
++        bool valid{};
++        u64 hash{};
++        NativeIr::GraphicsKey key;
++        std::vector<u8> extra;
++        u64 tsc{};
++        const AmdGpu::Regs* regs{};
++    };
++    struct NativeDrawStats {
++        u64 lookups{};
++        u64 hits{};
++        u64 miss_new_key{};
++        u64 miss_image_stale{};
++        u64 miss_buffer_generation{};
++        u64 miss_other{};
++        u64 dirty_image_hits{};
++        u64 stored{};
++        u64 dynamic_buffers{};
++        std::array<u64, 5> skipped{};
++        std::array<u64, 7> skipped_special{};
++        std::array<u64, 7> stored_special{};
++        std::array<u64, MissPartCount> miss_parts{};
++        u64 hit_tsc{};
++        u64 hit_timed{};
++        u64 miss_tsc{};
++        u64 miss_timed{};
++    };
++    /// NHLPORT_NATIVE_DRAW_CACHE_VERIFY=1: what a draw bound, for comparing a cache hit with the
++    /// slow path of the same draw.
++    struct NativeVerifyBind {
++        vk::Buffer buffer{};
++        u64 offset{};
++        u64 range{};
++        std::vector<u8> bytes;
++    };
++    struct NativeVerifySnapshot {
++        bool valid{};
++        const NativeIr::GraphicsPipelineInfo* info{};
++        const NativeDrawEntry* entry{};
++        Shader::PushData push_data{};
++        std::vector<vk::WriteDescriptorSet> writes;
++        std::vector<u32> write_infos;
++        std::vector<NativeVerifyBind> buffers;
++        std::vector<vk::DescriptorImageInfo> images;
++        PendingBinds pending;
++        std::vector<NativeVerifyBind> vertex_buffers;
++        std::vector<std::array<u64, 4>> bound_buffers;
++        std::vector<u32> bound_images;
++        std::vector<std::array<u64, 3>> transits;
++    };
++    enum NativeVerifyField : u8 {
++        VerifyPipeline,
++        VerifyLayout,
++        VerifyPushData,
++        VerifyWriteCount,
++        VerifyWriteLayout,
++        VerifyBufferHandle,
++        VerifyBufferOffset,
++        VerifyBufferRange,
++        VerifyBufferBytes,
++        VerifyImageView,
++        VerifyImageLayout,
++        VerifyImageSampler,
++        VerifyVertexInput,
++        VerifyVertexBuffers,
++        VerifyBoundBuffers,
++        VerifyBoundImages,
++        VerifyTransits,
++        VerifyFieldCount,
++    };
++    static constexpr size_t NativeDrawEntryLimit = 1u << 15;
++    bool native_draw_verify{};
++    bool native_log_transits{};
++    NativeVerifySnapshot native_verify;
++    NativeVerifySnapshot native_verify_slow;
++    size_t native_verify_buffers_mark{};
++    size_t native_verify_images_mark{};
++    std::vector<std::array<u64, 3>> native_transits;
++    std::array<u64, VerifyFieldCount> native_verify_mismatches{};
++    u64 native_verified{};
++    u64 native_verify_logged{};
++    void SnapshotNativeBinds(NativeVerifySnapshot& out, const NativeIr::GraphicsPipelineInfo* info);
++    void CompareNativeBinds(const NativeIr::GraphicsPipelineInfo* slow_info);
++    NativeDrawMode native_draw_mode{};
++    std::unordered_map<u64, std::vector<std::unique_ptr<NativeDrawGroup>>> native_draws;
++    size_t native_draw_count{};
++    std::unordered_map<u64, NativeLastDraw> native_last;
++    NativeDrawCapture native_capture;
++    NativeDrawPending native_pending;
++    NativeDrawStats native_draw_stats;
++    std::vector<u8> native_extra;
++    std::vector<u32> native_words;
++    std::array<std::vector<u32>, Shader::MaxStageTypes> native_flat;
++    std::array<const Shader::Info*, Shader::MaxStageTypes> native_walked{};
++    bool NativeDrawEnabled() const {
++        return native_draw_mode == NativeDrawMode::On ||
++               (native_draw_mode == NativeDrawMode::Ab && Diag::AbArmOn());
++    }
++    void GatherNativeWords(const NativeDrawGroup& group, std::vector<u32>& words);
++    bool ApplyNativeDraw(const NativeDrawGroup& group, NativeDrawEntry& entry);
++    void ReportNativeDraw();
++    void SkipNativeCapture(NativeDrawSkip reason) {
++        if (native_capture.ok) {
++            native_capture.ok = false;
++            native_capture.skip = reason;
++        }
++    }
++
+     DrawPacket draw_packet;
+     DrawPacket native_packet;
+     std::unique_ptr<NativeIr::NativeIrRunner> native_ir;

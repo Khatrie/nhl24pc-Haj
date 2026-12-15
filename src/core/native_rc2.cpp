@@ -22,6 +22,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/diag_log.h"
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "core/memory.h"
@@ -726,6 +727,122 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
     return entry;
 }
 
+// NHLPORT_G4_RING_PROBE=1: walks the G4GPU draw contexts' InstanceBuffer and InlineVertexBuffer
+// rings at every GNM submit (cloud Q17) and records their pages, so the working-set watch can
+// tell how many VideoShared faults land in them. Reads only.
+namespace G4Rings {
+constexpr u64 OwnerGlobal = 0xbbea7f8;
+constexpr u64 ContextsBegin = 0x800;
+constexpr u64 ContextsEnd = 0x808;
+constexpr u64 FrameIndex = 0x230;
+constexpr std::array<u64, 2> RingSets{0x2d0, 0x498};
+constexpr u64 RingStride = 0x98;
+constexpr u64 RingCursor = 0x08;
+constexpr u64 RingCapacity = 0x0c;
+constexpr u64 RingCpu = 0x18;
+constexpr u64 RingPageIndex = 0x20;
+constexpr u64 RingPages = 0x28;
+constexpr u64 PageStride = 0x58;
+constexpr u64 PageCpu = 0x08;
+constexpr u64 VideoSharedBase = 0x10d4000000;
+constexpr u64 VideoSharedSize = 0x4800000;
+
+std::atomic<u64> eboot_base{0};
+std::mutex mutex;
+std::map<u64, u64> pages; // CPU base -> capacity
+u64 walks{};
+u64 contexts{};
+u64 current_bytes{};
+u64 full_page_bytes{};
+u64 outside_video_shared{};
+u64 unreadable{};
+
+template <typename T>
+bool Read(u64 addr, T& out) {
+    if (addr == 0 || !Core::Memory::Instance()->IsValidMapping(addr, sizeof(T))) {
+        ++unreadable;
+        return false;
+    }
+    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+}
+
+void NotePage(u64 cpu, u64 capacity) {
+    if (cpu - VideoSharedBase >= VideoSharedSize) {
+        ++outside_video_shared;
+    }
+    pages.emplace(cpu, capacity);
+}
+
+void Walk() {
+    const u64 base = eboot_base.load(std::memory_order_relaxed);
+    u64 owner{}, begin{}, end{};
+    const std::scoped_lock lock{mutex};
+    if (!base || !Read(base + OwnerGlobal, owner) || !Read(owner + ContextsBegin, begin) ||
+        !Read(owner + ContextsEnd, end) || end < begin || end - begin > 64 * 8) {
+        return;
+    }
+    ++walks;
+    contexts += (end - begin) / 8;
+    for (u64 slot = begin; slot < end; slot += 8) {
+        u64 ctx{};
+        u32 frame{};
+        if (!Read(slot, ctx) || !Read(ctx + FrameIndex, frame) || frame >= 3) {
+            continue;
+        }
+        for (const u64 set : RingSets) {
+            const u64 ring = ctx + set + frame * RingStride;
+            u32 index{}, capacity{}, cursor{};
+            u64 cpu{}, vector{};
+            if (!Read(ring + RingPageIndex, index) || index == ~0u ||
+                !Read(ring + RingCapacity, capacity) || !Read(ring + RingCursor, cursor) ||
+                !Read(ring + RingCpu, cpu) || !Read(ring + RingPages, vector) || index > 4096) {
+                continue;
+            }
+            for (u32 i = 0; i < index; ++i) {
+                u64 page{};
+                if (Read(vector + i * PageStride + PageCpu, page)) {
+                    NotePage(page, capacity);
+                    full_page_bytes += capacity;
+                }
+            }
+            NotePage(cpu, capacity);
+            current_bytes += cursor;
+        }
+    }
+    if (walks % 3600 == 0) {
+        u64 min_align = ~0ull;
+        u64 total = 0;
+        for (const auto [cpu, capacity] : pages) {
+            min_align = std::min(min_align, cpu & ~(cpu - 1));
+            total += capacity;
+        }
+        LOG_INFO(Loader,
+                 "G4 ring probe: {} walks, {:.1f} contexts, {} pages ({} KB, min alignment {:#x}, "
+                 "{} outside VideoShared), {:.0f} current-page + {:.0f} full-page bytes per walk, "
+                 "{} unreadable",
+                 walks, double(contexts) / walks, pages.size(), total >> 10, min_align,
+                 outside_video_shared, double(current_bytes) / walks,
+                 double(full_page_bytes) / walks, unreadable);
+    }
+}
+
+bool InRingPage(u64 va) {
+    const std::scoped_lock lock{mutex};
+    auto it = pages.upper_bound(va);
+    if (it == pages.begin()) {
+        return false;
+    }
+    --it;
+    return va - it->first < it->second;
+}
+
+const bool enabled = [] {
+    const char* value = std::getenv("NHLPORT_G4_RING_PROBE");
+    return value && std::string_view{value} == "1";
+}();
+} // namespace G4Rings
+
 } // Anonymous namespace
 
 void InstallSharedVectorProbe(const Module& module) {
@@ -738,6 +855,11 @@ void InstallSharedVectorProbe(const Module& module) {
     const bool native = !verify && !enabled("NHLPORT_SHARED_VECTOR_PROBE");
     if (module.name != "eboot.bin") {
         return;
+    }
+    if (G4Rings::enabled) {
+        G4Rings::eboot_base.store(module.GetBaseAddress(), std::memory_order_relaxed);
+        Diag::SetFaultClassifier("G4 rings", &G4Rings::InRingPage);
+        LOG_INFO(Loader, "G4 ring probe: eboot base {:#x}", module.GetBaseAddress());
     }
     const bool in_text = std::ranges::any_of(module.elf.GetProgramHeader(), [](const auto& phdr) {
         return phdr.p_type == PT_LOAD && (phdr.p_flags & PF_EXEC) &&
@@ -811,6 +933,9 @@ void NoteSharedVectorGpuWrite(u64 address, u64 size) {
 
 void PublishSharedVectors(bool async_compute) {
 #ifdef _WIN32
+    if (G4Rings::enabled) {
+        G4Rings::Walk();
+    }
     if (shared_vector_verifier) {
         shared_vector_verifier->Verify(async_compute);
     }
