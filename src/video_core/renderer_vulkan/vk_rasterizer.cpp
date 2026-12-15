@@ -2077,6 +2077,20 @@ void Rasterizer::OnSubmit() {
     page_manager.LogProtectStatsIfDue();
 }
 
+void Rasterizer::PublishSharedVectors() {
+    if (!Core::NativeRc2::SharedVectorNativeEnabled()) {
+        return;
+    }
+    auto batches = Core::NativeRc2::TakeSharedVectorBatches();
+    if (batches.empty()) {
+        return;
+    }
+    RunOrdered([this, batches = std::move(batches)] {
+        const Diag::BindScope scope;
+        buffer_cache.ApplySharedVectorBatches(batches);
+    });
+}
+
 void Rasterizer::ResolvePendingReadbacks(VAddr addr, u64 size) {
     if (OnBindPrepare()) {
         DeferOp([this, addr, size] { ResolvePendingReadbacks(addr, size); }, addr, size);

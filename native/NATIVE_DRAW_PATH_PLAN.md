@@ -171,3 +171,27 @@ side is published byte-exact from the allocator reservations at each GNM submit 
 the submit, so later reuse can't race), and the range is never protected, tracked, uploaded
 page-wise or read back.
 
+
+### Native path (default)
+
+The allocator hook queues every reservation; `PublishSharedVectors` copies the queued ranges out
+of guest memory at each GNM submit and doorbell under the submit lock, exactly once, and the GPU
+thread uploads them into the buffer cache's arena in command order before that task's first
+packet. The first batch moves the whole mapping in once (with pending readbacks resolved) and
+drops its page tracking. `ObtainBuffer` returns the arena for every bind in the range, read or
+written, so the strand-hair attachment dispatch (the one GPU writer, cloud answer 10:25) writes
+the same copy draws read. `IsRegionGpuModified` reports the range as GPU-resident and
+`SynchronizeMemory` never uploads it. `NHLPORT_SHARED_VECTOR_PROBE/VERIFY` turn it off.
+
+`sv-native-smoke1`: exit 0, 0 write faults in the range (was 383,522 per match), 1.77 GB
+published per 3,600 submits, no skipped draws, correct skinning and hair.
+
+ABBA (native/base/base/native, same exe, 85 s from on-ice, 60 Hz CPU-vs-CPU):
+
+| side   | FPS   | p99 ms | >50 ms /1000 | bind us/draw | 1000-1999 FPS / p99 | 2000+ FPS |
+|--------|-------|--------|--------------|--------------|---------------------|-----------|
+| native | 55.80 | 34.48  | 5.17         | 9.24         | 58.09 / 18.72       | 39.73     |
+| base   | 56.14 | 31.20  | 4.61         | 9.68         | 57.89 / 19.82       | 38.82     |
+
+Within run-to-run noise overall, bind 4.5% lower. Process-wide page faults stay ~320/frame, so
+the remaining faults belong to other ranges.

@@ -443,6 +443,9 @@ static void End(const Regs& regs) {
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
     FIBER_ENTER(dcb_task_name);
+    if (rasterizer) {
+        rasterizer->PublishSharedVectors();
+    }
 
     cblock.Reset();
 
@@ -1341,6 +1344,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
+    if (rasterizer) {
+        rasterizer->PublishSharedVectors();
+    }
     auto& queue = asc_queues[{vqid}];
 
     struct IndirectPatch {

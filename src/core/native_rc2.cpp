@@ -24,6 +24,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/types.h"
+#include "core/memory.h"
 #include "core/module.h"
 #include "core/native_rc2.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -267,6 +268,65 @@ struct SharedVectorVerifier {
 };
 std::unique_ptr<SharedVectorVerifier> shared_vector_verifier;
 
+struct SharedVectorPublisher {
+    std::mutex mutex;
+    std::vector<SharedVectorRange> pending;
+    std::vector<SharedVectorRange> publishing;
+    std::vector<SharedVectorBatch> batches;
+    u64 published_bytes{};
+    u64 published{};
+
+    void Reserve(u32 begin, u32 end) {
+        const std::scoped_lock lock{mutex};
+        pending.push_back({begin, end});
+    }
+
+    // Both callers hold the GNM submit lock, so `publishing` has one user.
+    void Publish() {
+        {
+            const std::scoped_lock lock{mutex};
+            if (pending.empty()) {
+                return;
+            }
+            publishing.swap(pending);
+        }
+        std::ranges::sort(publishing, {}, &SharedVectorRange::begin);
+        SharedVectorBatch batch;
+        u64 bytes = 0;
+        for (size_t i = 0; i < publishing.size();) {
+            auto [begin, end] = publishing[i++];
+            while (i < publishing.size() && publishing[i].begin <= end) {
+                end = std::max(end, publishing[i++].end);
+            }
+            batch.ranges.emplace_back(begin, end - begin);
+            bytes += end - begin;
+        }
+        publishing.clear();
+        batch.bytes.resize(bytes);
+        u8* out = batch.bytes.data();
+        auto* memory = Core::Memory::Instance();
+        for (const auto [offset, size] : batch.ranges) {
+            memory->CopySparseMemory(SharedVectorBase + offset, out, size);
+            out += size;
+        }
+        const std::scoped_lock lock{mutex};
+        published_bytes += bytes;
+        if (++published % 3600 == 0) {
+            LOG_INFO(Loader,
+                     "SharedVectorBuffer native: {} batches, {} bytes published, {} write faults",
+                     published, published_bytes,
+                     shared_vector_write_faults.load(std::memory_order_relaxed));
+        }
+        batches.push_back(std::move(batch));
+    }
+
+    std::vector<SharedVectorBatch> Take() {
+        const std::scoped_lock lock{mutex};
+        return std::exchange(batches, {});
+    }
+};
+std::unique_ptr<SharedVectorPublisher> shared_vector_publisher;
+
 u64 PS4_SYSV_ABI ProbeSharedVectorAllocation(u64 manager, u32 id, u32 count) {
     const auto allocate = reinterpret_cast<AllocateSharedVectors>(shared_vector_trampoline.get());
     const u64 address = allocate(manager, id, count);
@@ -279,9 +339,12 @@ u64 PS4_SYSV_ABI ProbeSharedVectorAllocation(u64 manager, u32 id, u32 count) {
     }
     shared_vector_last_begin = address;
     shared_vector_last_end = address + size;
+    const u32 offset = static_cast<u32>(address - SharedVectorBase);
     if (shared_vector_verifier) {
-        const u32 offset = static_cast<u32>(address - SharedVectorBase);
         shared_vector_verifier->Reserve(offset, offset + static_cast<u32>(size));
+    }
+    if (shared_vector_publisher) {
+        shared_vector_publisher->Reserve(offset, offset + static_cast<u32>(size));
     }
     shared_vector_allocated_bytes.fetch_add(size, std::memory_order_relaxed);
     const u64 n = shared_vector_allocations.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -672,7 +735,8 @@ void InstallSharedVectorProbe(const Module& module) {
         return value && std::string_view{value} == "1";
     };
     const bool verify = enabled("NHLPORT_SHARED_VECTOR_VERIFY");
-    if ((!enabled("NHLPORT_SHARED_VECTOR_PROBE") && !verify) || module.name != "eboot.bin") {
+    const bool native = !verify && !enabled("NHLPORT_SHARED_VECTOR_PROBE");
+    if (module.name != "eboot.bin") {
         return;
     }
     const bool in_text = std::ranges::any_of(module.elf.GetProgramHeader(), [](const auto& phdr) {
@@ -715,6 +779,9 @@ void InstallSharedVectorProbe(const Module& module) {
     if (verify) {
         shared_vector_verifier = std::make_unique<SharedVectorVerifier>();
     }
+    if (native) {
+        shared_vector_publisher = std::make_unique<SharedVectorPublisher>();
+    }
     std::array<u8, SharedVectorPrologueSize> jump{};
     jump.fill(0x90);
     WriteAbsoluteJump(jump.data(), reinterpret_cast<u64>(&ProbeSharedVectorAllocation));
@@ -724,8 +791,9 @@ void InstallSharedVectorProbe(const Module& module) {
     ASSERT(FlushInstructionCache(GetCurrentProcess(), entry, jump.size()));
     shared_vector_probe.store(true, std::memory_order_release);
     LOG_INFO(Loader,
-             "SharedVectorBuffer probe: observing allocator at {:#x}, publication verify {}",
-             target, verify);
+             "SharedVectorBuffer probe: observing allocator at {:#x}, publication verify {}, "
+             "native {}",
+             target, verify, native);
 #endif
 }
 
@@ -741,12 +809,32 @@ void NoteSharedVectorGpuWrite(u64 address, u64 size) {
 #endif
 }
 
-void VerifySharedVectorPublication(bool async_compute) {
+void PublishSharedVectors(bool async_compute) {
 #ifdef _WIN32
     if (shared_vector_verifier) {
         shared_vector_verifier->Verify(async_compute);
     }
+    if (shared_vector_publisher) {
+        shared_vector_publisher->Publish();
+    }
 #endif
+}
+
+bool SharedVectorNativeEnabled() {
+#ifdef _WIN32
+    return shared_vector_publisher != nullptr;
+#else
+    return false;
+#endif
+}
+
+std::vector<SharedVectorBatch> TakeSharedVectorBatches() {
+#ifdef _WIN32
+    if (shared_vector_publisher) {
+        return shared_vector_publisher->Take();
+    }
+#endif
+    return {};
 }
 
 void ObserveSharedVectorReadFault(u64 address) {

@@ -824,6 +824,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                                                         bool is_texel_buffer,
                                                         ImageBufferTiming* timing) {
     Diag::NoteOwnedAccess();
+    if (InSharedVectors(device_addr, size)) {
+        return {shared_vector_arena, shared_vector_arena->Offset(device_addr)};
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
         if (stream_reuse) [[unlikely]] {
@@ -867,6 +870,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferFull(VAddr device_addr, u
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        if (shared_vector_arena) {
+            gpu_modified_ranges.Subtract(Core::NativeRc2::SharedVectorMappingBase,
+                                         Core::NativeRc2::SharedVectorMappingSize);
+        }
         NoteGpuWrite(device_addr, size);
     }
     return {arena, arena->Offset(device_addr)};
@@ -1129,7 +1136,7 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
-    return memory_tracker->IsRegionGpuModified(addr, size);
+    return OverlapsSharedVectors(addr, size) || memory_tracker->IsRegionGpuModified(addr, size);
 }
 
 void BufferCache::SynchronizeDmaBuffers() {
@@ -1305,6 +1312,22 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
+    if (OverlapsSharedVectors(device_addr, size)) {
+        // The mapping is never uploaded from guest memory: only the parts outside it are.
+        constexpr VAddr begin = Core::NativeRc2::SharedVectorMappingBase;
+        constexpr VAddr end = begin + Core::NativeRc2::SharedVectorMappingSize;
+        bool from_image = false;
+        if (device_addr < begin) {
+            from_image |=
+                SynchronizeMemory(arena, device_addr, static_cast<u32>(begin - device_addr),
+                                  is_written, is_texel_buffer);
+        }
+        if (device_addr + size > end) {
+            from_image |= SynchronizeMemory(arena, end, static_cast<u32>(device_addr + size - end),
+                                            is_written, is_texel_buffer);
+        }
+        return from_image;
+    }
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
@@ -1344,6 +1367,72 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         return SynchronizeMemoryFromImage(arena, device_addr, size);
     }
     return false;
+}
+
+void BufferCache::MoveInSharedVectors() {
+    constexpr VAddr base = Core::NativeRc2::SharedVectorMappingBase;
+    constexpr u64 size = Core::NativeRc2::SharedVectorMappingSize;
+    const u64 first_block = base >> block_shift;
+    const u64 last_block = (base + size - 1) >> block_shift;
+    const Buffer* arena = GetArena(first_block, last_block);
+    EnsureResident(arena, first_block, last_block);
+    // GPU-written bytes go to guest memory first, so the one full upload carries all of them.
+    ResolvePendingReadbacks(base, size);
+    DownloadMemory(arena, base, size);
+    constexpr u64 Chunk = 1_MB;
+    for (u64 offset = 0; offset < size; offset += Chunk) {
+        const u64 bytes = std::min(Chunk, size - offset);
+        const auto staging = staging_pool.Request(bytes, MemoryType::HostUncached);
+        memory->CopySparseMemory(base + offset, staging.mapped, bytes);
+        staging.Flush();
+        const vk::BufferCopy copy{staging.offset, arena->Offset(base + offset), bytes};
+        runtime.CopyBuffer(staging.buffer, arena, std::span{&copy, 1});
+    }
+    // CPU-modified and not GPU-modified pages carry no watchers: nothing faults here any more.
+    memory_tracker->UnmarkRegionAsGpuModified(base, size, true);
+    gpu_modified_ranges.Subtract(base, size);
+    BumpObtainMemoGeneration();
+    shared_vector_arena = arena;
+    LOG_INFO(Render, "SharedVectorBuffer native: {:#x}+{:#x} moved into the buffer cache", base,
+             size);
+}
+
+void BufferCache::ApplySharedVectorBatches(
+    std::span<const Core::NativeRc2::SharedVectorBatch> batches) {
+    if (!shared_vector_arena) {
+        // Guest memory already holds these batches' bytes (or newer ones).
+        MoveInSharedVectors();
+        return;
+    }
+    u64 total = 0;
+    for (const auto& batch : batches) {
+        total += batch.bytes.size();
+    }
+    if (total == 0) {
+        return;
+    }
+    const auto staging = staging_pool.Request(total, MemoryType::HostUncached);
+    boost::container::small_vector<vk::BufferCopy, 64> copies;
+    u64 out = 0;
+    for (const auto& batch : batches) {
+        std::memcpy(staging.mapped + out, batch.bytes.data(), batch.bytes.size());
+        u64 in = out;
+        for (const auto [offset, bytes] : batch.ranges) {
+            copies.push_back(
+                {staging.offset + in,
+                 shared_vector_arena->Offset(Core::NativeRc2::SharedVectorMappingBase + offset),
+                 bytes});
+            in += bytes;
+        }
+        out += batch.bytes.size();
+    }
+    staging.Flush();
+    runtime.CopyBuffer(staging.buffer, shared_vector_arena, copies);
+    shared_vector_upload_bytes += total;
+    if (++shared_vector_uploads % 3600 == 0) {
+        LOG_INFO(Render, "SharedVectorBuffer native: {} uploads, {} bytes", shared_vector_uploads,
+                 shared_vector_upload_bytes);
+    }
 }
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {

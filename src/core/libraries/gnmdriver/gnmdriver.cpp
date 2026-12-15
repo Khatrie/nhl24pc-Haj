@@ -327,7 +327,7 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
         return;
     }
 
-    Core::NativeRc2::VerifySharedVectorPublication(true);
+    Core::NativeRc2::PublishSharedVectors(true);
 
     if (next_offs_dw < offs_dw && next_offs_dw != 0) {
         // For cases if a submission is split at the end of the ring buffer, we need to submit it in
@@ -2369,7 +2369,7 @@ static inline s32 PerformSubmit(u32 count, const u32* dcb_gpu_addrs[], u32* dcb_
     }
 
     if (count != 0) {
-        Core::NativeRc2::VerifySharedVectorPublication(false);
+        Core::NativeRc2::PublishSharedVectors(false);
     }
 
     if (send_init_packet) {

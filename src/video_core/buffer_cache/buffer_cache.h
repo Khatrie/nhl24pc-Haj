@@ -14,12 +14,13 @@
 #include <thread>
 #include <boost/container/small_vector.hpp>
 
+#include <absl/container/flat_hash_map.h>
 #include "common/interval_set.h"
 #include "common/types.h"
+#include "core/native_rc2.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/guest_copy_worker.h"
-#include <absl/container/flat_hash_map.h>
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -134,6 +135,11 @@ public:
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
 
+    /// nhlport: SharedVectorBuffer lives only here. The first call
+    /// moves the mapping in and drops its page tracking; later calls upload the CPU ranges the
+    /// GNM submits published. GPU thread, in command order.
+    void ApplySharedVectorBatches(std::span<const Core::NativeRc2::SharedVectorBatch> batches);
+
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 
@@ -234,6 +240,19 @@ private:
     bool SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size, bool is_written,
                            bool is_texel_buffer);
 
+    [[nodiscard]] bool InSharedVectors(VAddr addr, u64 size) const noexcept {
+        return shared_vector_arena && addr >= Core::NativeRc2::SharedVectorMappingBase &&
+               addr + size <= Core::NativeRc2::SharedVectorMappingBase +
+                                  Core::NativeRc2::SharedVectorMappingSize;
+    }
+    [[nodiscard]] bool OverlapsSharedVectors(VAddr addr, u64 size) const noexcept {
+        return shared_vector_arena &&
+               addr < Core::NativeRc2::SharedVectorMappingBase +
+                          Core::NativeRc2::SharedVectorMappingSize &&
+               addr + size > Core::NativeRc2::SharedVectorMappingBase;
+    }
+    void MoveInSharedVectors();
+
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
 
     const Vulkan::Instance& instance;
@@ -270,6 +289,10 @@ private:
     std::jthread readback_thread;
     std::unique_ptr<GuestCopyWorker> copy_worker;
     bool copy_worker_uploads{};
+
+    const Buffer* shared_vector_arena{};
+    u64 shared_vector_uploads{};
+    u64 shared_vector_upload_bytes{};
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;

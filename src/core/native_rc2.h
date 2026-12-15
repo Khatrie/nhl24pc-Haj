@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "common/types.h"
 
 namespace Core {
@@ -24,7 +27,23 @@ void InstallResourceObserver(Module* module);
 void InstallSharedVectorProbe(const Module& module);
 void ObserveSharedVectorWriteFault(u64 address, u64 pc);
 void ObserveSharedVectorReadFault(u64 address);
-void VerifySharedVectorPublication(bool async_compute);
+/// The CPU bytes of SharedVectorBuffer reserved since the previous GNM submit, copied at it.
+struct SharedVectorBatch {
+    std::vector<std::pair<u32, u32>> ranges; ///< offset from SharedVectorMappingBase, size
+    std::vector<u8> bytes;                   ///< the ranges' bytes, back to back
+};
+inline constexpr u64 SharedVectorMappingBase = 0x10de000000;
+inline constexpr u64 SharedVectorMappingSize = 0xae0000;
+
+/// The renderer owns the mapping and takes the CPU writes from the batches instead of page
+/// protection. Off only under the NHLPORT_SHARED_VECTOR_PROBE/VERIFY diagnostics.
+bool SharedVectorNativeEnabled();
+
+/// Called under the GNM submit lock before work is handed to the GPU thread.
+void PublishSharedVectors(bool async_compute);
+
+/// The batches published since the last call, oldest first. GPU thread.
+std::vector<SharedVectorBatch> TakeSharedVectorBatches();
 void NoteSharedVectorGpuWrite(u64 address, u64 size);
 
 /// Stage 2: installs the observer into PRX+0x400140 once createDevice has run, unless it is

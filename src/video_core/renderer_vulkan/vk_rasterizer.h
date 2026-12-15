@@ -113,6 +113,9 @@ public:
     void FlushPeriodically();
     void Finish();
     void OnSubmit();
+    /// nhlport: hands the SharedVectorBuffer CPU ranges published by GNM submits to the buffer
+    /// cache, in command order. Command thread, before a task's first packet.
+    void PublishSharedVectors();
     void OnFence();
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
