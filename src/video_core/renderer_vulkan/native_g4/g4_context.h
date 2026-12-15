@@ -43,6 +43,10 @@ u64 EngineFrame();
 /// Native slot bodies. Signatures follow CONTEXT_SLOTS.md section 9 (rdi = ctx).
 namespace Slots {
 void PS4_SYSV_ABI CopyBufferWord(u64 ctx, u64 destination, u32 offset, u64 source); // 38
+void PS4_SYSV_ABI SetRenderTargets(u64 ctx, u64 set);                               // 50
+void PS4_SYSV_ABI SetRenderTargetsAndUavs(u64 ctx, u64 set, u32 count, u32 first,
+                                          const u64* uavs);                        // 51
+void PS4_SYSV_ABI SetRenderTargetsFromDesc(u64 ctx, u64 desc);                     // 53
 void PS4_SYSV_ABI Dispatch(u64 ctx, u64 name, u32 x, u32 y, u32 z);                // 114
 void PS4_SYSV_ABI DispatchIndirect(u64 ctx, u64 name, u64 args_buffer, u32 offset); // 115
 void PS4_SYSV_ABI EnableAutoSync(u64 ctx);                                          // 119
@@ -67,7 +71,9 @@ void FlushPendingBarriers(u64 ctx);
 struct SlotCounters {
     u64 dispatch{}, dispatch_indirect{}, barrier{}, wait_idle{}, decompress_skipped{}, user_srt{},
         record_failed{}, tracker_added{}, srv_decompress{}, srv_color{}, srv_depth{},
-        copy_buffer_word{};
+        copy_buffer_word{}, render_targets{}, rt_verified{}, rt_mismatched{}, rt_verify_skipped{};
+    /// First render target verify mismatch: write index, guest {reg, value}, native {reg, value}.
+    std::array<u32, 5> rt_first_mismatch{};
 };
 SlotCounters GetSlotCounters();
 

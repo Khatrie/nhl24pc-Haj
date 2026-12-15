@@ -153,13 +153,30 @@ struct OpDraw {
     u32 args_offset{};
 };
 
+/// Context registers a native slot sets where the guest wrote SET_CONTEXT_REG packets, in guest
+/// packet order. `extents` are the size hints of the NOPs that follow CB_COLORn_BASE and
+/// DB_Z_INFO in those packets, which the fork keeps per target (Liverpool::last_cb_extent).
+struct OpSetContextRegs {
+    static constexpr u8 DepthTarget = 8;
+    struct Write {
+        u32 offset{}; // context register offset (0xa000-based register minus 0xa000)
+        u32 value{};
+    };
+    struct Extent {
+        u8 target{}; // colour target 0-7, or DepthTarget
+        u32 raw{};
+    };
+    std::vector<Write> writes;
+    std::vector<Extent> extents;
+};
+
 struct OpEliminateColorClear {
     std::array<u32, 16> target{};
 };
 
 using Op = std::variant<OpDispatch, OpDispatchIndirect, OpBarrier, OpWriteLabel, OpWaitLabel,
                         OpGdsCounters, OpCopyBuffer, OpClear, OpCopyImage, OpDraw,
-                        OpEliminateColorClear>;
+                        OpEliminateColorClear, OpSetContextRegs>;
 
 /// Ops recorded between two non-native packets of one command buffer. One NOP in the command
 /// buffer points at the batch, so it executes exactly where the PM4 would have.

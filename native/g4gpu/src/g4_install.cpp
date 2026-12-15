@@ -22,14 +22,21 @@ namespace {
 struct SlotPatch {
     u32 slot;
     u64 gfx_expected;     // eboot image offset the graphics vtable holds (C)
-    u64 compute_expected; // same slot in the compute vtable (C)
+    u64 compute_expected; // same slot in the compute vtable (C); 0: graphics vtable only
     void* native;
 };
 
 constexpr u32 BufferCopyWordSlot = 38;
 
-const std::array<SlotPatch, 11> kPatches{{
+bool IsRenderTargetSlot(u32 slot) {
+    return slot == 50 || slot == 51 || slot == 53;
+}
+
+const std::array<SlotPatch, 14> kPatches{{
     {BufferCopyWordSlot, 0x5c04810, 0x5c10a20, reinterpret_cast<void*>(&Slots::CopyBufferWord)},
+    {50, 0x5c052e0, 0, reinterpret_cast<void*>(&Slots::SetRenderTargets)},
+    {51, 0x5c055c0, 0, reinterpret_cast<void*>(&Slots::SetRenderTargetsAndUavs)},
+    {53, 0x5c05640, 0, reinterpret_cast<void*>(&Slots::SetRenderTargetsFromDesc)},
     {60, 0x5c06620, 0x5c127c0, reinterpret_cast<void*>(&Slots::DecompressColor)},
     {61, 0x5c06c80, 0x5c13200, reinterpret_cast<void*>(&Slots::DecompressDepth)},
     {114, 0x5c09660, 0x5c15c30, reinterpret_cast<void*>(&Slots::Dispatch)},
@@ -82,7 +89,8 @@ InstallResult Install(u64 image_base) {
             continue;
         }
         if (g_original_gfx[p.slot] != Image::At(p.gfx_expected) ||
-            g_original_compute[p.slot] != Image::At(p.compute_expected)) {
+            (p.compute_expected != 0 &&
+             g_original_compute[p.slot] != Image::At(p.compute_expected))) {
             ++result.mismatched;
         }
     }
@@ -94,14 +102,19 @@ InstallResult Install(u64 image_base) {
         return result;
     }
     const char* color = std::getenv("NHLPORT_G4_GUEST_COLOR");
+    const char* guest_targets = std::getenv("NHLPORT_G4_GUEST_RENDER_TARGETS");
     for (const SlotPatch& p : kPatches) {
         if ((p.slot == 60 && color && *color == '1') ||
-            (p.slot == BufferCopyWordSlot && !enable_copy)) {
+            (p.slot == BufferCopyWordSlot && !enable_copy) ||
+            (IsRenderTargetSlot(p.slot) && guest_targets && *guest_targets == '1')) {
             continue;
         }
         Wr<u64>(gfx + p.slot * 8ull, reinterpret_cast<u64>(p.native));
-        Wr<u64>(compute + p.slot * 8ull, reinterpret_cast<u64>(p.native));
-        result.patched += 2;
+        ++result.patched;
+        if (p.compute_expected != 0) {
+            Wr<u64>(compute + p.slot * 8ull, reinterpret_cast<u64>(p.native));
+            ++result.patched;
+        }
     }
     g_installed = true;
     result.ok = true;

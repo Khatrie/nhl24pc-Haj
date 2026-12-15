@@ -67,6 +67,21 @@ bool ForkDevice::EliminateColorClear(const OpEliminateColorClear& op) {
     return true;
 }
 
+bool ForkDevice::SetContextRegs(const OpSetContextRegs& op) {
+    auto& regs = liverpool.regs.reg_array;
+    for (const auto& write : op.writes) {
+        regs[AmdGpu::Regs::ContextRegWordOffset + write.offset] = write.value;
+    }
+    for (const auto& extent : op.extents) {
+        if (extent.target == OpSetContextRegs::DepthTarget) {
+            liverpool.last_db_extent.raw = extent.raw;
+        } else {
+            liverpool.last_cb_extent[extent.target].raw = extent.raw;
+        }
+    }
+    return true;
+}
+
 void ForkDevice::Barrier(const OpBarrier&) {
     // The fork orders GPU work by resource tracking: every buffer/image use records the access
     // and the scheduler inserts the Vulkan barrier at the next use. The PS4 cache operations

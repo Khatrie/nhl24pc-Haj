@@ -27,6 +27,9 @@ public:
     virtual bool EliminateColorClear(const OpEliminateColorClear&) {
         return false;
     }
+    virtual bool SetContextRegs(const OpSetContextRegs&) {
+        return false;
+    }
     virtual void WriteLabel(const OpWriteLabel& op) = 0;
     /// True once the label condition holds. The executor stops and resumes later otherwise.
     virtual bool LabelReady(const OpWaitLabel& op) = 0;

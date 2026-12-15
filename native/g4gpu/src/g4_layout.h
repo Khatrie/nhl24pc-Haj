@@ -42,6 +42,7 @@ inline constexpr u32 Device = 0x60088;
 inline constexpr u32 Binding = 0x60090;          // binding block B*
 inline constexpr u32 DispatchCounter = 0x6009c;
 inline constexpr u32 AutoSyncDisabled = 0x600a4; // byte: 0 = full GPU wait after each dispatch
+inline constexpr u32 AaFragmentsLog2 = 0x600a5;  // s8: MSAA setup last written (C: 0x5c0d870)
 inline constexpr u32 CsProgram = 0x600b0;
 inline constexpr u32 PsProgramCached = 0x600c0;
 inline constexpr u32 VsProgramCached = 0x600c8;
@@ -144,6 +145,7 @@ inline constexpr u32 Scissor = 0x1840;    // s32 l, t, r, b
 inline constexpr u32 ScissorEnable = 0x1850;
 inline constexpr u32 RenderTargetSet = 0x1880;
 inline constexpr u32 RenderStateDirty = 0x1888;
+inline constexpr u32 TargetMask = 0x188c; // u32 CB_TARGET_MASK last written
 inline constexpr u32 DepthBoundsMin = 0x18b4;
 inline constexpr u32 DepthBoundsMax = 0x18b8;
 inline constexpr u32 SamplerDirty = 0x18c0;
@@ -229,9 +231,36 @@ inline constexpr u32 SubresourceBits = 0x100; // u8: subresource count as a shif
 inline constexpr u32 DecompressFlags = 0x106; // bit0 colour, bit1 depth
 inline constexpr u32 SubresourceMask = 0x10a; // u8: subresources this view covers (C)
 inline constexpr u32 SrvTSharp = 0x148;  // 32 B T# inline
-inline constexpr u32 ClearTarget = 0x190;
+inline constexpr u32 ClearTarget = 0x190; // -> register blocks, 0x40 per mip (CB) / one DB block
+inline constexpr u32 DepthFlags = 0x7b;   // u8
+inline constexpr u32 DepthSampleSetupBit = 0x40;
+inline constexpr u32 WidthVf = 0x88;
+inline constexpr u32 HeightVf = 0x90;
 inline constexpr u32 UavTSharp = 0x168;  // 32 B T# inline
 } // namespace View
+// --- Engine render target set (C: setRenderTargets 0x5c052e0, builder 0x5c0de60) -------------
+inline constexpr u32 NumColorTargets = 8;
+namespace RtSet {
+inline constexpr u32 NumSamples = 0x18;
+inline constexpr u32 NumFragments = 0x1c;
+inline constexpr u32 ColorCount = 0x20;
+inline constexpr u32 HasDepth = 0x24;       // u8
+inline constexpr u32 HasExtraTarget = 0x29; // u8: ExtraView is bound at colour slot 7
+inline constexpr u32 StencilTiled = 0x2a;   // u8: 0 sets DB_STENCIL_INFO.TILE_STENCIL_DISABLE
+inline constexpr u32 ColorMip = 0x2c;       // u32 + i*8 (depth at DepthOnlyOffset)
+inline constexpr u32 ColorSlice = 0x30;     // u32 + i*8
+inline constexpr u32 DepthSlice = 0x70;
+inline constexpr u32 ColorViews = 0xe8; // + i*8
+inline constexpr u32 DepthView = 0x128;
+inline constexpr u32 ExtraView = 0x130;
+inline constexpr u32 DepthOnlyOffset = 0x40; // ColorViews/ColorMip + this = the depth target's
+inline constexpr u32 HasDepthVf = 0x68;
+inline constexpr u32 HasStencilVf = 0x78;
+} // namespace RtSet
+namespace RtDesc {
+inline constexpr u32 FirstColor = 0x0;
+inline constexpr u32 Depth = 0x40;
+} // namespace RtDesc
 namespace Resource {
 inline constexpr u32 UavFrameStamp = 0x18; // [[view+0x10]+0x18] = frame counter (UAV flush)
 inline constexpr u32 TrackFlags = 0xc;     // u8: bit1 = tracked per frame, bit3 = count inline at +0x20

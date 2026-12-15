@@ -42,24 +42,24 @@ RunResult RunNativeBatch(u64 id, u32 generation, Device& device) {
         const Op& op = batch->ops[batch->next];
         bool supported = true;
         bool blocked = false;
-        std::visit(Overloaded{
-                       [&](const OpDispatch& o) { device.Dispatch(o.cs, o.groups); },
-                       [&](const OpDispatchIndirect& o) {
-                           device.DispatchIndirect(o.cs, o.args_address, o.args_offset);
-                       },
-                       [&](const OpBarrier& o) { device.Barrier(o); },
-                       [&](const OpWriteLabel& o) { device.WriteLabel(o); },
-                       [&](const OpWaitLabel& o) { blocked = !device.LabelReady(o); },
-                       [&](const OpGdsCounters& o) { device.GdsCounters(o); },
-                       [&](const OpCopyBuffer& o) { device.CopyBuffer(o); },
-                       [&](const OpClear& o) { supported = device.Clear(o); },
-                       [&](const OpEliminateColorClear& o) {
-                           supported = device.EliminateColorClear(o);
-                       },
-                       [&](const OpCopyImage& o) { supported = device.CopyImage(o); },
-                       [&](const OpDraw& o) { supported = device.Draw(o); },
-                   },
-                   op);
+        std::visit(
+            Overloaded{
+                [&](const OpDispatch& o) { device.Dispatch(o.cs, o.groups); },
+                [&](const OpDispatchIndirect& o) {
+                    device.DispatchIndirect(o.cs, o.args_address, o.args_offset);
+                },
+                [&](const OpBarrier& o) { device.Barrier(o); },
+                [&](const OpWriteLabel& o) { device.WriteLabel(o); },
+                [&](const OpWaitLabel& o) { blocked = !device.LabelReady(o); },
+                [&](const OpGdsCounters& o) { device.GdsCounters(o); },
+                [&](const OpCopyBuffer& o) { device.CopyBuffer(o); },
+                [&](const OpClear& o) { supported = device.Clear(o); },
+                [&](const OpEliminateColorClear& o) { supported = device.EliminateColorClear(o); },
+                [&](const OpCopyImage& o) { supported = device.CopyImage(o); },
+                [&](const OpDraw& o) { supported = device.Draw(o); },
+                [&](const OpSetContextRegs& o) { supported = device.SetContextRegs(o); },
+            },
+            op);
         if (blocked) {
             ++g_stats.blocked;
             return RunResult::Blocked;
