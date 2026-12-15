@@ -1104,3 +1104,314 @@ What I suggest for the native path (I):
   or reads it on the CPU.
 - That the compiler never computes a ring address another way (for example with lea chains). The
   search covered `imul r, r, 0x98` only, which is how every known site does it.
+
+## 2026-12-15 1:20 PM ET: Q21, broken goal UI and full-screen rainbow flashes (ring-resident on)
+
+Static read of eboot 1.00 (RVAs from image base 0). C = read in the code. I = inferred.
+"Rings" means the InstanceBuffer / InlineVertexBuffer rings of Q17 and Q20 (draw contexts in
+owner `[eboot+0xbbea7f8]`, vtable 0xa4a1538). G4 means the legacy G4GPU render context
+(vtable 0xa4b1a50, slot numbers as in CONTEXT_SLOTS.md). Shader ids are djb2-xor of
+`ShaderProgram_<Name>`, each checked against the eboot string.
+
+**Short answer.**
+- The goal overlay itself ("1ST ASSIST / 2ND ASSIST") is Scaleform UI. It is recorded through
+  RC2 IR by the Scaleform writer (0x8cff2e0-0x8d18350), and its per-draw data comes from the RC2
+  per-thread upload pages, not from the rings (C, part 1). So ring-resident cannot hand the UI bad
+  vertices directly.
+- There is no G4 "goal overlay" pass. The G4 passes that make the final screen colour are
+  FinalPostMain, HdrToSdr (which also takes the post-FX screen grabs), CrossFadeDraw,
+  GammaCorrectedOutput and OffscreenFinal (C for names, shaders and markers, part 2). None of
+  them reads a ring: their quads are slot 67 draws with no vertex buffer, or slot 64 drawUP whose
+  vertices go to the upload pages (C).
+- The only ring readers are mesh draws: the draw recorder 0x5acf940 (ctx vf8 / vf9) and the
+  mesh path 0x6d7ea50 (MeshCompute, ExpressionShaderMainOpaquePass, ForwardEmissive) (C, Q20 and
+  part 3). So a ring fault shows up as mesh geometry with wrong instance transforms or vertices:
+  huge stretched triangles across the whole screen in mixed colours. That fits "full-screen
+  rainbow flashes" well (I).
+- Most likely cause of the flashes (I): a ring page's host copy is overwritten or freed while
+  a submit that reads it is still on the GPU. Two ways from the earlier answers: (a) ring f is
+  rewritten 3 frames later with no guest fence (Q17), so a resident buffer shared by frames N and
+  N+3 races if the host GPU runs more than 2 frames behind; (b) a context rebuild (vf29) frees
+  all 3 frames' pages at once with no fence (Q20), and the new contexts get new pages at once.
+- The goal strips are a separate, older bug (they came before ring publication). Best lead stays
+  the crossfade screen grab of Q18, now traced to code (part 4). A shared recycled target exists:
+  the frame-graph transient pool (Q14). It can explain both black strips and rainbow noise if a
+  texture that must live across frames sits in that range (part 5).
+
+### 1. The goal overlay is Scaleform on upload pages (C)
+
+- G4GPU_MAP.md (C there): Scaleform UI goes through RC2 (Scaleform::PipelineState 0x8d00c80 and
+  0x8d14760), and Scaleform writes IR itself.
+- In 0x8cff2e0-0x8d18350 the only calls into the RC2 bridge are 41 calls to the IR chunk grow
+  0x5a338f0, 3 calls to the transient page refill 0x5a339e0 (0x8d0703a, 0x8d0705b in 0x8d06eb0;
+  0x8d16674 in 0x8d16110) and 1 call to 0x5a33a20 (0x8d06c00). It never calls the ring draw
+  recorder 0x5acf940, the ring overflow 0x5ace000 or 0x6d7ea50 (C, direct call scan).
+- 0x5a339e0 is the per-thread upload page refill of Q17 part 2: `rec+0x10 = mgr(rec+0)->vf0(size)`
+  after releasing the old page (C). So Scaleform's per-draw memory is RC2 upload pages, which are
+  not in VideoShared (Q17).
+- The text and textures of the overlay are Scaleform assets, not in the eboot. I could not trace
+  which render target Scaleform draws into (I: the backbuffer after the post chain).
+
+### 2. The G4 passes that make the final screen colour (C unless marked)
+
+Frame-graph passes are objects whose vtable slot 3 is the execute; the setup function stores the
+vtable. Marker = the name passed to slot 48 beginDrawEvent, or to slot 67 draw, or in the drawUP
+descriptor.
+
+| pass (string) | setup / execute | what it draws | shader (id) | markers |
+|---|---|---|---|---|
+| FinalPostMain | 0x5aad170 / 0x5aab7a0 (vt 0xa4a0c98) | tonemap / grade, calls 0x5aac190 | FinalPost (0x0d66b7b3) | `drawFinalPost` |
+| GammaCorrectedOutput | 0x6d93fa0 / 0x6d945d0 (vt 0xa569830) | also calls 0x5aac190; 0x6d93dc0 calls the PQ helper | FinalPost; ConvertToPq | `drawFinalPost`, `drawTexture2dToPq` |
+| HdrToSdr | 0x171ebc0 sets up "postFxScreenGrabs" and "GenerateHdrToSdrLutPass" / execute 0x171f740 | full-screen HdrToSdr (slot 67, prim type 3, count 1, no VB) into a set from BackbufferTexture (0x5a913b0), then the post-FX grabs: 0x5aa87a0, 0x5ab49c0, BuildAlphaFromDepthTri (slot 67, type 5), 0x5ab5550 FXAA, then slot 41 generateMips on the grab | HdrToSdr (0x58538187), Tex2dConstantAlpha (0x8457bed2) or Tex2dSaturateAlpha (0x3fd88a7d), ConvertFromPq (0xf9aba627), FXAA (0x79962779) | `HdrToSdr`, `drawTexture2dConstantAlpha`, `drawTexture2dSaturateAlpha`, `drawTexture2dFromPq`, `BuildAlphaFromDepthTri`, `drawFxaa`, `generateMipmaps` |
+| (noPostFxScreenGrabs) | 0x171e870 | list of grab passes taken before post FX | - | - |
+| CrossFadeDraw | 0x1709680 / 0x170b250 (vt 0xa2f8788) | part 4 | ConvertToPq, ConvertFromPq, Tex2dConstantAlpha | `drawTexture2dToPq`, `drawTexture2dFromPq`, `drawTexture2dConstantAlphaCustomBlend`, `copyResource %s to %s` |
+| OffscreenFinal | 0x170b920 / 0x170c0b0 (vt 0xa2f87b8) | linear-to-sRGB blit, then FXAA (0x5ab5550 called at 0x170c280) | - | `drawTexture2dBlendLinearToSRGB`, `drawFxaa` |
+
+How the quads are drawn (C): the helpers 0x5ab4860 / 0x5ab49c0 / 0x5ab3550 / 0x5aa87a0 end in
+0x5a950d0, which builds a "screenRenderQuad2d" (or 3d / Cube) descriptor and calls slot 64
+drawUP. Slot 64 copies its vertices through device vf43 (0x5c01070), the per-thread upload pages.
+HdrToSdr and BuildAlphaFromDepthTri use slot 67 with no vertex buffer. No final-colour pass binds
+a ring.
+
+Expected order (I, from what each pass reads and writes; I did not walk the frame-graph build):
+FinalPostMain -> HdrToSdr (HDR to SDR into the backbuffer set, then post-FX grabs and their mips)
+-> CrossFadeDraw (blends a saved grab over the frame) -> GammaCorrectedOutput / OffscreenFinal
+(only in some output modes) -> Scaleform UI through RC2 -> flip. Log the markers above for one
+frame to confirm it.
+
+Frame-graph resource lookup inside an execute (C, 0x170b2a6-0x170b2d0 and the same in HdrToSdr):
+a handle is {u32, u16 index}; the resource is `[[[exec]+0]+8] + index*0x70`, field +0x48, or
++0x08 when +0x48 is null. Log that pointer to identify targets across frames.
+
+### 3. Which draws read the rings (C, from Q20 plus callers)
+
+- 0x5acf940 is reached only from ctx vf8 0x5acea20 and vf9 0x5aceec0 (C). Those are virtual slots
+  of the RC2 bridge draw context, used by the main mesh path (G4GPU_MAP: 0x5aea760, 0x5ad4e90).
+- 0x6d7ea50 (global context `[0xb95ddc0]`) is called from 0x6d441a0, 0x6d7a7a0, 0x6d7b110,
+  0x6d7e810, 0x6d83330, 0x6d83f90 and 0x6d86fb0, all in the MeshCompute /
+  ExpressionShader* region (0x6d40000-0x6d88000) (C for the callers, I for the region's meaning
+  from its named neighbours).
+- So with ring-resident on, a bad ring read moves or stretches meshes (players, crowd, boards,
+  glass), it does not change UI quads or post-FX quads.
+
+### 4. CrossFadeDraw, the goal-transition crossfade (C unless marked)
+
+Setup 0x1709680:
+- Reads the crossfade data (r13) and its grab object `[r13+0x10]`. It calls the grab's vf6 with
+  width `[r13+0x240]` and height `[r13+0x244]` (0x17097af-0x17097c0) and imports the returned
+  texture into the frame graph with 0x5a48750 (0x17097d3). So the grab texture is owned by the
+  crossfade, kept across frames, not by this frame's graph.
+- Writes the scene colour (0x5a576c0 flag 0x10, handle at pass+0x174) and reads the grab
+  (0x5a5da00, pass+0x17a).
+- When the output mode byte (entity+0x2041, saved at pass+0x18c) differs from the mode the grab
+  was saved in (`[r13+0x24c]`), it creates a frame-graph transient with the grab's description
+  (0x5a5aee0, desc field +0x0c = 1, +0x28 = 0x28) and writes it with flag 0x12 (pass+0x180),
+  0x1709a39-0x1709afe.
+- Alpha: `[rbx+0x21a0]`; a 3-frame hold counter at `[r13+0x248]` (0x170972e: set to 3, then
+  decremented each frame, alpha forced to a constant while it runs). This is the "opaque frames"
+  part of the crossfade.
+
+Execute 0x170b250:
+1. Mode changed: slot 31 copyResource(dst = pass+0x180 transient, src = grab) at 0x170b37f or
+   0x170b426, then set the grab as the render target (slot 53) and draw the transient back into it
+   with ConvertToPq (0x5ab4860, called at 0x170b55e) or ConvertFromPq (0x5ab49c0, at 0x170b642).
+2. Every crossfade frame: set the scene target (slot 53 at 0x170b6d1), blend on, depth off, and
+   draw the grab over the frame with Tex2dConstantAlpha
+   (`drawTexture2dConstantAlphaCustomBlend`, 0x5ab3550 called at 0x170b820).
+
+Why this matters for the strips: for the hold frames the grab is drawn at full alpha over the
+whole frame. Any part of the grab the native path never wrote, or wrote into another image, shows
+up as black (zero) or as whatever else lives in that memory. That is the Q18 footprint.
+
+What I could not find: the pass that first fills `[r13+0x10]` (the grab capture). The grab passes
+in the "noPostFxScreenGrabs" / "postFxScreenGrabs" lists (0x171e870, 0x171ebc0) are the likely
+writers (I: they draw Tex2dConstantAlpha into a target and generate its mips), but I did not tie
+a list entry to the crossfade object.
+
+### 5. One recycled target that fits both symptoms (I)
+
+- Q14 put frame-graph transients in the Ps4TransientTexturePool range (base `[pool+0xa8]`,
+  0x1100000000 in khat2) and advised "contents never need to survive a frame". That advice is
+  only right for true transients. A grab kept by the crossfade (part 4) or by a screen-grab
+  handle must survive 4 to 10 frames. **Correction to Q14:** if the grab's GPU address is inside
+  the transient range, the native pool must not recycle or drop that image while the crossfade
+  holds it. Check the address first (test step 3).
+- If a pooled image is handed to another description (another format, or a DCC-compressed
+  target) and then sampled full-screen, the result is the classic rainbow noise: packed float or
+  compressed bytes read as 8-bit colour. Missing pages read as black. One bug, both looks.
+- The CrossFadeDraw mode-change path (part 4 step 1) also creates a fresh transient and copies
+  into it with slot 31. If the native copyResource does not handle that texture path (G4 builds
+  Gnm texture descriptors for it), the converted grab is garbage for that frame.
+
+### 6. How the earlier ring answers point at the flashes (I)
+
+1. Ring reuse every 3rd frame (Q17): the guest rewrites ring f in ctx vf5 three frames later. If
+   ring-resident keeps one host buffer per guest page and copies into it at each submit, a host
+   GPU more than 2 frames behind reads the new bytes in an old frame's draws: wrong instances for
+   one frame, then fine. That is a "random flash".
+2. Rebuild without a fence (Q20): vf29 0x5acba30 rebuilds when `[owner+0xa0]` is set, differs
+   from `[owner+0x98]`, and any of fields +0x70, +0x94, +0x98, +0x9c, +0xa8, +0xd0 or byte +0x111
+   differs, or when the vector is empty (C, 0x5acba4f-0x5acbb15). It then unmaps and releases
+   every page of all 3 frames at once. A resident host buffer freed on that onDestroy, or reused
+   for a new page at the same address, while frames N-1 and N-2 are still on the GPU, gives the
+   same flash. I could not confirm when render settings change in a match (a goal cinematic is a
+   candidate, which would make flashes cluster around goals).
+3. Shared edge pages (Q18 part 3): rings are 32-byte aligned, so a draw whose instance offset
+   falls in the first or last 4 KB of a ring page may be resolved to the tracked neighbour's
+   buffer instead of the resident one. If that copy is older, that draw alone is wrong.
+4. Not a cause: the post-FX and UI passes (parts 1 and 2), since none of them reads a ring.
+
+### 7. A short test to tell the causes apart
+
+Run the goal-scored scene (dc-smoke1 shot 11) twice, ring-resident off and on, and keep 12
+consecutive frames around the goal in both.
+
+1. Rings or not. Off: flashes gone, strips still there -> the strips are the old bug, the
+   flashes are the rings. Both still there with rings off -> neither is the rings; go to step 3.
+2. Which ring fault (rings on):
+   - Log per frame: host frames in flight at each submit, `[owner+0x310]`, the begin pointer of
+     `[owner+0x800]` and the first context pointer (a change = rebuild), and each submit's ring
+     page list. Mark the flash frames from the capture.
+   - Flash in the frame right after a rebuild -> cause 6.2. Keep snapshots and their host buffers
+     until that submit's fence, as Q20 said.
+   - Flashes only when frames in flight > 2 -> cause 6.1. Snapshot into a per-submit copy, or wait
+     for the fence of submit N-3 before writing ring f.
+   - Flash draws whose instance offset is within 4 KB of a page start or end -> cause 6.3.
+   - Quick check without logging: cap host frames in flight to 1. If the flashes stop, it is 6.1
+     or 6.2.
+3. Strips and grab (either mode):
+   - Log the resource pointer (part 2 lookup) of the CrossFadeDraw read handle pass+0x17a, the
+     transient pass+0x180, and `[r13+0x10]`, plus the GPU address of the grab image. If the
+     address is inside `[pool+0xa8]` .. +1 GB, check that the native pool kept that image across
+     the hold frames.
+   - Compare the grab image's contents (dump it) at the `drawTexture2dConstantAlphaCustomBlend`
+     marker with the frame shown 1 to 4 frames before. Black blocks in the dump -> the capture did
+     not write them; rainbow in the dump -> the image memory was reused by another target.
+   - In the same frames, log every slot 31 copyResource with source and destination, and whether
+     `drawTexture2dToPq` / `drawTexture2dFromPq` ran (mode-change path).
+4. Order check: log the marker names of part 2 in one goal frame and one normal frame to confirm
+   the order there, and send them back if they differ from it.
+
+### What I could not confirm
+
+- Which pass first fills the crossfade grab, and whether its image is in the transient range.
+- The full frame-graph order of the final passes; part 2 gives the order implied by what they
+  read and write.
+- When render settings change during a match (what triggers the vf29 rebuild).
+- That Scaleform never reads a VideoShared buffer that sits next to a ring page (its textures and
+  any constant buffers were not traced).
+- The laptop's ring-resident code is not on GitHub, so I could not check how it keeps or frees
+  host buffers; the causes in part 6 are written against the design described in Q17 and Q20.
+
+## 2026-12-15 1:25 PM ET: Q22, the cyan/magenta false-colour flash (clean main 4630822a0)
+
+Same rules as Q21: static read of eboot 1.00, C = read in the code, I = inferred.
+
+**Short answer.**
+- Best lead: the **HdrToSdr colour LUT**. HdrToSdr maps the HDR scene to the SDR backbuffer
+  through a LUT texture. That LUT is a persistent texture that a compute pass rewrites only on
+  some frames, and the HUD is drawn after it. A bad or stale LUT for a few frames gives exactly
+  "scene still readable but in false colour, HUD normal, clears at once" (I, from the code in
+  parts 1 and 2).
+- Q22 changes the Q21 verdict: the flash happened on clean main with intact skaters and boards,
+  so it is not ring geometry (Q21 part 6). Rings stay a possible extra fault only when
+  ring-resident is on.
+- The black strips that grow from the centre to full black over several frames match a designed
+  wipe, not corruption. That reverses the Q18 "corruption" guess for that case (part 4).
+
+### 1. HdrToSdr reads a persistent LUT (C)
+
+HdrToSdr setup 0x171ebc0, part from 0x171ec75:
+- The LUT texture pointer lives at `[state+0x50]` (state = r8 / r12 there). If it is null, setup
+  builds a texture description on the stack and creates it with device vf26 (`call [rax+0xd0]`
+  at 0x171ed10, device = G4GPU global 0xbcb6a70). It AddRefs the new one (vf 0x18), Releases the
+  old one (vf 0x20), stores it at `[state+0x50]` and resets 4 cached floats at `[state+0x58]` to
+  a sentinel (0x171ed4c). So the LUT is a G4 texture that lives for the whole run, not a
+  frame-graph transient.
+- Every frame it imports the LUT into the frame graph (0x5a48750 at 0x171ed7d).
+- It reads a float from the settings object r14 at +0xb4 (0x171ed51). r14 has `GameRenderSettings`
+  layout in our type dump, where +0xb4 is `DisplayMappingSdrPeakLuma` (I: the field name matches;
+  the pointer is filled at run time, so I could not tie the object to that class in a static read).
+- It gets an index with device vf14 (`call [rax+0x70]` at 0x171ed8f, which returns
+  `[dev+0x71c]`) and compares the float with the cached one at `[state+0x58+idx*4]`
+  (0x171ed9f-0x171edac). Same value: no LUT update. Different: it stores the new value and adds
+  **GenerateHdrToSdrLutPass** (vtable 0xa2f5840, setup inline 0x171edcf-0x171ef84). That pass keeps
+  the float at pass+0x178, the settings pointer at pass+0x180, and writes the LUT handle with
+  0x5a576c0 flag 0x20 (UAV write), handle at pass+0x172.
+- GenerateHdrToSdrLutPass execute 0x17205e0: compute shader GenerateMergePlanesLut (0xb034f3bc,
+  variant byte pass+0x17b), LUT bound as UAV (stage 5, slot 0), 16 bytes of constants, dispatch
+  (1, 16, 32) with marker `HdrToSdrLutGeneration`.
+
+So a LUT write happens on the first frame, after any change of that float, and once for each
+new value of `[dev+0x71c]` (up to 4 cached values, I: 4 slots of 16 bytes at +0x58). I did not
+find what writes `[dev+0x71c]`; if it changes during play, or the native path resets it, the LUT
+is regenerated on those frames.
+
+### 2. The HdrToSdr pass itself (C)
+
+The HdrToSdr pass object (setup 0x171efaf-0x171f252, execute 0x171f740):
+- pass+0x18c: the LUT handle from step 1 (0x5a5d970 with flag 2 at 0x171f148; after a generate
+  pass, this is the generate pass's write version).
+- pass+0x180: read (0x5a5da00) of the scene colour from the list entry +0x10;
+  pass+0x186: read of the entry +0x30.
+- byte pass+0x1b0 = `[entity+0x2044]` decides whether the HdrToSdr draw runs (0x171fa18).
+- Execute: resolves pass+0x180 to t0 and pass+0x18c to t1 (lookup at 0x171f97b-0x171f9ca), sets
+  the backbuffer set (0x5a913b0 at 0x171fa0b), shader HdrToSdr 0x58538187 (slot 0x240 at
+  0x171faf6), **PS texture slot 0 = scene colour, slot 1 = LUT** (slot 0x340 at 0x171fb0e and
+  0x171fb29, stage 1), two samplers (0x348), then the full-screen draw `HdrToSdr` (slot 67 at
+  0x171fbfd, prim type 3, 1 instance, no vertex buffer).
+- After it come the post-FX grabs, FXAA and mips (Q21 part 2), then Scaleform UI. So a bad LUT
+  colours the whole 3D frame and leaves the HUD alone, which is what the samples show.
+
+### 3. Why this fits the samples, and what in the native path could break it (I)
+
+- False colour with the picture still readable means each pixel's colour went through a wrong
+  mapping, not wrong geometry or wrong pixels. A LUT that is garbage, half-written, read with the
+  wrong format, or read with the wrong tiling (3D or 2D-array layout read as linear) does that.
+  The alternating horizontal cyan/magenta lines fit a tiling or slice mix-up: neighbouring rows
+  land in different LUT rows or slices.
+- It clears at once because the next frame either reads a finished LUT or skips regeneration.
+- Things to rule out in the native path, most likely first:
+  1. The compute write to the LUT is not finished, or not visible, before the HdrToSdr pixel
+     shader reads it (no compute-to-graphics wait, or a cached host image of the LUT not
+     refreshed after a GPU write). The frame graph orders this through the flag 0x20 write and
+     the read at pass+0x18c; the native backend has to turn that into a barrier.
+  2. The LUT texture is created through device vf26 outside the frame graph. If the native
+     texture cache keys it by guest address and the address gets reused or the image is evicted,
+     HdrToSdr samples another image's memory.
+  3. GenerateMergePlanesLut's UAV view or the LUT's sampled view uses a different format or
+     layout from the one the guest created.
+  4. `[dev+0x71c]` changing between frames, so the LUT is rebuilt more often than once.
+- The vertical bands converging at the centre of the ice may be the scene itself (rink lines and
+  boards in perspective) seen through the bad mapping. I could not rule out a motion-vector or
+  exposure read; FinalPostMain (shader FinalPost 0x0d66b7b3, 6 PS textures, slots 0-5) is the
+  second place to look if the LUT checks clean.
+
+### 4. The black strips on a goal (I)
+
+Strips that grow from the centre to full black over several frames are how a designed wipe
+looks. The goal transition uses NhlWipe with the TransitionWipeColors_Full_Black colour set
+(Q18), and the crossfade then holds the grab opaque for 3 frames (Q21 part 4). So I'd treat the
+wipe as intended unless the black stays after the cut, or the strips come back as blocks rather
+than one growing shape. Compare with the same goal on the emulated path to be sure.
+
+### 5. Short test
+
+1. Log each frame: whether `HdrToSdrLutGeneration` dispatched, the value of `[dev+0x71c]`, and
+   the float written to GenerateHdrToSdrLutPass+0x178. Mark the flash frames. If every flash
+   frame is a LUT frame, or the frame right after one, the lead holds.
+2. On one flash frame and one good frame, dump the LUT texture (`[state+0x50]`, its GPU address
+   and size) at the `HdrToSdr` marker. Garbage or a half-filled LUT -> cause 3.1 or 3.3; a good
+   LUT -> look at t0 and FinalPostMain instead.
+3. Force a full GPU wait between the `HdrToSdrLutGeneration` dispatch and the `HdrToSdr` draw.
+   Flashes gone -> cause 3.1, and the fix is a proper compute-to-graphics barrier there.
+4. Log the LUT's guest address and host image id every frame. A change while `[state+0x50]`
+   stays the same -> cause 3.2.
+
+### What I could not confirm
+
+- That r14 is the GameRenderSettings object (only the field layout matches).
+- What `[dev+0x71c]` means and what writes it.
+- The LUT's exact format and size (the description is copied from rodata at 0x171ecda, not
+  decoded here).
+- That no other pass reads the LUT.
