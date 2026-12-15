@@ -686,6 +686,9 @@ struct SignalImpl : public PageManager::Impl {
             last_fault_page = page;
             return handled;
         } else {
+#ifdef _WIN32
+            Core::NativeRc2::ObserveSharedVectorReadFault(addr);
+#endif
             return rasterizer->ReadMemory(addr, size, is_gpu_thread);
         }
         return false;

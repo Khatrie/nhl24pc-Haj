@@ -8,17 +8,18 @@
 #include <functional>
 #include <magic_enum/magic_enum.hpp>
 
-#include "common/diag_log.h"
 #include "common/alignment.h"
+#include "common/diag_log.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
 #include "core/memory.h"
+#include "core/native_rc2.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/perf_counters.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -540,6 +541,7 @@ BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAd
         auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
         memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
                                 copy.size);
+        Core::NativeRc2::NoteSharedVectorGpuWrite(arena_base + copy.srcOffset, copy.size);
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, false);
     return DownloadResult::Sync;
@@ -802,6 +804,7 @@ void BufferCache::ReadbackThread(std::stop_token stoken) {
             memory->TryWriteBacking(dst_addr,
                                     slot->download.mapped + (copy.dstOffset - slot->download.offset),
                                     copy.size);
+            Core::NativeRc2::NoteSharedVectorGpuWrite(arena_base + copy.srcOffset, copy.size);
         }
         readbacks_ready.fetch_add(1, std::memory_order_release);
         slot->state.store(PendingReadback::State::Ready, std::memory_order_release);

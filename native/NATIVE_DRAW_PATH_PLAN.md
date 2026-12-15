@@ -135,3 +135,39 @@ the latter alone won't remove the hot `ObtainBuffer` path. Keep protection until
 have passed verification and remaining reads/writes of the mirrored range are accounted for.
 The baseline log shows a dedicated `0xae0000` mapping for this buffer; check ownership of
 the padding and aliases before changing permissions on the rounded boundary pages.
+
+### Publication verifier (`NHLPORT_SHARED_VECTOR_VERIFY=1`)
+
+At every GNM graphics submit (`PerformSubmit`) and async compute doorbell (`sceGnmDingDong`),
+under the submit lock, the verifier reads the whole mapping, copies the ranges reserved since
+the previous submit from it into a shadow and compares shadow and mapping. A difference means
+bytes changed outside every range reserved since the previous submit. Protection and bindings
+are unchanged.
+
+`codex-main-shared-vector-publish2` (60 Hz CPU-vs-CPU, exit 0): 0 mismatches through boot and
+menus (first 11,000 submits); in the match **1,626 of 26,400 submits mismatched**, all first
+differences at async compute submits and none inside a still-pending reservation. Reserved
+ranges averaged ~136 KB per submit (3.58 GB over 26,400). So a snapshot of the reserved ranges
+at the previous submit is not enough. Candidates: CPU writes that land after a later submit
+into a range reserved earlier (late writes), or GPU readbacks into guest memory (the probe run
+logged `DownloadMemory` ranges inside the buffer). The next run adds a histogram of changed
+16-byte vectors by submits since their last reservation, which separates the two.
+
+Follow-ups, each a 60 Hz CPU-vs-CPU match that exited 0:
+
+- `publish3` (age histogram): of the changed 16-byte vectors outside current reservations,
+  **none** were reserved 1-4 submits earlier; 1.74M were 5-8, 2.43M 9-64, 0.88M older, 478
+  never reserved. Not late CPU writes.
+- `publish4` (the buffer cache's readback write-backs into the mapping also fed to the
+  shadow): **0 mismatches over 26,400 submits**; 77.7 MB of GPU write-back. Every CPU change
+  is inside an allocator reservation made since the previous GNM submit; every other change is
+  GPU output copied back by the emulator.
+- `publish5` (fault counters for the range): **0 read faults, 383,522 write faults**. The CPU
+  never reads GPU-written bytes here. Readbacks happen only because CPU writes land in pages
+  that also hold GPU-written bytes, and page-granular upload would otherwise clobber them.
+
+Native design that follows: the device buffer is the only copy of GPU-written bytes; the CPU
+side is published byte-exact from the allocator reservations at each GNM submit (copied out at
+the submit, so later reuse can't race), and the range is never protected, tracked, uploaded
+page-wise or read back.
+

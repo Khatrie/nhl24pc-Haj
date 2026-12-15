@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include <xbyak/xbyak.h>
 
 #ifdef _WIN32
@@ -91,7 +92,8 @@ std::unordered_map<u64, u32> signatures;
 #ifdef _WIN32
 constexpr u64 SharedVectorAllocator = 0x5a16f10;
 constexpr u64 SharedVectorBase = 0x10de000000;
-constexpr u64 SharedVectorEnd = SharedVectorBase + 712000 * 16;
+constexpr u32 SharedVectorSize = 712000 * 16;
+constexpr u64 SharedVectorEnd = SharedVectorBase + SharedVectorSize;
 constexpr u64 SharedVectorBaseOffset = 0x100;
 constexpr std::array<u8, 27> SharedVectorSignature{
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48,
@@ -108,6 +110,8 @@ struct FreeExecutablePage {
 std::unique_ptr<u8, FreeExecutablePage> shared_vector_trampoline;
 std::atomic<bool> shared_vector_probe{};
 std::atomic<u64> shared_vector_matched_faults{};
+std::atomic<u64> shared_vector_read_faults{};
+std::atomic<u64> shared_vector_write_faults{};
 std::atomic<u64> shared_vector_other_faults{};
 std::atomic<u64> shared_vector_first_other_fault{};
 std::atomic<u64> shared_vector_first_other_pc{};
@@ -115,6 +119,153 @@ std::atomic<u64> shared_vector_allocations{};
 std::atomic<u64> shared_vector_allocated_bytes{};
 thread_local u64 shared_vector_last_begin{};
 thread_local u64 shared_vector_last_end{};
+
+struct SharedVectorRange {
+    u32 begin;
+    u32 end;
+};
+
+struct SharedVectorVerifier {
+    std::mutex mutex;
+    std::vector<SharedVectorRange> pending;
+    std::vector<SharedVectorRange> gpu_pending;
+    u64 gpu_bytes{};
+    std::vector<SharedVectorRange> publishing;
+    std::vector<u8> shadow;
+    std::vector<u8> snapshot;
+    std::vector<u32> published_at;
+    std::array<u64, 8> late_by_age{};
+    u64 graphics{};
+    u64 compute{};
+    u64 mismatches{};
+    u64 pending_first_gap{};
+    u64 failed_reads{};
+    u64 total_bytes{};
+    bool seeded{};
+
+    void NoteGpuWrite(u32 begin, u32 end) {
+        const std::scoped_lock lock{mutex};
+        gpu_pending.push_back({begin, end});
+    }
+
+    void Reserve(u32 begin, u32 end) {
+        const std::scoped_lock lock{mutex};
+        pending.push_back({begin, end});
+    }
+
+    // Both publication callers hold the GNM submit lock.
+    void Verify(bool async_compute) {
+        {
+            const std::scoped_lock lock{mutex};
+            if (!seeded && pending.empty()) {
+                return;
+            }
+            publishing.swap(pending);
+            for (const auto& range : gpu_pending) {
+                gpu_bytes += range.end - range.begin;
+            }
+            publishing.insert(publishing.end(), gpu_pending.begin(), gpu_pending.end());
+            gpu_pending.clear();
+        }
+        snapshot.resize(SharedVectorSize);
+        SIZE_T captured{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(SharedVectorBase),
+                               snapshot.data(), snapshot.size(), &captured) ||
+            captured != snapshot.size()) {
+            {
+                const std::scoped_lock lock{mutex};
+                pending.insert(pending.end(), publishing.begin(), publishing.end());
+                publishing.clear();
+            }
+            if (++failed_reads == 1) {
+                LOG_WARNING(Loader, "SharedVectorBuffer publication: cannot capture the mapping");
+            }
+            return;
+        }
+        if (!seeded) {
+            shadow = snapshot;
+            published_at.assign(SharedVectorSize / 16, 0);
+            seeded = true;
+            publishing.clear();
+            LOG_INFO(Loader, "SharedVectorBuffer publication: seeded at {} submission",
+                     async_compute ? "async compute" : "graphics");
+            return;
+        }
+        ++(async_compute ? compute : graphics);
+        std::ranges::sort(publishing, {}, &SharedVectorRange::begin);
+        const size_t reservations = publishing.size();
+        u64 bytes = 0;
+        for (size_t i = 0; i < reservations;) {
+            auto [begin, end] = publishing[i++];
+            while (i < reservations && publishing[i].begin <= end) {
+                end = std::max(end, publishing[i++].end);
+            }
+            std::memcpy(shadow.data() + begin, snapshot.data() + begin, end - begin);
+            std::fill(published_at.begin() + begin / 16, published_at.begin() + (end + 15) / 16,
+                      static_cast<u32>(graphics + compute));
+            bytes += end - begin;
+        }
+        total_bytes += bytes;
+        publishing.clear();
+
+        const u64 submits = graphics + compute;
+        const auto count_late_vectors = [&] {
+            for (u32 v = 0; v < published_at.size(); ++v) {
+                if (std::memcmp(shadow.data() + v * 16, snapshot.data() + v * 16, 16) == 0) {
+                    continue;
+                }
+                const u32 at = published_at[v];
+                const u64 age = submits - at;
+                const size_t bucket = at == 0     ? 0
+                                      : age <= 4  ? age
+                                      : age <= 8  ? 5
+                                      : age <= 64 ? 6
+                                                  : 7;
+                ++late_by_age[bucket];
+            }
+        };
+        if (std::memcmp(shadow.data(), snapshot.data(), snapshot.size()) != 0) {
+            ++mismatches;
+            count_late_vectors();
+            const auto [expected, actual] = std::ranges::mismatch(snapshot, shadow);
+            const u32 offset = static_cast<u32>(expected - snapshot.begin());
+            bool pending_range{};
+            {
+                const std::scoped_lock lock{mutex};
+                pending_range = std::ranges::any_of(pending, [offset](const auto& range) {
+                    return range.begin <= offset && offset < range.end;
+                });
+            }
+            pending_first_gap += pending_range;
+            if (mismatches <= 8) {
+                LOG_WARNING(Loader,
+                            "SharedVectorBuffer publication: {} submit {} missing change at "
+                            "{:#x}: captured {:#x}, replayed {:#x} ({} reservations, {} bytes, "
+                            "first gap in pending range: {})",
+                            async_compute ? "async compute" : "graphics", submits,
+                            SharedVectorBase + offset, *expected, *actual, reservations, bytes,
+                            pending_range);
+            }
+            shadow.swap(snapshot);
+        }
+        if (submits % 600 == 0) {
+            LOG_INFO(Loader,
+                     "SharedVectorBuffer publication: {} graphics, {} compute, {} mismatched, "
+                     "{} read faults, {} write faults, {} first gaps pending, {} failed reads, {} "
+                     "coalesced bytes ({} GPU "
+                     "writeback); changed "
+                     "vectors by submits since last reservation 1:{} 2:{} 3:{} 4:{} 5-8:{} "
+                     "9-64:{} older:{} never:{}",
+                     graphics, compute, mismatches,
+                     shared_vector_read_faults.load(std::memory_order_relaxed),
+                     shared_vector_write_faults.load(std::memory_order_relaxed), pending_first_gap,
+                     failed_reads, total_bytes, gpu_bytes, late_by_age[1], late_by_age[2],
+                     late_by_age[3], late_by_age[4], late_by_age[5], late_by_age[6], late_by_age[7],
+                     late_by_age[0]);
+        }
+    }
+};
+std::unique_ptr<SharedVectorVerifier> shared_vector_verifier;
 
 u64 PS4_SYSV_ABI ProbeSharedVectorAllocation(u64 manager, u32 id, u32 count) {
     const auto allocate = reinterpret_cast<AllocateSharedVectors>(shared_vector_trampoline.get());
@@ -128,6 +279,10 @@ u64 PS4_SYSV_ABI ProbeSharedVectorAllocation(u64 manager, u32 id, u32 count) {
     }
     shared_vector_last_begin = address;
     shared_vector_last_end = address + size;
+    if (shared_vector_verifier) {
+        const u32 offset = static_cast<u32>(address - SharedVectorBase);
+        shared_vector_verifier->Reserve(offset, offset + static_cast<u32>(size));
+    }
     shared_vector_allocated_bytes.fetch_add(size, std::memory_order_relaxed);
     const u64 n = shared_vector_allocations.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16 || n % 0x4000 == 0) {
@@ -512,8 +667,12 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
 
 void InstallSharedVectorProbe(const Module& module) {
 #ifdef _WIN32
-    const char* enabled = std::getenv("NHLPORT_SHARED_VECTOR_PROBE");
-    if (!enabled || std::string_view{enabled} != "1" || module.name != "eboot.bin") {
+    const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::string_view{value} == "1";
+    };
+    const bool verify = enabled("NHLPORT_SHARED_VECTOR_VERIFY");
+    if ((!enabled("NHLPORT_SHARED_VECTOR_PROBE") && !verify) || module.name != "eboot.bin") {
         return;
     }
     const bool in_text = std::ranges::any_of(module.elf.GetProgramHeader(), [](const auto& phdr) {
@@ -553,6 +712,9 @@ void InstallSharedVectorProbe(const Module& module) {
         return;
     }
     shared_vector_trampoline = std::move(trampoline);
+    if (verify) {
+        shared_vector_verifier = std::make_unique<SharedVectorVerifier>();
+    }
     std::array<u8, SharedVectorPrologueSize> jump{};
     jump.fill(0x90);
     WriteAbsoluteJump(jump.data(), reinterpret_cast<u64>(&ProbeSharedVectorAllocation));
@@ -561,12 +723,45 @@ void InstallSharedVectorProbe(const Module& module) {
     ASSERT(VirtualProtect(entry, jump.size(), previous, &unused));
     ASSERT(FlushInstructionCache(GetCurrentProcess(), entry, jump.size()));
     shared_vector_probe.store(true, std::memory_order_release);
-    LOG_INFO(Loader, "SharedVectorBuffer probe: observing allocator at {:#x}", target);
+    LOG_INFO(Loader,
+             "SharedVectorBuffer probe: observing allocator at {:#x}, publication verify {}",
+             target, verify);
+#endif
+}
+
+void NoteSharedVectorGpuWrite(u64 address, u64 size) {
+#ifdef _WIN32
+    if (!shared_vector_verifier || address >= SharedVectorEnd ||
+        address + size <= SharedVectorBase) {
+        return;
+    }
+    const u64 begin = std::max(address, SharedVectorBase) - SharedVectorBase;
+    const u64 end = std::min(address + size, SharedVectorEnd) - SharedVectorBase;
+    shared_vector_verifier->NoteGpuWrite(static_cast<u32>(begin), static_cast<u32>(end));
+#endif
+}
+
+void VerifySharedVectorPublication(bool async_compute) {
+#ifdef _WIN32
+    if (shared_vector_verifier) {
+        shared_vector_verifier->Verify(async_compute);
+    }
+#endif
+}
+
+void ObserveSharedVectorReadFault(u64 address) {
+#ifdef _WIN32
+    if (address >= SharedVectorBase && address < SharedVectorEnd) {
+        shared_vector_read_faults.fetch_add(1, std::memory_order_relaxed);
+    }
 #endif
 }
 
 void ObserveSharedVectorWriteFault(u64 address, u64 pc) {
 #ifdef _WIN32
+    if (address >= SharedVectorBase && address < SharedVectorEnd) {
+        shared_vector_write_faults.fetch_add(1, std::memory_order_relaxed);
+    }
     if (address < SharedVectorBase || address >= SharedVectorEnd ||
         !shared_vector_probe.load(std::memory_order_acquire)) {
         return;

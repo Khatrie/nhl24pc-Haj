@@ -23,6 +23,9 @@ void InstallResourceObserver(Module* module);
 
 void InstallSharedVectorProbe(const Module& module);
 void ObserveSharedVectorWriteFault(u64 address, u64 pc);
+void ObserveSharedVectorReadFault(u64 address);
+void VerifySharedVectorPublication(bool async_compute);
+void NoteSharedVectorGpuWrite(u64 address, u64 size);
 
 /// Stage 2: installs the observer into PRX+0x400140 once createDevice has run, unless it is
 /// already ours. Cheap after the first success; safe to call from any thread.
