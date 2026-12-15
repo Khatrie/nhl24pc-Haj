@@ -21,6 +21,9 @@ void InstallIfEnabled(Module* module);
 /// eboot's default observer object (native_rc2_observer.cpp).
 void InstallResourceObserver(Module* module);
 
+void InstallSharedVectorProbe(const Module& module);
+void ObserveSharedVectorWriteFault(u64 address, u64 pc);
+
 /// Stage 2: installs the observer into PRX+0x400140 once createDevice has run, unless it is
 /// already ours. Cheap after the first success; safe to call from any thread.
 void EnsureResourceObserver();

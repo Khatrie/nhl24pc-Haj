@@ -94,6 +94,7 @@ void Linker::Execute(const std::vector<std::string>& args) {
 
     // Relocate all modules
     RelocateAllImports();
+    NativeRc2::InstallSharedVectorProbe(*module);
 
     // libkernel entry is responsible for initializing malloc-related elements of libSceLibcInternal
     // this is done through calling _malloc_init, and sceLibcInternalMemoryMutexEnable.

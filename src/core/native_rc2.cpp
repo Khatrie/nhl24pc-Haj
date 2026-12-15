@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +20,7 @@
 #endif
 
 #include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/types.h"
 #include "core/module.h"
@@ -85,6 +87,70 @@ bool skip_mode{};
 AmdGpu::PM4CmdNop::NativeIrPacketMode packet_mode = AmdGpu::PM4CmdNop::NativeIrCompacted;
 u64 excluded_signature = ~0ull;
 std::unordered_map<u64, u32> signatures;
+
+#ifdef _WIN32
+constexpr u64 SharedVectorAllocator = 0x5a16f10;
+constexpr u64 SharedVectorBase = 0x10de000000;
+constexpr u64 SharedVectorEnd = SharedVectorBase + 712000 * 16;
+constexpr u64 SharedVectorBaseOffset = 0x100;
+constexpr std::array<u8, 27> SharedVectorSignature{
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48,
+    0x83, 0xec, 0x28, 0x49, 0x89, 0xfd, 0x48, 0x81, 0xc7, 0x90, 0x00, 0x00, 0x00,
+};
+constexpr size_t SharedVectorPrologueSize = 17;
+
+using AllocateSharedVectors = u64 PS4_SYSV_ABI (*)(u64 manager, u32 id, u32 count);
+struct FreeExecutablePage {
+    void operator()(u8* page) const {
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+};
+std::unique_ptr<u8, FreeExecutablePage> shared_vector_trampoline;
+std::atomic<bool> shared_vector_probe{};
+std::atomic<u64> shared_vector_matched_faults{};
+std::atomic<u64> shared_vector_other_faults{};
+std::atomic<u64> shared_vector_first_other_fault{};
+std::atomic<u64> shared_vector_first_other_pc{};
+std::atomic<u64> shared_vector_allocations{};
+std::atomic<u64> shared_vector_allocated_bytes{};
+thread_local u64 shared_vector_last_begin{};
+thread_local u64 shared_vector_last_end{};
+
+u64 PS4_SYSV_ABI ProbeSharedVectorAllocation(u64 manager, u32 id, u32 count) {
+    const auto allocate = reinterpret_cast<AllocateSharedVectors>(shared_vector_trampoline.get());
+    const u64 address = allocate(manager, id, count);
+    shared_vector_last_begin = shared_vector_last_end = 0;
+    const u64 size = u64{count} * 16;
+    if (address < SharedVectorBase || address >= SharedVectorEnd || size == 0 ||
+        size > SharedVectorEnd - address ||
+        *reinterpret_cast<const u64*>(manager + SharedVectorBaseOffset) != SharedVectorBase) {
+        return address;
+    }
+    shared_vector_last_begin = address;
+    shared_vector_last_end = address + size;
+    shared_vector_allocated_bytes.fetch_add(size, std::memory_order_relaxed);
+    const u64 n = shared_vector_allocations.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || n % 0x4000 == 0) {
+        LOG_INFO(
+            Loader,
+            "SharedVectorBuffer probe: allocation {} id {} [{:#x}, {:#x}); requested {} bytes, "
+            "faults {} in latest same-thread range, {} outside (first {:#x} at pc {:#x})",
+            n, id, address, address + size,
+            shared_vector_allocated_bytes.load(std::memory_order_relaxed),
+            shared_vector_matched_faults.load(std::memory_order_relaxed),
+            shared_vector_other_faults.load(std::memory_order_relaxed),
+            shared_vector_first_other_fault.load(std::memory_order_relaxed),
+            shared_vector_first_other_pc.load(std::memory_order_relaxed));
+    }
+    return address;
+}
+
+void WriteAbsoluteJump(u8* code, u64 address) {
+    constexpr std::array<u8, 6> jump{0xff, 0x25, 0, 0, 0, 0};
+    std::memcpy(code, jump.data(), jump.size());
+    std::memcpy(code + jump.size(), &address, sizeof(address));
+}
+#endif
 
 struct EncoderLockSample {
     using Clock = std::chrono::steady_clock;
@@ -443,6 +509,80 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
 }
 
 } // Anonymous namespace
+
+void InstallSharedVectorProbe(const Module& module) {
+#ifdef _WIN32
+    const char* enabled = std::getenv("NHLPORT_SHARED_VECTOR_PROBE");
+    if (!enabled || std::string_view{enabled} != "1" || module.name != "eboot.bin") {
+        return;
+    }
+    const bool in_text = std::ranges::any_of(module.elf.GetProgramHeader(), [](const auto& phdr) {
+        return phdr.p_type == PT_LOAD && (phdr.p_flags & PF_EXEC) &&
+               phdr.p_vaddr <= SharedVectorAllocator &&
+               phdr.p_memsz >= SharedVectorAllocator - phdr.p_vaddr + SharedVectorSignature.size();
+    });
+    const u64 target = module.GetBaseAddress() + SharedVectorAllocator;
+    auto* entry = reinterpret_cast<u8*>(target);
+    if (!in_text ||
+        std::memcmp(entry, SharedVectorSignature.data(), SharedVectorSignature.size())) {
+        LOG_WARNING(Loader, "SharedVectorBuffer probe: allocator signature mismatch");
+        return;
+    }
+
+    constexpr size_t trampoline_size = SharedVectorPrologueSize + 14;
+    std::unique_ptr<u8, FreeExecutablePage> trampoline{static_cast<u8*>(
+        VirtualAlloc(nullptr, trampoline_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))};
+    if (!trampoline) {
+        LOG_ERROR(Loader, "SharedVectorBuffer probe: cannot allocate trampoline page");
+        return;
+    }
+    std::memcpy(trampoline.get(), entry, SharedVectorPrologueSize);
+    WriteAbsoluteJump(trampoline.get() + SharedVectorPrologueSize,
+                      target + SharedVectorPrologueSize);
+    DWORD trampoline_previous{};
+    if (!VirtualProtect(trampoline.get(), trampoline_size, PAGE_EXECUTE_READ,
+                        &trampoline_previous) ||
+        !FlushInstructionCache(GetCurrentProcess(), trampoline.get(), trampoline_size)) {
+        LOG_ERROR(Loader, "SharedVectorBuffer probe: cannot finalize allocator trampoline");
+        return;
+    }
+
+    DWORD previous{};
+    if (!VirtualProtect(entry, SharedVectorPrologueSize, PAGE_EXECUTE_READWRITE, &previous)) {
+        LOG_ERROR(Loader, "SharedVectorBuffer probe: cannot patch allocator");
+        return;
+    }
+    shared_vector_trampoline = std::move(trampoline);
+    std::array<u8, SharedVectorPrologueSize> jump{};
+    jump.fill(0x90);
+    WriteAbsoluteJump(jump.data(), reinterpret_cast<u64>(&ProbeSharedVectorAllocation));
+    std::memcpy(entry, jump.data(), jump.size());
+    DWORD unused{};
+    ASSERT(VirtualProtect(entry, jump.size(), previous, &unused));
+    ASSERT(FlushInstructionCache(GetCurrentProcess(), entry, jump.size()));
+    shared_vector_probe.store(true, std::memory_order_release);
+    LOG_INFO(Loader, "SharedVectorBuffer probe: observing allocator at {:#x}", target);
+#endif
+}
+
+void ObserveSharedVectorWriteFault(u64 address, u64 pc) {
+#ifdef _WIN32
+    if (address < SharedVectorBase || address >= SharedVectorEnd ||
+        !shared_vector_probe.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (address >= shared_vector_last_begin && address < shared_vector_last_end) {
+        shared_vector_matched_faults.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        shared_vector_other_faults.fetch_add(1, std::memory_order_relaxed);
+        u64 empty = 0;
+        if (shared_vector_first_other_fault.compare_exchange_strong(empty, address,
+                                                                    std::memory_order_relaxed)) {
+            shared_vector_first_other_pc.store(pc, std::memory_order_relaxed);
+        }
+    }
+#endif
+}
 
 void InstallIfEnabled(Module* module) {
     const char* enabled = std::getenv("NHLPORT_NATIVE_IR");

@@ -20,6 +20,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
+#include "core/native_rc2.h"
 #include "core/signals.h"
 #include "video_core/page_manager.h"
 #include "video_core/perf_counters.h"
@@ -661,6 +662,12 @@ struct SignalImpl : public PageManager::Impl {
             Core::Memory::Instance()->BeforeGuestWrite(PageManager::GetPageAddr(addr),
                                                        PageManager::PM_PAGE_SIZE);
             const bool handled = rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
+#ifdef _WIN32
+            if (handled) {
+                Core::NativeRc2::ObserveSharedVectorWriteFault(
+                    addr, reinterpret_cast<u64>(Common::GetRip(context)));
+            }
+#endif
             // A thread writing through consecutive pages faults on each one: after two in a row
             // its next pages are released from buffer tracking with this fault
             // (NHLPORT_FAULT_AHEAD pages, default 16, 0 off). Texture watchers and GPU-modified

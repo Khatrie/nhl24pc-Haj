@@ -90,3 +90,48 @@ The owner asked for the native draw path to replace the per-draw lookups now, no
   descriptors. Their sets were allocated, written and bound on the recorder thread from its own
   heap, to take the driver calls (~4% of bind) off the bind thread. In-run A/B: no bind gain
   (+3..7%, CIs span zero) and +7% frame time at 2000-2500 draws (CI +1..+13), so it was reverted.
+
+## Bind profile after texture and pipeline reuse (2026-12-15)
+
+`Claude outputs/native-runs/prof2`, session `20261215-070607`, reached a CPU-vs-CPU match with a
+60 Hz game vblank and exited 0. The `qfix` executable used by that capture matches the executable
+staged for `5d1ecc865` byte for byte (SHA-256 `1073b5f01289a61956be44396bb9aa63c466355d4545c15196b1e6675288652e`).
+Its embedded revision says `92bee2484-dirty` because it was linked before the changes were
+committed. Use the saved map for that executable, not the map from a subsequent build.
+
+At 40k+ draws/s, the bind profile has 44,869 samples: `BindResources` 27.5% inclusive,
+`ObtainBuffer` 10.6% (including `SynchronizeMemory` 6.8%), `BindTextures` 8.0% and
+`GetGraphics` 7.8%. These shares include waits and overlap; don't sum the nested rows.
+On-ice frames with 1,000–1,499 draws had median 9.10 µs/draw and 16.67 ms/frame (4,086 frames).
+At 2,000–2,499 draws the medians were 7.96 µs/draw and 19.87 ms/frame (308 frames), with a
+64.14 ms frame P99. The 5,944 frames after the on-ice marker averaged 58.25 FPS (28.26 ms
+P99); the worst frames had 70–87 ms of bind time, 14.7k–25.7k page faults and 113–154
+new images, with no pipeline or shader compiles. The counters show co-occurrence, not how
+much of a hitch the mirror would remove. This is a sampled baseline, not an A/B comparison.
+
+## SharedVectorBuffer
+
+The local eboot's `+0x5a16f10` has a relocatable 17-byte prologue and returns the CPU
+destination of one of four rotating blocks per object. It does not write the vectors:
+for example, the call at `+0x6d532fe` is followed by vector stores through the returned
+pointer. `manager+0x150` points to a per-id array of current float4 offsets, not a single
+write cursor. The buffer at `0x10de000000` covers 712,000 float4 values (`0xadd400` bytes).
+
+`NHLPORT_SHARED_VECTOR_PROBE=1` records allocations and compares handled write-fault
+addresses to the latest range returned to the faulting thread. This is a coverage diagnostic:
+the same-thread heuristic can miss deferred writes, and a write to an already-writable page
+won't fault. It does not establish full write coverage or change how the buffer is bound.
+`codex-main-shared-vector-v2` reached a 60 Hz CPU-vs-CPU match and exited 0. With fault-ahead
+disabled for coverage, the last report counted **180,224 allocations and 926,738 tracked write
+faults in the latest same-thread range, zero outside it**. The allocator requested 3.15 GB
+in total across those calls; this is cumulative range size, not uploaded bytes.
+
+For the Vulkan mirror, capture completed writes at the producer-to-renderer handoff, not
+inside the allocator hook. Verify dirty-range replay against the original bytes at that
+handoff before changing protection. Update the mirror in Vulkan submission order so a later
+CPU update cannot overwrite data in use by an earlier draw. Shader SRVs in
+`Rasterizer::BindBuffers` must use the same mirror as `ForkBackend::ResolveBuffer`; changing
+the latter alone won't remove the hot `ObtainBuffer` path. Keep protection until both paths
+have passed verification and remaining reads/writes of the mirrored range are accounted for.
+The baseline log shows a dedicated `0xae0000` mapping for this buffer; check ownership of
+the padding and aliases before changing permissions on the rounded boundary pages.
