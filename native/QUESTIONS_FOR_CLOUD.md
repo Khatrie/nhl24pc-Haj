@@ -137,3 +137,15 @@ One question per line. Answers can go under each line or in a reply file.
   vectors, or other data that could create this pattern? Separately the black
   strips grow from center to full black over several frames on a goal, so the
   wipe itself might be intentional. Please prioritize the false-color flash.
+- Q23 (Q22 follow-up, measured on laptop): the (1,16,32) dispatch (our shader hash
+  0x97428c32, so GenerateMergePlanesLut) binds two 3D images: a 33x33x33
+  A2B10G10R10 image at guest 0x1100000000 (size 0x38400, tile mode 19) and a
+  32x32x32 A2B10G10R10 image at 0x10d2eb0000 (persistent, created at boot). It runs
+  ~3,600 times in 5 minutes, in pairs every few frames, not only when the peak-luma
+  float changes. 0x1100000000 is the start of a transient heap: in the same frame
+  1920x1080 targets (R8, D32S8, B10G11R11 mips, R16G16B16A16F) are placed at
+  0x1100000000 too. Which of the two is the UAV output and which is the input? If the
+  33^3 is an input, which pass or CPU/DMA copy fills it each frame before the dispatch
+  (copyResource slot 31, a DMA, a CPU write through a map)? Is it a frame-graph
+  transient aliased with those targets, and what is its producer's marker? Also,
+  what makes the dispatch run so often ([dev+0x71c] alternating per frame?).
