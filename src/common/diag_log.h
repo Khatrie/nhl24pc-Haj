@@ -388,6 +388,8 @@ void RegisterGpuCommandThread();
 /// nhlport: with NHLPORT_CP_SAMPLE_THREAD=bind the sampler profiles the calling bind thread
 /// (shadPS4:GpuBind) instead of the command thread.
 void RegisterBindThread();
+/// With NHLPORT_CP_SAMPLE_THREAD=rec the sampler follows the Vulkan recorder thread instead.
+void RegisterRecorderThread();
 
 /// Writes the final summary and closes the files. Safe to call several times / from any thread.
 void Shutdown(const char* reason);

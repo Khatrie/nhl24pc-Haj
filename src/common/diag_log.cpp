@@ -2211,9 +2211,13 @@ void RemoveStallReporter(u32 id) {
 }
 
 namespace {
-bool SampleBindThread() {
+bool SampleThread(std::string_view name) {
     const char* v = std::getenv("NHLPORT_CP_SAMPLE_THREAD");
-    return v && std::string_view{v} == "bind";
+    return v && std::string_view{v} == name;
+}
+
+bool SampleBindThread() {
+    return SampleThread("bind");
 }
 
 void SetSamplerTarget() {
@@ -2236,13 +2240,19 @@ void SetSamplerTarget() {
 
 void RegisterGpuCommandThread() {
     bind_check_thread = true;
-    if (!SampleBindThread()) {
+    if (!SampleBindThread() && !SampleThread("rec")) {
         SetSamplerTarget();
     }
 }
 
 void RegisterBindThread() {
     if (SampleBindThread()) {
+        SetSamplerTarget();
+    }
+}
+
+void RegisterRecorderThread() {
+    if (SampleThread("rec")) {
         SetSamplerTarget();
     }
 }
