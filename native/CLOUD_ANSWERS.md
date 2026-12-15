@@ -1634,3 +1634,241 @@ SRV barrier between them.
 - n = 33 at `[S+0x18]` (filled at run time), so the (1,11,33) group counts are inferred.
 - How your logger records UAV image writes; cause 1 is a guess about the logger.
 - Whether ColorGradingUseAsyncCompute is on in this config.
+
+## 2026-12-15 6:20 PM ET: Review of Q17-Q23 answers and assumptions to check
+
+A second pass over the Q17 to Q23 answers (and the Q23 addendum), done at Khat's request. Each key
+claim was re-read in eboot 1.00 (RVAs from image base 0) or in the analysis files, and compared with
+what OpenCode stated in the matching question. Earlier sections are left as they were; corrections
+are made only here. C = re-read in code for this review, I = inferred.
+
+### Corrections that change what OpenCode should do (read these first)
+
+1. **Slot 64 drawUP vertices are not on the RC2 upload pages (corrects Q21 parts 1-2 and the Q17
+   part 2 reading of vf43).** Slot 64 (0x5c06f90) calls device vf43 with the description
+   `{usage 2, flags 2, size, +0x1c = 1, +0x20 = 0x33}` (0x5c07014-0x5c07054). In vf43
+   (0x5c01070) the byte at desc+0x1c picks the heap: bit 2 set -> per-thread RC2 upload page
+   (`[dev+0x3b70]` records, the Q17 part 2 path, 0x5c010f7-0x5c011af); bits 0-1 set -> the
+   lock-free linear allocator 0x642ff70 on `[[eboot+0xbbea800]+0x38]` (0x5c01269-0x5c012b8). Slot
+   64 passes 1, so it takes the second path (C). That is the same allocator as the labels and
+   updateSubBuffer staging in Q19 part 5, and OpenCode's own fault list puts its writer PC
+   0x5c070f2 in VideoShared. So every post-FX full-screen quad that goes through 0x5a950d0 ->
+   slot 64 (CrossFadeDraw's grab draw, ConvertToPq/FromPq, the post-FX grabs, FXAA, OffscreenFinal)
+   reads CPU-written VideoShared bytes that the ring publish does not cover. They depend on page
+   protection (or a publish of this allocator) like any other VideoShared buffer. Q21's
+   "post-FX and UI quads cannot be hit by a publish bug" does not hold for these quads.
+2. **Marker names do not reach the command stream.** Q21 part 7, Q22 part 5 and Q23 part 5 ask for
+   logs of `HdrToSdr`, `HdrToSdrLutGeneration`, `drawTexture2dConstantAlphaCustomBlend`,
+   `colorCorrection` and so on. G4 slots 45 (beginEvent, 0x5c05290) and 48 (beginDrawEvent,
+   0x5c052c0) are both `ret` (C, CONTEXT_SLOTS.md, re-read). The names exist only as the `rsi`
+   argument of those calls and of the draw/dispatch slots. So these tests work only where the
+   native G4 context implements a slot (log `rsi` there), not from PM4 or RC2 IR captures. To tie
+   a stream shader to a pass, log the game's shader id where it is set (setCS vf 0x380 `esi`,
+   e.g. 0x90f1329a at 0x702e95f) next to your own hash (0x97428c32).
+3. **RC2 upload pages are 3 MB, not 0x1fc000 (corrects Q17 parts 2 and 4).** OpenCode measured
+   upload pages at queue+0x148 = 0x300000 (Q11 follow-up). Q17 called the 0x1fc000 chunks in the
+   khat2 map log "RC2 upload pages" and said most of bucket 0x1219000000 is probably upload pages
+   the Stage 2 exemption misses. By OpenCode's measurement it is the 0x300000 mappings at
+   0x1219800000 / 0x1219c00000 that look like upload pages; the 0x1fc000 chunks are something else
+   (not identified). Q17 part 4 also used the khat2 eboot base 0x5660000, not ws-watch4's
+   0x54e0000.
+
+### Top assumptions OpenCode should check (most important first)
+
+1. Q23: in the stream, the 0x97428c32 dispatch has a **(1,11,33) dispatch right before it** on
+   the same queue, whose UAV T# base is 0x1100000000. If it is there, the 33^3 producer is found
+   and the remaining bug is image tracking (Q23 addendum part 2). If it is not there, the cloud
+   reading of 0x702e620 is wrong for this build and I need to look again.
+2. Q23: your "pairs" are **two 0x97428c32 dispatches**, not Interpolate + Resample. The Q23 answer
+   read "pairs" as the two halves of one update, but you counted your own hash, and you gave two
+   output addresses (0x10d2f5ac00 and 0x10d2eb0000). Two Resample dispatches per update with two
+   outputs fits **two grading updates** (two views with post FX, UpdateColorGrading is called per
+   view at 0x70005fb), not one. Log both outputs' sizes and which one HdrToSdr or FinalPost samples.
+3. Q22/Q23: the false-colour frames line up with **colorCorrection frames**, and the 33^3 that
+   Resample samples is the image Interpolate wrote a moment before (not one rebuilt from guest
+   memory, where the last guest write is 0x2c569595's buffer).
+4. Q21/Q22: whether ring-resident is on in "clean main 4630822a0". Q22 used "clean main" to rule
+   out rings; the stronger argument is that the geometry stayed intact.
+5. Q18(b)/Q13 and Q23: **SpriteDofUseAsyncCompute** (GlobalPostProcessSettings+0x263, copied to
+   pass+0x158 at 0x6da0065 and 0x6da0480) and **ColorGradingUseAsyncCompute** (+0x259, pass+0x158
+   at 0x702da94). If either is on, the DOF drawIndirect arguments and the 32^3 cube cross queues
+   and need a cross-queue wait. Read the bytes at run time (the typeinfo dump lists the settings
+   object at eboot+0xba09358, a BSS object filled from config, so its value is not in the image).
+6. Q19: the libc base 0x80990000 (derived from the fork's load order, Fios2 first) matches your
+   run; check the module load log line before relying on the memcpy offsets.
+7. Q20: how often the context vector is rebuilt in a match (log the begin pointer of
+   owner+0x800). The answer found no fence and could not find a GPU drain.
+
+### Q17 (VideoShared publish: rings, transient pages, buckets)
+
+Confirmed:
+- Owner pointer store `mov [rip+0x61af4ea], rbx` at 0x5a3b307 = eboot+0xbbea7f8, right after the
+  build call 0x5acba30 at 0x5a3b2fd (C). Global context store at 0x5acbcb2 = eboot+0xb95ddc0 (C).
+- Ring address math: the four `imul r, r, 0x98` sites in the ring code are 0x5ace954, 0x5ad00aa,
+  0x5ad2ae7, 0x6d81005 (C; 120 such imuls exist in the whole eboot, none other in 0x5ac0000-0x5ae0000
+  or 0x6d70000-0x6d90000).
+- `[dev+0x3b78]` = job thread count at 0x5a385c0 (C).
+- OpenCode's probe already confirmed the ring layout live (7.0 contexts, 60 pages).
+
+Corrections:
+- Correction 3 above (upload page size; bucket 0x1219000000).
+- vf43 has three heap paths chosen by desc+0x1c (correction 1). Part 2 describes only the bit-2
+  path. Callers that pass bits 0-1 (slot 64 at least) allocate from the 0xbbea800 linear
+  allocator, which part 3's list of VideoShared users left out (Q19 part 5 added it).
+- Part 3 said crowd buffers have no per-frame map; Q19 found the map/unmap pair (vf50/vf51, C).
+- Part 1 "unprotect ring page ranges permanently": superseded by Q18 part 3 (boundary pages are
+  shared, ring CPU bases are 32-byte aligned as OpenCode measured).
+
+Assumptions to check:
+- CPU VA == GPU VA for ring pages and mapped G4 buffers (I; true on PS4, and the fork maps guest
+  VA for the GPU, but not checked in the fork code).
+- "Job threads finish writing before the RC2 execute at slot 8" (I).
+- Stage 2 exempts upload pages through the observer page set (I; your Q11 observer install crashed
+  once, so check that the exemption you run today covers pages mapped after match start).
+- Bucket 0x5000000 = eboot code/first-touch faults (I). In all three runs the eboot image starts in
+  that bucket (bases 0x54e0000, 0x54f0000, 0x5660000), but its data segment is near +0xa800000, so
+  writes there would be in a higher bucket. Log exec vs write faults to settle it.
+- Bucket 0x2a11000000 = host allocation (I, unresolved).
+
+### Q18 (black strips, noise band)
+
+Confirmed:
+- All sprite DOF shader ids and the other ids in Q18/Q21-Q23 match djb2-xor of
+  `ShaderProgram_<Name>`, and each string is in the eboot (C, 15 ids re-hashed).
+- Slot 108 with a 0 last argument resets a UAV counter: slot 108 is setUAVCounter(slot, buffer,
+  initialCount) per CONTEXT_SLOTS.md (C there). This turns Q18 2.3's "I" into C.
+- Sprite DOF, colorCorrection, HdrToSdr, GenerateHdrToSdrLut and CrossFadeDraw are **not in
+  PASSES.md / passes.json** (only computeCoC is). So the native G4 path was never checked against
+  these passes' bindings (3D UAVs, drawIndirect, append counters).
+
+Corrections:
+- Q18 1.2-1.3 assumed one still frame. OpenCode later said the strips grow from the centre to full
+  black over several frames (Q22). That is closer to a designed transition, which Q22 says. But
+  Q18 1.2's own evidence (wipe pieces are hex/shield/star models, not pixel rows) argues against
+  NhlWipe. Neither verdict is settled; see contradictions below.
+- The DOF chain can run on async compute (SpriteDofUseAsyncCompute, assumption 5 above). Q18 2.3
+  did not mention it.
+
+Assumptions to check:
+- The decisive test for (a) is the same goal on the emulated path (native off). Same strips there
+  = designed (a 3D wipe, a Scaleform stinger or a wipe movie; Q18 1.1 lists all three).
+- For (b), the 2.4 capture split (band present before the `spriteDof` pass or only after
+  SpriteDofCombine). Note the marker names are not in the stream (correction 2).
+
+### Q19 (crowd pose store loop)
+
+Confirmed (C):
+- 0x65d91db / 0x65d91e1 / 0x65d91e8 are `vmovups [r12+rbx]`, `+0x10`, `+0x20` in 0x65d8930.
+- 0x65d5ff0 = `add rdi, 0xcf20; jmp 0x65d8930`, slot 6 of vtable 0xa52b3b8.
+- Copy count: `mov word [r13+0xcf79], 4` at 0x6605b6b (count 4, index 0); 0x65d93f0 does
+  `idx = (idx+1) % count` on wrapper+0x51/+0x52 (= obj+0xcf79/+0xcf7a).
+- Device vtable 0xa4b0b38 slots 50/51 = 0x5c01790 / 0x5c017a0; vf50 = `mov r9, r8; mov r8d, 1;
+  jmp 0x5c19ad0`. Render context slot 33 = 0x5c03ec0 (copySubresourceRegion).
+
+Assumptions to check:
+- Publishing at vf51 assumes each per-frame map is unmapped before the submit that reads it, and
+  that the record size `[rec+0x10]` is the whole buffer (it over-publishes unused pooled slots).
+- The label words (0x5bf9abe / 0x5bf9cc2) are written by the GPU after the CPU zeroes them. A
+  page publish must never copy the CPU's stale 0 over a GPU-written label (Q19 says so; it is the
+  one place where publishing VideoShared from the CPU side is wrong).
+- "66 pages per frame" assumes 60 fps and one fault per page per fill (I).
+- libc at 0x80990000 (assumption 6 above).
+
+### Q20 (ring publication ordering)
+
+Confirmed (C): the four ring imul sites above; ring BufferDesc bind flags as stated (not re-read
+for this review: taken from the answer). The answer's ordering conclusion matches what OpenCode
+described (snapshot at graphics submit, shared edge pages tracked).
+
+Assumptions to check:
+- GPU idle at a vf29 rebuild (not found). Count rebuilds per match first; if it is zero in a
+  match, this risk does not matter for gameplay.
+- Nothing outside the eboot (the RC2 PRX) keeps a ring page alive or reads it.
+- "Async compute works on G4 buffer objects, not on ring pages" (I).
+
+### Q21 (goal UI, rainbow flashes)
+
+Confirmed (C): CrossFadeDraw setup sets a counter `[r13+0x248] = 3` at 0x170972e (when byte
+`[rbx+0x2059]` is set), and while it is non-zero the alpha is forced to 1.0 (float at 0x8df8154)
+and the counter is decremented (0x1709767-0x1709771). The grab size comes from `[r13+0x240]` /
+`[r13+0x244]` (0x17097af-0x17097b6).
+
+Corrections:
+- Correction 1 above: slot 64 quads read VideoShared linear-allocator memory, not upload pages.
+- The flash verdict (rings) was superseded by Q22 and then Q23 (colour grading cube).
+- Correction 2 above: marker-based capture needs logging at the native G4 slots.
+
+Assumptions to check:
+- Scaleform draws read only RC2 upload pages (C for the direct calls only). Q17 part 3 listed
+  Scaleform vertex and uniform buffers among the CPU-written VideoShared G4 buffers (I). Both may be
+  true (IR records on upload pages, textures or buffers in VideoShared); not traced.
+- The final-pass order in part 2 is inferred from reads and writes, not from the frame-graph build.
+
+### Q22 (false-colour flash, HdrToSdr LUT)
+
+Confirmed (C):
+- HdrToSdr LUT description at rodata 0x8f30580: type 2 (3D), format 0x1a, usage 0x88,
+  32 x 32 x 32, 1 mip, created through device vf26 (`call [rax+0xd0]` at 0x171ed10).
+- The index comes from `call [rax+0x70]` at 0x171ed8f (vf14 0x5beb270 = `mov eax, [rdi+0x71c]`).
+
+Corrections:
+- `[dev+0x71c]` is 0: the device ctor stores the qword 0xffffffff00000000 at dev+0x71c
+  (0x72b0ff7 / 0x72b1033), so +0x71c = 0 and +0x720 = 0xffffffff (C). A displacement scan found
+  two other stores to +0x71c (0x5a734ef in 0x5a73200, which writes 4; 0x7439b1c in 0x7439450),
+  both in functions working on other objects (I: their object type was not proven). So the
+  HdrToSdr LUT is regenerated only when DisplayMappingSdrPeakLuma changes, which makes it an
+  unlikely cause of a flash that comes and goes. Q23 already moved the lead to the grading cube.
+- Variant byte location: Q23 part 1 corrected pass+0x17b to `[pass+0x180]+0x17b` (not re-read).
+
+Assumptions to check:
+- r14 is GameRenderSettings (+0xb4 DisplayMappingSdrPeakLuma matches the typeinfo dump, I).
+- That the HdrToSdr LUT and the grading cube are different 32^3 images. OpenCode saw both 32^3
+  writes as one shader's output (0x97428c32), which fits two grading cubes better than "one
+  grading cube plus the HdrToSdr LUT" (assumption 2 above).
+
+### Q23 and addendum (the (1,16,32) dispatch and the 33^3)
+
+Confirmed (C, re-read at 0x702e620):
+- First dispatch: `[S+0x18]` divided by 33 (`imul 0x3e0f83e1`, `shr 0x23`) and by 3
+  (`0xaaaaaaab`, `shr 0x21`), then n: (n/33, n/3, n). Second: m = `[S+0x1c]`, (m>>5, m>>1, m).
+  Both pass "colorCorrection" (0x93c539e) as the name.
+- Interpolate's UAV (0x702e911, rcx = `[rbp-0x50]`) and Resample's SRV (0x702e9a1, rcx = r14 =
+  `[rbp-0x50]`) are the same object; Resample's UAV is the 4th argument `[rbp-0x58]`; sampler
+  from 0xb9325b8; setCS 0x90f1329a at 0x702e95f. No branch between the two dispatches.
+- 33^3 transient description at rodata 0x8f0bc30 = {0x88, 0x21, 0x21, 0x21}; format
+  `lea eax, [rcx+rcx*8+0x12]` = 0x12, or 0x1b when caps `[+0xd0]` has all of bits 0x20005
+  (0x702db13-0x702db1d).
+- New check that supports the answer: OpenCode's 33^3 size 0x38400 at tile mode 19 matches a
+  4-byte 33^3 texture in 1D-thick tiling (8x8x4 tiles: 40 x 40 x 36 x 4 = 230,400 = 0x38400) (I
+  for the tiling rule, arithmetic exact). So the image OpenCode sees is the frame-graph transient
+  described above.
+
+Corrections:
+- "Pairs" (assumption 2 above): the answer's reading differs from what OpenCode counted.
+- OpenCode's question said "0x97428c32, so GenerateMergePlanesLut". The answer is right that it
+  is not: GenerateMergePlanesLut binds a UAV only (no SRV, no sampler), and OpenCode's addendum
+  shows 0x97428c32 samples the 33^3 with a sampler. ColorCubeResample is the only match found.
+
+Assumptions to check:
+- n = 33 and m = 32 at run time (the (1,11,33) group count follows from n).
+- Format enums 0x12 / 0x1a / 0x1b were not decoded; OpenCode reads A2B10G10R10 for the 33^3 and the
+  32^3. If Interpolate's UAV and Resample's SRV decode to different formats in the stream, that is
+  the bug.
+- The addendum's guess that OpenCode's logger misses image stores (part 2 cause 1) is about
+  OpenCode's tooling, which the cloud cannot see.
+- Which pass samples the 32^3 cube (not traced; its handle goes through the view blackboard).
+
+### Contradictions between answers, and where each stands
+
+| Topic | Answers | Where it stands |
+|---|---|---|
+| Goal black strips | Q18: corruption (grab missing pages). Q21: separate older bug, crossfade grab lead. Q22: designed wipe | Open. Q18's tile-shape argument and Q22's growth pattern disagree. Decide with the native-off A/B on the same goal. |
+| Crossfade opaque frames | Q18: 4 (tuning gCrossFadeOpaqueFrames, default 4). Q21/Q22: 3 (render counter) | Both exist (C): 4 is the presentation-side tuning, 3 is the counter in CrossFadeDraw setup. Not the same mechanism. |
+| False-colour flash | Q21: rings. Q22: HdrToSdr LUT. Q23: colour grading cube | Q23 leads. Q22's LUT is regenerated only on a peak-luma change ([dev+0x71c] = 0, C). Rings ruled out by intact geometry. |
+| Post-FX quad memory | Q21: RC2 upload pages. Q19 part 5 / this review: linear allocator in VideoShared | Corrected here (correction 1). |
+| Scaleform buffers | Q17 part 3: VideoShared G4 buffers. Q21: upload pages | Not settled (see Q21 above). |
+| Crowd buffer map | Q17 part 3: no per-frame map. Q19: map/unmap pair | Q19 holds (C). |
+| Ring unprotect | Q17: unprotect ring ranges. Q18 part 3: keep boundary pages | Q18 holds; OpenCode already keeps edge pages tracked. |
+| Transient lifetime | Q14: transients never survive a frame. Q21: a grab may | Q21's correction stands. |
+| Close-up band | Q13: skinned crowd reads an unpublished SVB block. Q18: sprite DOF chain | Both open; Q18 2.4's capture split decides. Add the async compute flag. |
+| Upload page size | Q17: 0x1fc000. OpenCode: 0x300000 | OpenCode's measurement holds (correction 3). |
