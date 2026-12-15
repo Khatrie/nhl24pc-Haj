@@ -341,8 +341,14 @@ void ReadBackCounters(u64 ctx) {
 }
 
 void AutoSync(u64 ctx) {
+    static const bool elide = [] {
+        const auto* value = std::getenv("NHLPORT_G4_ELIDE_AUTOSYNC");
+        return value && *value == '1';
+    }();
     if (Rd<u8>(ctx + Ctx::AutoSyncDisabled) == 0) {
-        Record(ctx, OpBarrier{OpBarrier::Kind::WaitIdle, 0x38});
+        if (!elide) {
+            Record(ctx, OpBarrier{OpBarrier::Kind::WaitIdle, 0x38});
+        }
         ++g_counters.wait_idle;
     }
 }
