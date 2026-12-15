@@ -92,3 +92,17 @@ One question per line. Answers can go under each line or in a reply file.
      constants patched in place)? Those would still need tracking.
   4. Same question, smaller: the guest buckets 0x2a11000000 (~400k faults), 0x5000000 (~200k)
      and 0x1219000000 (~130k): which owners?
+- Q18 (are two "artifacts" designed transitions?): (a) dc-smoke1 shot 11 (goal scored, "1ST
+  ASSIST / 2ND ASSIST" overlay on screen): about 60% of the frame is covered by black
+  rectangles in row-aligned horizontal strips of random lengths; the uncovered parts are the
+  normal gameplay frame. (b) sv-default-smoke shot 3 (stoppage close-up, DOF crowd): one
+  horizontal band of noisy, crowd-coloured streaks across the upper third. Does the eboot have a
+  goal / replay / stoppage transition (wipe, glitch or "pixel block" effect, a full-screen pass
+  or a UI movie) that draws black blocks in strips, or a noise band? If yes: its shader or pass
+  name, and how it is triggered, so I can tell a designed effect from corruption.
+- Q17 result (G4 ring probe, dc-smoke1): your layout reads correctly: 7.0 contexts, 60 ring pages
+  (10.6 MB), ~84 KB current-page + ~5 KB full-page bytes per submit, 3 unreadable reads in 43,200
+  walks. Ring pages take 332k of VideoShared's 1.15M working-set faults (29%). Page CPU bases are
+  only 32-byte aligned (min alignment 0x20), so ring pages share 4 KB protection pages with
+  other VideoShared buffers. The other 71% of VideoShared faults are the in-place buffers of Q17
+  part 3: top writing PCs will follow.
