@@ -1872,3 +1872,172 @@ Assumptions to check:
 | Transient lifetime | Q14: transients never survive a frame. Q21: a grab may | Q21's correction stands. |
 | Close-up band | Q13: skinned crowd reads an unpublished SVB block. Q18: sprite DOF chain | Both open; Q18 2.4's capture split decides. Add the async compute flag. |
 | Upload page size | Q17: 0x1fc000. OpenCode: 0x300000 | OpenCode's measurement holds (correction 3). |
+
+## 2026-12-15 7:00 PM ET: Q24, Vegas pregame crowd streaks (designed props or bad poses?)
+
+Static read of eboot 1.00 (RVAs from image base 0), the reflection dump and the eboot strings.
+C = confirmed in code or data, I = inferred. The arena intro itself (which arena turns on which
+effect, prop colours, timings) lives in level data, not in the eboot, so nothing here can say
+what the Vegas intro is scripted to show.
+
+Short answer: the game does have held crowd props, and they are crowd parts, not particles.
+There is a Thunderstick part type with a per-arena on/off and colour, plus towels, phones,
+signs and foam fingers, and created arenas have a "crowd wand colour". All of them go through
+the crowd (swarm) mesh path and its pose data, so "prop mesh" and "pose buffers" are not two
+separate options. But what you describe (random orientation, the whole crowd, only for about 2 s
+right when the lights come up) fits the crowd's animation transition window better than
+designed props. That window uses a second pose block (the transition block) that Q19 described
+wrongly and that ws-watch4 never saw written. My lean is bad transition matrices (I). Part 5 has the test
+that settles it in one run.
+
+### 1. Held props exist and are crowd parts (C)
+
+- Crowd part types (name hashes, hash-to-string switch at 0x63e51b0): Head, Body, Chair,
+  Chair_Up/Down/Folding, Generic, Extra, Sign, **Prop** (0xa4f88fa5) and **Thunderstick**
+  (0xcaed704a); NHL adds CrowdPartType_Hair (string 0x903c338). Thunderstick is its own part
+  type, not a kind of Prop.
+- Prop kinds (SharedSportsCrowdPropType strings at 0x938fa6c-0x938fd26): Beercup, LargeDrink,
+  **Smartphone**, FoamFingerRight/Left, **TowelRight/Left**, PuckHead, Clacker, food items,
+  SingleSign, MultiSign, **ThunderstickRight/Left**.
+- Switches: SharedSportsCrowdSettings +0xe9 `UseThundersticks`, +0xea `UseTowels` (typeinfo).
+  Per arena: SharedSportsCrowdVariationComponentData +0x100 `Arena_ThunderstickColor` (Vec3), and
+  the string `Arena_ThunderstickEnabled` (0x9478fcd, referenced in 0x25092a0 and 0x4d3fc90). Towel
+  animation signals exist: `Start_Towel_Signal`, `Towel_Visible_Signal`, `Towel_Stand_Signal`.
+- The crowd variation writer SharedSportsCrowdVariationComponent vf80 (0x63d22b0) has a branch
+  just for Thunderstick parts: it copies a dword from `[rsi+0xc0]` into the per-instance output
+  and writes 0x40 to its last out-parameter (0x63d231d-0x63d2339). Prop parts write 8 and no
+  data, Sign parts 0x20 (C for the branches, I that the dword is the stick colour).
+- Each part is a SwarmAppearanceItemAsset with a PartType, a mesh blueprint and an attached
+  blueprint, and PerPartAnimatable lets a part type have its own animation
+  (CrowdAnimationComponentData `MaxPartTypesWithIndividualAnim`). So props are skinned crowd
+  meshes posed from crowd pose data (I for "skinned from the same pose buffer": the vertex
+  shaders are in the shader database, not in the eboot).
+- The crowd render work is GPU-driven: inline marker names crowdProcessAttr, crowdTerrainSnap,
+  crowdFillBuffers, crowdTerrainCull, crowdCullDrawVw, crowdIndirectLgh, crowdUpdateLight and
+  crowdDrawRootView sit together in rodata at 0x8ef5b40-0x8ef6160 (C for the names, I for
+  culling and indirect draws). crowdPartsDrawUpdate (0x65e4d00) maps one more G4GPU buffer
+  through 0x65d93f0 (0x65e5226) and unmaps it through vf51 (0x65e550a) (C).
+
+### 2. "Dots of light" and light effects (C for the names, I for what they do)
+
+- No light-show, glow-stick or flashlight system is named anywhere in the eboot (string search
+  for LightShow, Glowstick, Flashlight, Wristband: no hits).
+- The arena record has per-arena `crowdlight` and `crowdlightcolor` integers (written out by
+  name in 0x4c4f110, a helper of ArenaCdbg::UpdateArena, at 0x4c4f35e / 0x4c4f38f, next to
+  goalhorn and cityname). 0x3767ea0 passes them on as named values `CrowdLight` /
+  `CrowdLightColor` (0x37695a6 / 0x37695bc, from `[r13+0xcc]` / `[r13+0xd0]`) through 0x25ed810,
+  with WallZone*, YearOpened, GoalLightPattern and IceGraphic (C). That these are variables
+  level data reads, so the effect they switch is data, is I.
+- Created arenas expose ArenaEffectsIntroLights, ArenaEffectsIntroProps,
+  ArenaEffectsIntroStanchionEffects*, ArenaEffectsIntroSignatureEffects*,
+  ArenaEffectsIntroNationalAnthemProjection and **ArenaEffectsCrowdWandColor**
+  (0x9431948-0x9431fc3). So intro props and crowd wands are real, designed options (C), but which
+  stock arena uses them, and in what colour, is in data.
+- The intro is driven by presentation events StartCrowdIntro / StartCrowdIntroNoAnthem /
+  EndCrowdIntro (0x904f295-0x904f2f0) (C for the names). The dark-arena dots fit a designed
+  crowd light (phones held up, `CrowdLight`) or level-data lights. I can't tell which.
+
+### 3. The pose data has three blocks, not one (C, corrects Q19)
+
+The crowd object (0xd480 bytes, Q19) has three CPU buffers, each with 4 rotating copies (count
+bytes 4 at 0x6605b6b, 0x6605be6, 0x6605c5f), and one GPU-only buffer `[obj+0xd0d8]`. With
+b3 = bones x 3 (float4 rows per pose, `[obj+0xd1e8]`), 0x65d5ce2-0x65d5d25 lays out
+`[obj+0xd0d8]` as:
+
+| block | size (float4) | CPU source | job fill (0x65d8930) | render copy (0x65d5c70) |
+|---|---|---|---|---|
+| pooled history | d1f0 x (d1f4 x b3) | obj+0xcf28 | every call, 0x65d8930's own loop | every frame, 0x65d5e67, to slot `[obj+0xd3e0]`, width d1f8 x b3 |
+| static anims | d1fc x b3 x d200 | obj+0xd048 | only while byte d204 != d205: map, 0x65d9610, unmap (0x65d92da-0x65d9336) | only while d204 != d205, 0x65d5f00, then sets d205 = d204 |
+| transitions | d1fa x b3 (cap d1f6 x b3) | obj+0xcfb8 | every call while its buffer exists: map, 0x65d9f50(start d1f8, count d1fa), unmap (0x65d9349-0x65d938e) | every frame while d1fa != 0, 0x65d5f93, at offset static + pooled history |
+
+(field names are obj+ offsets; inside 0x65d8930 they are rdi+0x2d8 = d1f8, +0x2da = d1fa,
++0x2e4/+0x2e5 = d204/d205, +0x98 = cfb8, +0x128 = d048.) The shader constants set up next to
+"poseBuffer" are crowdPooledAnimCount, crowdStaticAnimFrames, crowdStaticAnimCount and
+crowdTransitionAnimCount (0x6606343-0x660642b), which fits a vertex shader that picks a block
+per agent (I).
+
+Two corrections to Q19 part 4:
+- 0x65d9610 (static fill) and 0x65d9f50 (transition fill) are **not** only the `[obj+0xd210]`
+  path. 0x65d8930 calls both on the normal path. Only 0x65da890 is d210-only.
+- The static copy runs only when the static set changes, and the transition copy runs every
+  frame while any agent is transitioning. Q19 said both run "when they changed".
+
+The transition fill writes the same 3x4 matrices as the pooled loop, with the same shape: an
+active-slot store triple and an identity store triple for inactive slots. Its PCs are
+**0x65da79d / 0x65da7a3 / 0x65da7aa** (`vmovups`, active) and 0x65da844 / 0x65da84a /
+0x65da851 (`vmovntps`, identity). The static fill's are 0x65d9e4e / 0x65d9e55 / 0x65d9e5c
+(`vmovups`) and 0x65d9ef6 (`vmovntps`) (C). None of them is among the PCs OpenCode listed for
+ws-watch4 (that list goes down to 2,116 faults), so that match either had almost no transitions
+or static changes in its window, or their writes were not caught (I).
+
+### 4. Why the streaks point at the transition block (I)
+
+- When the lights come up the crowd switches animation (intro to idle or cheer). Agents
+  blending between two animations are the transition slots, and the blend lasts
+  CrowdAnimationComponentData `BlendTimeForTransition` (data value, not in the eboot). An
+  "about 2 s, then gone" artifact fits that window. A designed prop would normally stay until
+  an event hides it.
+- Garbage or stale 3x4 bone matrices turn every skinned triangle into long thin slivers pointing
+  in random directions. That is what "randomly oriented thin sticks covering the whole crowd"
+  looks like, and it would hit bodies, heads and props alike. Players are full characters, not
+  swarm agents, so they do not read these blocks and stay normal.
+- Designed thundersticks, towels or wands look different: one or two per fan at hand height,
+  about arm length, all one arena colour, swinging in step, and the fan's body is still intact.
+- The transition block is the one part of the pose data that is only written during such
+  moments, so it has had the least testing: ws-watch4 never saw it written (part 3).
+- Q13's close-up band of crowd-coloured stretched geometry is the same kind of picture. If
+  part 5 points at the transition block, check that band against d1fa too.
+- The static block is a weaker suspect. It is copied once per change, so a missed publish there
+  would stay wrong until the next change, not clear up after 2 s.
+
+### 5. Short test (one run, frames 55-176 of the same intro)
+
+1. A/B the same intro with the native path off. Sticks there too means designed content; stop.
+2. Each frame, log u16 `[obj+0xd1f8]` (pooled poses), u16 `[obj+0xd1fa]` (transition poses),
+   u8 `[obj+0xd204]`/`[obj+0xd205]` and the page-fault hits at 0x65da79d-0x65da7aa (transition)
+   and 0x65d9e4e-0x65d9e5c (static). If the streak frames are exactly the frames with d1fa > 0, it is the
+   transition block.
+3. At each unmap of the cfb8 copy (vf51 0x5c017a0 with buffer `[obj+0xd028+i*8]`), check the
+   matrices on the CPU: all finite, each 3x3 row length near 1 (crowd scale), translation inside
+   the arena. Good CPU data with bad pictures means the GPU sees something else: a missed
+   publish of those pages, or the slot 33 copy (0x5c03ec0) at 0x65d5f93 using the wrong source
+   copy, offset or width.
+4. If 1 says designed: the sticks should match one or two per fan at the hands and one colour;
+   compare with `Arena_ThunderstickColor` for the Vegas arena if your data tools can read it.
+
+### What I could not confirm
+
+- What the Vegas intro scripts: whether it turns on thundersticks, towels, wands or
+  `CrowdLight`, and in what colour (level data, not in the eboot).
+- That props are skinned from `[obj+0xd0d8]` (needs the crowd vertex shader).
+- How the vertex shader picks the block for each agent, and the run-time values of d1f0, d1fa
+  and `BlendTimeForTransition`.
+- What `[rsi+0xc0]` is in the Thunderstick branch of vf80.
+
+### Assumptions to check (most important first)
+
+1. **OpenCode assumes the choice is "pose buffers from 0x65d8930" or "props".** Props are posed
+   from crowd pose data too, and the pose data has three blocks, not the one 0x65d8930 fills in
+   its own loop. Test: part 5 step 2 (d1fa > 0 on exactly the streak frames).
+2. **The cloud assumes the streak window is a crowd animation transition.** It is inferred from
+   the timing only. Test: same log; if d1fa stays 0 through frames 55-176, drop this lead and
+   look at the static block (d204 != d205 on the first streak frame) or the parts buffer
+   mapped in crowdPartsDrawUpdate.
+3. **The cloud assumes VideoShared pose buffers are still page-tracked in the life7 build.** No
+   crowd or vf51 publish exists in src on this branch at 18c1b65e (git grep, C), but I can't see
+   the life7 config (ring-resident on or off, native default). Test: say which config life7
+   ran; if any VideoShared range was moved to publish-at-submit, check it covers the cfb8 and
+   d048 copies, not only cf28.
+4. **"Players render normally" is read as "crowd bodies are also wrong".** Your question says
+   the sticks cover the crowd; it does not say whether the fans' bodies are intact under them.
+   Test: one frame zoomed on a near section. Intact bodies with sticks at the hands = designed;
+   missing or spiked bodies = bad matrices.
+5. **The cloud assumes the native G4 slot 33 (copySubresourceRegion) honours a non-zero
+   destination x offset and box width for buffers.** The transition copy always lands at the
+   end of `[obj+0xd0d8]`, past the pooled history and the static block. Test: if slot 33 is native in this build, log
+   dstX and width at 0x65d5f93 and compare with (static + d1f0 x pooled) x 16 and d1fa x b3 x 16.
+6. **"Dots of light = phone-light show" (OpenCode's guess).** Plausible (Smartphone prop,
+   `CrowdLight`) but not confirmed; it is data. It does not matter for the streak verdict.
+7. **This answer reverses part of Q19 part 4** (static and transition fills run on the normal
+   path; the transition copy runs every frame while d1fa != 0). If your Q19-based tooling
+   assumed only 0x65d8930's own loop writes pose data, widen it to 0x65d9610 and 0x65d9f50.
