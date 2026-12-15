@@ -164,6 +164,19 @@ public:
         return image_set_generation;
     }
 
+    /// nhlport (native bind cache): whether FindImage results may be kept, and how many of its
+    /// lookups so far were not, so a caller can tell whether a run of lookups was cacheable.
+    [[nodiscard]] bool TexMemoEnabled() const noexcept {
+        return tex_memo_enabled && !tex_memo_verify;
+    }
+    [[nodiscard]] u64 UncacheableLookups() const noexcept {
+        return tex_memo_uncacheable.load(std::memory_order_relaxed);
+    }
+
+    /// nhlport (native bind cache): what binding `image_id` as a sampled texture does besides
+    /// the lookups, for a caller that kept the image and view from an earlier bind.
+    void RebindTexture(ImageId image_id);
+
     /// nhlport (Stage 2): true while `image_id` names a registered image.
     [[nodiscard]] bool IsImageRegistered(ImageId image_id) const noexcept {
         return image_id && slot_images.IsAllocated(image_id) &&

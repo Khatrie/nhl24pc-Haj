@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 #include <boost/container/small_vector.hpp>
+#include <tsl/robin_map.h>
 
 #include "common/diag_log.h"
 #include "common/recursive_lock.h"
@@ -578,6 +579,39 @@ private:
         VideoCore::ImageInfo info{};
     };
     static constexpr size_t TEX_INFO_MEMO_ENTRIES = 512;
+
+    /// nhlport (native bind cache): the images and views one stage of a native draw bound for its
+    /// T# and S# words. A game object draws with the same words frame after frame, so a later
+    /// draw with the same words takes them from here instead of looking each image and view up.
+    /// Valid while no image was registered or unregistered and each image keeps its backing.
+    struct TexBindSlot {
+        VideoCore::ImageId requested;
+        VideoCore::ImageId image_id;
+        u64 image_uid{};
+        const void* backing{};
+        vk::ImageView view;
+        VideoCore::SubresourceRange range;
+    };
+    struct TexBindEntry {
+        std::vector<u8> key;
+        u64 generation{};
+        std::vector<TexBindSlot> slots;
+    };
+    enum class NativeBindCache : u8 { Off, On, Ab };
+    NativeBindCache native_bind_cache{};
+    bool binding_native{};
+    tsl::robin_map<u64, TexBindEntry> tex_bind_entries;
+    std::vector<u8> tex_bind_key;
+    struct TexBindStats {
+        u64 lookups{};
+        u64 hits{};
+        u64 stale{};
+        u64 stored{};
+    } tex_bind_stats;
+    const TexBindEntry* FindTexBind(const Shader::Info& stage, const StageResources& sharps);
+    void StoreTexBind(u64 generation, u32 num_images);
+    std::array<VideoCore::ImageId, Shader::NUM_IMAGES> tex_bind_requested;
+    std::array<vk::ImageView, Shader::NUM_IMAGES> tex_bind_views;
     bool tex_info_memo_enabled{};
     std::atomic<u64> tex_info_serial{};
     std::array<ImageBinding, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
