@@ -114,6 +114,9 @@ public:
     /// Looks up a graphics pipeline from a register state the caller filled, without PM4.
     const GraphicsPipeline* GetGraphicsPipeline(const AmdGpu::Regs& regs,
                                                 const DrawIndirectParams params = {});
+    /// The same lookup for registers whose `digest` (NativeIr::NativeRegs::Digest) the caller
+    /// keeps: a digest seen before names its reuse entry without reading the registers.
+    const GraphicsPipeline* GetGraphicsPipeline(const AmdGpu::Regs& regs, u64 digest);
 
     const ComputePipeline* GetComputePipeline();
 
@@ -200,7 +203,7 @@ private:
     void GatherReuseRegs(const DrawIndirectParams params);
     ReuseMemo* FindGraphicsReuse(const DrawIndirectParams params);
     void InvalidateGraphicsReuse();
-    void CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched);
+    ReuseMemo* CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched);
     void ReportGraphicsReuse();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
@@ -309,6 +312,7 @@ private:
         Shader::Gcn::FetchShaderData* fetch_shader{};
         std::array<size_t, MaxShaderStages> stage_hashes{};
         const void* scratch_owner{}; // thread whose specialization scratch matches
+        u64 version{};
     };
     struct ReuseStats {
         u64 lookups{};
@@ -340,6 +344,15 @@ private:
     /// Entries of the native IR's lookups, which alternate with the command stream's, in sets of
     /// ReuseMemoEntries picked by the register hash.
     static constexpr size_t NativeReuseSets = 256;
+    struct DigestEntry {
+        u64 digest{};
+        ReuseMemo* memo{};
+        u64 version{};
+    };
+    static constexpr size_t DigestEntries = 4096;
+    std::vector<DigestEntry> p2g_digests = std::vector<DigestEntry>(DigestEntries);
+    u64 p2g_digest_hits{};
+    u64 p2g_memo_version{};
     std::vector<ReuseMemo> p2g_native_memos =
         std::vector<ReuseMemo>(NativeReuseSets * ReuseMemoEntries);
     std::span<ReuseMemo> Memos() {

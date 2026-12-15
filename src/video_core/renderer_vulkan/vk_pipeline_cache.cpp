@@ -1030,17 +1030,18 @@ const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline(ReuseMemo& memo,
 
 // nhlport (CP60-03): stores into the entry that matched the draw's registers, else into the least
 // recently used one.
-void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, ReuseMemo* matched) {
+PipelineCache::ReuseMemo* PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline,
+                                                              ReuseMemo* matched) {
     const auto& regs = Regs();
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs || !SpecReuseEnabled()) {
         ++p2g_stats.no_capture;
-        return;
+        return nullptr;
     }
     for (u32 k = 0; k < 2; ++k) {
         const auto idx = static_cast<u32>(k == 0 ? SwStage::Fragment : SwStage::Vertex);
         if (infos[idx] && (!p2g_stage_program[idx] || p2g_stage_perm_info[idx] != infos[idx])) {
             ++p2g_stats.no_capture;
-            return;
+            return nullptr;
         }
     }
     auto& memo = matched ? *matched
@@ -1085,7 +1086,9 @@ void PipelineCache::CaptureGraphicsReuse(const GraphicsPipeline* pipeline, Reuse
     memo.pipeline = pipeline;
     memo.scratch_owner = &SpecScratch();
     memo.last_use = ++p2g_use_clock;
+    memo.version = ++p2g_memo_version;
     memo.valid = true;
+    return &memo;
 }
 
 void PipelineCache::ReportGraphicsReuse() {
@@ -1280,6 +1283,58 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const AmdGpu::Regs& r
         }
     } else {
         pipeline = GetNativeGraphicsPipelineFull(params);
+    }
+    regs_source = nullptr;
+    return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const AmdGpu::Regs& regs, u64 digest) {
+    if (!p2g_enabled || p2g_verify) {
+        return GetGraphicsPipeline(regs);
+    }
+    WaitPipelines();
+    regs_source = &regs;
+    ++p2g_stats.lookups;
+    if (p2g_flush.load(std::memory_order_relaxed) &&
+        p2g_flush.exchange(false, std::memory_order_acq_rel)) {
+        InvalidateGraphicsReuse();
+    }
+    const DrawIndirectParams params{};
+    auto& entry = p2g_digests[(digest ^ (digest >> 32)) & (DigestEntries - 1)];
+    ReuseMemo* matched = nullptr;
+    bool gathered = false;
+    if (entry.digest == digest && entry.memo && entry.memo->valid &&
+        entry.memo->version == entry.version &&
+        entry.memo->params.vertex_sgpr_offset == params.vertex_sgpr_offset &&
+        entry.memo->params.instance_sgpr_offset == params.instance_sgpr_offset) {
+        matched = entry.memo;
+        ++p2g_digest_hits;
+    } else {
+        matched = FindGraphicsReuse(params);
+        gathered = true;
+    }
+    const GraphicsPipeline* pipeline = matched ? TryReuseGraphicsPipeline(*matched, params) : nullptr;
+    if (pipeline) {
+        ++p2g_stats.reuses;
+        entry = {digest, matched, matched->version};
+    } else {
+        if (!gathered) {
+            GatherReuseRegs(params);
+        }
+        if (matched) {
+            matched->valid = false;
+        }
+        p2g_capture_ok = true;
+        p2g_stage_program.fill(nullptr);
+        p2g_stage_perm_info.fill(nullptr);
+        pipeline = GetNativeGraphicsPipelineFull(params);
+        ReuseMemo* captured =
+            pipeline && p2g_capture_ok ? CaptureGraphicsReuse(pipeline, matched) : nullptr;
+        entry = captured ? DigestEntry{digest, captured, captured->version} : DigestEntry{};
+    }
+    if ((p2g_stats.lookups & ((1u << 20) - 1)) == 0) {
+        LOG_INFO(Render_Vulkan, "native pipeline digest: {} of {} lookups skipped the register read",
+                 p2g_digest_hits, p2g_stats.lookups);
     }
     regs_source = nullptr;
     return pipeline;

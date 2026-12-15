@@ -353,6 +353,7 @@ private:
     };
     /// nhlport (CP60-10 step 2): sharps and per-draw user data of the bound stages, decoded
     /// before the bind steps so that they do not read the per-draw fields of Shader::Info.
+    struct TexBindEntry;
     struct StageResources {
         boost::container::static_vector<AmdGpu::Buffer, Shader::NUM_BUFFERS> buffers;
         boost::container::static_vector<AmdGpu::Image, Shader::NUM_IMAGES> images;
@@ -361,6 +362,9 @@ private:
         boost::container::small_vector<VideoCore::TextureCache::ImageDesc, 8> image_descs;
         boost::container::static_vector<AmdGpu::Sampler, Shader::NUM_SAMPLERS> samplers;
         std::vector<u32> flatbuf;
+        /// nhlport (native bind cache): the entry these images were bound with before; when set,
+        /// image_bindings come from it and image_descs are left empty.
+        const TexBindEntry* tex_bind{};
     };
     struct ResourcePacket {
         std::array<StageResources, Shader::MaxStageTypes> stages;
@@ -460,7 +464,7 @@ private:
 
     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet);
     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
-                          const AmdGpu::Regs& regs);
+                          const AmdGpu::Regs& regs, bool native = false);
     void ResolveImageDescs(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
                            StageResources& out);
     bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
@@ -591,16 +595,18 @@ private:
         const void* backing{};
         vk::ImageView view;
         VideoCore::SubresourceRange range;
+        u8 desc_index{};
     };
     struct TexBindEntry {
         std::vector<u8> key;
         u64 generation{};
         std::vector<TexBindSlot> slots;
+        boost::container::static_vector<u8, Shader::NUM_IMAGES> image_bindings;
     };
     enum class NativeBindCache : u8 { Off, On, Ab };
     NativeBindCache native_bind_cache{};
     bool binding_native{};
-    tsl::robin_map<u64, TexBindEntry> tex_bind_entries;
+    std::unordered_map<u64, TexBindEntry> tex_bind_entries;
     std::vector<u8> tex_bind_key;
     struct TexBindStats {
         u64 lookups{};
@@ -609,7 +615,10 @@ private:
         u64 stored{};
     } tex_bind_stats;
     const TexBindEntry* FindTexBind(const Shader::Info& stage, const StageResources& sharps);
-    void StoreTexBind(u64 generation, u32 num_images);
+    void StoreTexBind(const Shader::Info& stage, u64 generation, u32 num_images,
+                      const StageResources& sharps);
+    u64 BuildTexBindKey(const Shader::Info& stage, const StageResources& sharps);
+    void ResolveStageImageDescs(const Shader::Info& stage, StageResources& out);
     std::array<VideoCore::ImageId, Shader::NUM_IMAGES> tex_bind_requested;
     std::array<vk::ImageView, Shader::NUM_IMAGES> tex_bind_views;
     bool tex_info_memo_enabled{};

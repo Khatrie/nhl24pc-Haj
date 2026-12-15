@@ -925,16 +925,19 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
 
 void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
     bind_res = &resource_packet;
-    ResolveResources(pipeline, resource_packet, regs);
+    binding_native = native_bind_cache != NativeBindCache::Off &&
+                     (native_bind_cache == NativeBindCache::On || Diag::AbArmOn()) &&
+                     texture_cache.TexMemoEnabled();
+    if (binding_native && tex_bind_entries.size() >= (1u << 15)) {
+        tex_bind_entries.clear();
+    }
+    ResolveResources(pipeline, resource_packet, regs, binding_native);
     native_packet.pipeline = pipeline;
     native_packet.is_indexed = false;
     ResolveVertexInputs(regs, native_packet);
 }
 
 bool Rasterizer::BindNativeDraw() {
-    binding_native = native_bind_cache != NativeBindCache::Off &&
-                     (native_bind_cache == NativeBindCache::On || Diag::AbArmOn()) &&
-                     texture_cache.TexMemoEnabled();
     const bool bound = BindResources(native_packet.pipeline);
     binding_native = false;
     if (!bound) {
@@ -1001,7 +1004,7 @@ void Rasterizer::EndNativeDraw() {
 }
 
 void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
-                                  const AmdGpu::Regs& regs) {
+                                  const AmdGpu::Regs& regs, bool native) {
     packet.push_data = MakeUserData(regs);
     packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
     if (packet.clip_planes_enabled) {
@@ -1033,10 +1036,17 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
                                    stage->flattened_ud_buf.end());
             }
         }
+        out.tex_bind = nullptr;
         for (const auto& desc : stage->images) {
-            const auto tsharp = desc.GetSharp(*stage);
-            out.images.push_back(tsharp);
-            ResolveImageDescs(tsharp, desc, out);
+            out.images.push_back(desc.GetSharp(*stage));
+        }
+        if (native) {
+            out.tex_bind = FindTexBind(*stage, out);
+        }
+        if (out.tex_bind) {
+            out.image_bindings = out.tex_bind->image_bindings;
+        } else {
+            ResolveStageImageDescs(*stage, out);
         }
         for (const auto& desc : stage->samplers) {
             out.samplers.push_back(desc.GetSharp(*stage));
@@ -2992,8 +3002,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
     }
 }
 
-const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stage,
-                                                        const StageResources& sharps) {
+u64 Rasterizer::BuildTexBindKey(const Shader::Info& stage, const StageResources& sharps) {
     auto& key = tex_bind_key;
     key.clear();
     const auto put = [&key](const void* data, size_t size) {
@@ -3003,14 +3012,22 @@ const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stag
     const Shader::Info* stage_ptr = &stage;
     put(&stage_ptr, sizeof(stage_ptr));
     put(sharps.images.data(), sharps.images.size() * sizeof(AmdGpu::Image));
-    put(sharps.image_bindings.data(), sharps.image_bindings.size());
+    return XXH3_64bits(key.data(), key.size());
+}
+
+const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stage,
+                                                        const StageResources& sharps) {
+    if (stage.images.empty()) {
+        return nullptr;
+    }
+    const u64 hash = BuildTexBindKey(stage, sharps);
     auto& stats = tex_bind_stats;
     if (++stats.lookups % (1u << 20) == 0) {
         LOG_INFO(Render_Vulkan, "native bind cache: {} lookups, {} hits, {} stale, {} stored",
                  stats.lookups, stats.hits, stats.stale, stats.stored);
     }
-    const auto it = tex_bind_entries.find(XXH3_64bits(key.data(), key.size()));
-    if (it == tex_bind_entries.end() || it->second.key != key) {
+    const auto it = tex_bind_entries.find(hash);
+    if (it == tex_bind_entries.end() || it->second.key != tex_bind_key) {
         return nullptr;
     }
     const TexBindEntry& entry = it->second;
@@ -3036,14 +3053,31 @@ const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stag
     return &entry;
 }
 
-void Rasterizer::StoreTexBind(u64 generation, u32 num_images) {
-    if (tex_bind_entries.size() >= (1u << 15)) {
-        tex_bind_entries.clear();
+void Rasterizer::ResolveStageImageDescs(const Shader::Info& stage, StageResources& out) {
+    out.image_bindings.clear();
+    out.image_descs.clear();
+    for (const auto& desc : stage.images) {
+        ResolveImageDescs(out.images[&desc - stage.images.data()], desc, out);
     }
-    auto& entry = tex_bind_entries[XXH3_64bits(tex_bind_key.data(), tex_bind_key.size())];
+}
+
+void Rasterizer::StoreTexBind(const Shader::Info& stage, u64 generation, u32 num_images,
+                              const StageResources& sharps) {
+    auto& entry = tex_bind_entries[BuildTexBindKey(stage, sharps)];
     entry.key = tex_bind_key;
     entry.generation = generation;
     entry.slots.resize(num_images);
+    entry.image_bindings = sharps.image_bindings;
+    u32 slot_index = 0;
+    u8 desc_index = 0;
+    for (const u8 count : sharps.image_bindings) {
+        if (count == 0) {
+            entry.slots[slot_index++].desc_index = 0;
+        }
+        for (u32 k = 0; k < count; ++k) {
+            entry.slots[slot_index++].desc_index = desc_index++;
+        }
+    }
     for (u32 i = 0; i < num_images; ++i) {
         auto& slot = entry.slots[i];
         const auto& [image_id, desc] = image_bindings[i];
@@ -3070,11 +3104,26 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
     bool cacheable = false;
     u64 generation_before = 0;
     u64 uncacheable_before = 0;
+    StageResources resolved;
+    const auto resolve_descs = [&]() -> const StageResources& {
+        if (resolved.image_descs.empty() && !stage.images.empty()) {
+            resolved.images = sharps.images;
+            ResolveStageImageDescs(stage, resolved);
+        }
+        return resolved;
+    };
+    const StageResources* res = &sharps;
     if (binding_native && !log_bind) {
-        cached = FindTexBind(stage, sharps);
-        cacheable = !cached;
         generation_before = texture_cache.ImageSetGeneration();
         uncacheable_before = texture_cache.UncacheableLookups();
+        cached = sharps.tex_bind;
+        if (cached && cached->generation != generation_before) {
+            cached = nullptr;
+            res = &resolve_descs();
+        }
+        cacheable = !cached;
+    } else if (sharps.tex_bind) {
+        res = &resolve_descs();
     }
     const u32 first_image_idx = image_infos.size();
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
@@ -3084,7 +3133,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
     std::optional<Diag::BindPhaseTimer> lookup_timer{std::in_place, Diag::BindPhase::TextureLookup};
     u32 desc_index = 0;
     for (const auto& image_desc : stage.images) {
-        const u32 num_bindings = sharps.image_bindings[&image_desc - stage.images.data()];
+        const u32 num_bindings = res->image_bindings[&image_desc - stage.images.data()];
         if (num_bindings == 0) {
             tex_bind_requested[num_images] = {};
             image_bindings[num_images++].image_id = {};
@@ -3095,11 +3144,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
         for (u32 i = 0; i < num_bindings; i++) {
             const u32 slot = num_images;
             auto& [image_id, desc] = image_bindings[num_images++];
-            desc = sharps.image_descs[desc_index++];
             if (cached) {
                 image_id = cached->slots[slot].requested;
+                desc.type = VideoCore::TextureCache::BindingType::Texture;
                 desc.view_info.range = cached->slots[slot].range;
+                ++desc_index;
             } else {
+                desc = res->image_descs[desc_index++];
                 image_id = texture_cache.FindImage(desc);
                 tex_bind_requested[slot] = image_id;
             }
@@ -3137,6 +3188,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
                 old_image.binding = {};
+                if (use_cached) {
+                    desc = resolve_descs().image_descs[cached->slots[i].desc_index];
+                }
                 image_id = texture_cache.FindImage(desc);
                 use_cached = false;
                 cacheable = false;
@@ -3210,9 +3264,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
             image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
         }
     }
-    if (cacheable && texture_cache.ImageSetGeneration() == generation_before &&
+    if (cacheable && num_images != 0 && texture_cache.ImageSetGeneration() == generation_before &&
         texture_cache.UncacheableLookups() == uncacheable_before) {
-        StoreTexBind(generation_before, num_images);
+        StoreTexBind(stage, generation_before, num_images, *res);
     }
 
     if (log_bind && num_images > 0) {

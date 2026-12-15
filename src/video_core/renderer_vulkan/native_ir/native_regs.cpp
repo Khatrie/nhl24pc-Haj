@@ -106,9 +106,27 @@ constexpr u32 OffPsInputCount = 0x120;
 constexpr u32 OffFetchShaderSgpr = 0xc4;
 constexpr u32 OffFetchShader = 0xc8;
 
-} // Anonymous namespace
+constexpr u32 RegCsUserData = 0x2e40;
 
-void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
+bool IsUserData(u32 index) {
+    if (index >= RegPsUserData && index < RegLsUserData + UserDataRegs) {
+        return (index - RegPsUserData) % 0x40 < UserDataRegs;
+    }
+    return index >= RegCsUserData && index < RegCsUserData + UserDataRegs;
+}
+
+u64 DigestTerm(u32 index, u32 value) {
+    if (value == 0) {
+        return 0;
+    }
+    u64 x = (u64{index} << 32 | value) + 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+template <typename F>
+void ForEachRegWrite(std::span<const u32> pm4, F&& write) {
     for (size_t i = 0; i < pm4.size();) {
         const u32 header = pm4[i];
         if ((header >> 30) != 3) {
@@ -141,10 +159,16 @@ void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
         for (size_t k = body + 1; k < end; ++k) {
             const u32 index = first + static_cast<u32>(k - body - 1);
             if (index < AmdGpu::Regs::NumRegs) {
-                regs.reg_array[index] = pm4[k];
+                write(index, pm4[k]);
             }
         }
     }
+}
+
+} // Anonymous namespace
+
+void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
+    ForEachRegWrite(pm4, [&regs](u32 index, u32 value) { regs.reg_array[index] = value; });
 }
 
 NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()}, owned(AmdGpu::Regs::NumRegs) {
@@ -162,8 +186,18 @@ NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()}, owned(AmdGpu:
     }
 }
 
+void NativeRegs::Store(u32 index, u32 value) {
+    u32& reg = regs->reg_array[index];
+    if (reg != value) {
+        if (!IsUserData(index)) {
+            digest ^= DigestTerm(index, reg) ^ DigestTerm(index, value);
+        }
+        reg = value;
+    }
+}
+
 void NativeRegs::Write(u32 index, u32 value) {
-    regs->reg_array[index] = value;
+    Store(index, value);
     if (!owned[index]) {
         owned[index] = true;
         seed_copies_dirty = true;
@@ -209,8 +243,14 @@ void NativeRegs::Seed(std::span<const u32> seed) {
             BuildSeedCopies();
         }
         for (const auto& copy : seed_copies) {
-            std::memcpy(regs->reg_array.data() + copy.destination, seed.data() + copy.source,
-                        copy.count * sizeof(u32));
+            const u32* source = seed.data() + copy.source;
+            if (std::memcmp(regs->reg_array.data() + copy.destination, source,
+                            copy.count * sizeof(u32)) == 0) {
+                continue;
+            }
+            for (u32 i = 0; i < copy.count; ++i) {
+                Store(copy.destination + i, source[i]);
+            }
         }
         return;
     }
@@ -218,7 +258,7 @@ void NativeRegs::Seed(std::span<const u32> seed) {
     for (const auto [first, last] : SeedRanges) {
         for (u32 i = first; i < last; ++i, ++value) {
             if (!owned[i]) {
-                regs->reg_array[i] = *value;
+                Store(i, *value);
             }
         }
     }
@@ -383,7 +423,7 @@ void NativeRegs::WriteVsPointer(u32 sgpr, u64 address) {
 }
 
 void NativeRegs::WritePackets(std::span<const u32> pm4) {
-    WriteRegPackets(pm4, *regs);
+    ForEachRegWrite(pm4, [this](u32 index, u32 value) { Store(index, value); });
 }
 
 } // namespace Vulkan::NativeIr

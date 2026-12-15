@@ -59,9 +59,15 @@ public:
     u64 Pipeline() const noexcept {
         return pipeline;
     }
+    /// A hash of every register outside the stages' user data, kept up to date as they are
+    /// written: equal digests mean the pipeline lookup sees the same registers.
+    u64 Digest() const noexcept {
+        return digest;
+    }
 
 private:
     void Write(u32 index, u32 value);
+    void Store(u32 index, u32 value);
     void WriteVsPointer(u32 sgpr, u64 address);
     void WritePackets(std::span<const u32> pm4);
     void WriteHtile();
@@ -77,6 +83,7 @@ private:
     std::vector<SeedCopy> seed_copies;
     bool seed_copies_dirty = true;
     u64 pipeline = 0;
+    u64 digest = 0;
     bool tessellated = false;
     bool tess_logged = false;
     bool depth_stencil_enabled = false;

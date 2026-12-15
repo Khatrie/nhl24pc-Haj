@@ -7,6 +7,7 @@
 #include <xxhash.h>
 
 #include "common/assert.h"
+#include "common/diag_log.h"
 #include "common/logging/log.h"
 #include "core/libraries/kernel/time.h"
 #include "core/native_rc2.h"
@@ -493,14 +494,20 @@ ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} 
 
 ForkPipelines::~ForkPipelines() = default;
 
-const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey&,
+const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey& key,
                                                        const AmdGpu::Regs& regs) {
+    static const auto digest_mode =
+        Diag::ReadSwitch("NHLPORT_NATIVE_PIPELINE_DIGEST", Diag::SwitchMode::On);
+    const bool use_digest = digest_mode == Diag::SwitchMode::On ||
+                            (digest_mode == Diag::SwitchMode::Ab && Diag::AbArmOn());
     // Held until Prepare has resolved the draw's resources: a lookup on the command thread
     // rewrites the shader infos those are resolved from.
     if (!lookup_lock.owns_lock()) {
         lookup_lock = rasterizer.LockPipelineLookup();
     }
-    const GraphicsPipeline* pipeline = rasterizer.GetPipelineCache().GetGraphicsPipeline(regs);
+    auto& cache = rasterizer.GetPipelineCache();
+    const GraphicsPipeline* pipeline = use_digest ? cache.GetGraphicsPipeline(regs, key.state_digest)
+                                                  : cache.GetGraphicsPipeline(regs);
     if (!pipeline || !pipeline->Handle()) {
         lookup_lock.unlock();
         return nullptr;

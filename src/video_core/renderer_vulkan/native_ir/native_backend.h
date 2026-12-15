@@ -118,6 +118,7 @@ struct GraphicsKey {
     vk::Format stencil = vk::Format::eUndefined;
     vk::SampleCountFlagBits samples = vk::SampleCountFlagBits::e1;
     u8 color_count = 0;
+    u64 state_digest = 0; ///< NativeRegs::Digest of the registers the lookup reads
 
     bool operator==(const GraphicsKey&) const = default;
 };

@@ -66,3 +66,27 @@ Order: 3 (needs only the owner of one buffer), then 1 (no RE needed), then 2 and
 Each step is A/B'd in-run (`NHLPORT_AB_PERIOD=300`, switch `=ab`, `tools/ab_report.py --metric
 bind_cyc_ms`). Each step's switch and the fork path it replaces are deleted once the A/B and a
 visual check pass.
+
+## Progress (2026-12-15)
+
+The owner asked for the native draw path to replace the per-draw lookups now, not more trims.
+
+- **Textures per game object** (`NHLPORT_NATIVE_BIND_CACHE`, default on).
+  - Measured first: 99.5% of native draws bind the same T#/S# words as a draw in the previous frame.
+  - Each stage's T# words map to the images, uids, backings and views they bound. A hit skips
+    FindImage, FindView and building ImageInfo/ImageViewInfo for every binding.
+  - Uploads of dirty images, layout transitions and samplers still run on every draw.
+  - Entries are dropped when the image set changes or an image's backing changes.
+  - 95.5% hits.
+- **Pipeline state digest** (`NHLPORT_NATIVE_PIPELINE_DIGEST`, default on).
+  - NativeRegs keeps a hash of all registers outside the user data, updated on every write
+    and seed copy.
+  - A digest seen before maps straight to its reuse entry, which skips the register gather,
+    hash and set scan.
+  - 92% of native lookups hit.
+- **Both together:** in-run A/B gives -15.3% bind us/draw at 1000-1500 draws (CI -19.2..-11.3),
+  -8.3% at 500-1000 and -4.8% at 1500-2000.
+- **Rejected: descriptor sets on the recorder.** Pipelines with 32+ bindings get no push
+  descriptors. Their sets were allocated, written and bound on the recorder thread from its own
+  heap, to take the driver calls (~4% of bind) off the bind thread. In-run A/B: no bind gain
+  (+3..7%, CIs span zero) and +7% frame time at 2000-2500 draws (CI +1..+13), so it was reverted.

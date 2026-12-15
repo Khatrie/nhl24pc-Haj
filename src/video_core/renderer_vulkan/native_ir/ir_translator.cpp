@@ -664,6 +664,7 @@ bool IrTranslator::PreparePipeline() {
             key.samples = pass.depth.samples;
         }
     }
+    key.state_digest = native_regs.Digest();
     pipeline_info = be.pipelines->GetGraphics(key, native_regs.Get());
     return pipeline_info && pipeline_info->pipeline;
 }
