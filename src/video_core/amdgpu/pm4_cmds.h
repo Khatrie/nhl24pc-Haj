@@ -234,6 +234,12 @@ struct PM4CmdNop {
     PM4Type3Header header;
     u32 data_block[0];
 
+    enum NativeIrPacketMode : u32 {
+        NativeIrCompacted = 0,
+        NativeIrSkipDraws = 1,
+        NativeIrSkipGraphicsState = 2,
+    };
+
     enum PayloadType : u32 {
         DebugMarkerPush = 0x68750001u,      ///< Begin of GPU event scope
         DebugMarkerPop = 0x68750002u,       ///< End of GPU event scope

@@ -374,8 +374,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-/// nhlport: inside a list the native IR draws, every packet but the draws still runs.
-static bool KeptWhileNative(PM4ItOpcode opcode) {
+static bool KeptWhileNative(const PM4Header* header, PM4ItOpcode opcode, u32 mode) {
     switch (opcode) {
     case PM4ItOpcode::DrawIndirect:
     case PM4ItOpcode::DrawIndexIndirect:
@@ -387,6 +386,18 @@ static bool KeptWhileNative(PM4ItOpcode opcode) {
     case PM4ItOpcode::DrawIndexIndirectMulti:
     case PM4ItOpcode::DrawIndexIndirectCountMulti:
         return false;
+    case PM4ItOpcode::SetConfigReg:
+    case PM4ItOpcode::SetContextReg:
+    case PM4ItOpcode::SetUconfigReg:
+        return mode != PM4CmdNop::NativeIrSkipGraphicsState;
+    case PM4ItOpcode::SetShReg: {
+        if (mode != PM4CmdNop::NativeIrSkipGraphicsState) {
+            return true;
+        }
+        const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
+        return set_data->reg_offset >= 0x200 &&
+               set_data->reg_offset <= 0x200 + sizeof(ComputeProgram) / 4;
+    }
     default:
         return true;
     }
@@ -499,11 +510,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const bool end = opcode == PM4ItOpcode::Nop && count >= 1 &&
                                  reinterpret_cast<const PM4CmdNop*>(header)->data_block[0] ==
                                      PM4CmdNop::PayloadType::NativeIrListEnd;
-                native_skip = !end;
-                if (end && SeedDiff::Enabled()) {
-                    SeedDiff::End(regs);
+                if (end) {
+                    native_skip = PM4CmdNop::NativeIrCompacted;
+                    if (SeedDiff::Enabled()) {
+                        SeedDiff::End(regs);
+                    }
                 }
-                if (end || !KeptWhileNative(opcode)) {
+                if (end || !KeptWhileNative(header, opcode, native_skip)) {
                     dcb = NextPacket(dcb, count + 1);
                     continue;
                 }
@@ -575,7 +588,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (nop->header.count.Value() >= 2) {
                         const u64 snapshot =
                             nop->data_block[1] | (u64{nop->data_block[2]} << 32);
-                        native_skip = nop->header.count.Value() >= 3 && nop->data_block[3] != 0;
+                        native_skip = nop->header.count.Value() >= 3 ? nop->data_block[3]
+                                                                    : PM4CmdNop::NativeIrCompacted;
                         if (native_skip && SeedDiff::Enabled()) {
                             SeedDiff::Begin(regs);
                         }
@@ -989,6 +1003,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     dcb.size() > count + 1 && next->type == 3 &&
                     next->type3.opcode == PM4ItOpcode::WaitRegMem && address >= next_begin &&
                     address < next_begin + (next->type3.NumWords() + 1) * sizeof(u32);
+                if (into_next_wait && native_skip == PM4CmdNop::NativeIrSkipGraphicsState) {
+                    static u32 reported = 0;
+                    if (reported < 8) {
+                        ++reported;
+                        LOG_INFO(Render, "Native IR preserved EOS target {:#x} in wait at {:#x}",
+                                 address, next_begin);
+                    }
+                }
                 if (into_next_wait && !gds) {
                     // The wait has been read by the time the store lands, so the store is dropped
                     // once the game has reused that command memory.

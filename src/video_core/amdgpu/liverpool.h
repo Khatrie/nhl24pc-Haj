@@ -238,7 +238,7 @@ private:
     } cblock{};
 
     Vulkan::Rasterizer* rasterizer{};
-    bool native_skip{};
+    u32 native_skip{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
     std::jthread process_thread{};

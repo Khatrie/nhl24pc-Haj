@@ -82,6 +82,7 @@ std::atomic<u32> chunk_switches{};
 u64 module_base{};
 u32 native_mask = ~0u;
 bool skip_mode{};
+AmdGpu::PM4CmdNop::NativeIrPacketMode packet_mode = AmdGpu::PM4CmdNop::NativeIrCompacted;
 u64 excluded_signature = ~0ull;
 std::unordered_map<u64, u32> signatures;
 
@@ -152,7 +153,7 @@ bool BeginSegment(u64 dcb, Segment& segment) {
     nop[1] = AmdGpu::PM4CmdNop::PayloadType::NativeIrList;
     nop[2] = static_cast<u32>(pointer);
     nop[3] = static_cast<u32>(pointer >> 32);
-    nop[4] = skip_mode ? 1 : 0;
+    nop[4] = packet_mode;
     At<u64>(dcb + DcbCursor) = cursor + NopDwords * 4;
     segment.snapshot = snapshot.release();
     return true;
@@ -445,11 +446,12 @@ u64 EmitSlotThunk(Xbyak::CodeGenerator& c, u64 original) {
 
 void InstallIfEnabled(Module* module) {
     const char* enabled = std::getenv("NHLPORT_NATIVE_IR");
-    if (!enabled || (std::strcmp(enabled, "1") != 0 && std::strcmp(enabled, "2") != 0) ||
+    if (!enabled || enabled[0] < '1' || enabled[0] > '3' || enabled[1] != '\0' ||
         module->name != ModuleName || slot_code) {
         return;
     }
-    skip_mode = std::strcmp(enabled, "2") == 0;
+    packet_mode = static_cast<AmdGpu::PM4CmdNop::NativeIrPacketMode>(enabled[0] - '1');
+    skip_mode = packet_mode != AmdGpu::PM4CmdNop::NativeIrCompacted;
     const u64 base = module->GetBaseAddress();
     module_base = base;
     if (const char* mask = std::getenv("NHLPORT_NATIVE_IR_MASK")) {
