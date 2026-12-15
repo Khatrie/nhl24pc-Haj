@@ -43,6 +43,16 @@ function Write-MatchTrace($message) {
         }
     }
 }
+function Close-FailedMatch([Diagnostics.Process]$game) {
+    if (!$game.HasExited) {
+        [void]$game.CloseMainWindow()
+        if (!$game.WaitForExit(30000)) {
+            $game.Kill()
+            if (!$game.WaitForExit(10000)) { throw "Game PID $($game.Id) did not exit after startup failed" }
+        }
+    }
+    Write-MatchTrace "game exited, code $($game.ExitCode)"
+}
 Set-Content $trace ''
 $psi = New-Object Diagnostics.ProcessStartInfo
 $psi.FileName = $exe
@@ -57,7 +67,11 @@ while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec -and -not $p.HasExited) {
     Start-Sleep -Seconds 2
     if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'Pipeline warm-up took' -Quiet)) { $seen = $true; break }
 }
-if (-not $seen) { throw 'warm-up line not seen; not sending keys' }
+if (-not $seen) {
+    Write-MatchTrace 'warm-up line not seen; closing the game'
+    Close-FailedMatch $p
+    exit 3
+}
 Write-MatchTrace "warm-up done after $([int]$sw.Elapsed.TotalSeconds) s; waiting $StartDelaySec s"
 Start-Sleep -Seconds $StartDelaySec
 $key = Join-Path $Main 'tools\game_key.ps1'
@@ -111,12 +125,7 @@ for ($attempt = 0; $attempt -le 5 -and -not $p.HasExited; $attempt++) {
 }
 if ($onIce -eq $false) {
     Write-MatchTrace 'match never reached the ice after 5 retries; closing the game'
-    [void]$p.CloseMainWindow()
-    if (!$p.WaitForExit(30000)) {
-        $p.Kill()
-        if (!$p.WaitForExit(10000)) { throw "Game PID $($p.Id) did not exit after the match retry" }
-    }
-    Write-MatchTrace "game exited, code $($p.ExitCode)"
+    Close-FailedMatch $p
     exit 3
 }
 if ($onIce) { Write-MatchTrace 'match on ice' }
