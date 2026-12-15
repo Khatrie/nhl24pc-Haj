@@ -679,3 +679,152 @@ for ctx in [*(owner+0x800), *(owner+0x808)):        // includes the global ctx
   Likely a host or emulator allocation (or a mapping that only that run made). Not resolved.
 - To settle 4, I need from the WS watch run: the eboot base, the top 10 faulting PCs and VAs per
   bucket, and the map log lines (sceKernelMapDirectMemory/MapFlexibleMemory) for those buckets.
+
+
+## 2026-12-15 11:55 AM ET: Q18, are the black strips and the noise band designed effects?
+
+C = read in eboot 1.00 code or strings. I = inferred. Addresses eboot-relative. Shader ids are the
+djb2-xor hash of "ShaderProgram_<Name>" (same rule as PASSES.md), checked for each id below.
+
+**Short answer.**
+- (a) The eboot has no full-screen pass, shader or effect that draws black blocks in strips (C:
+  no pixelate, mosaic, glitch, scanline, blocks or noise-wipe name anywhere in the strings). The
+  designed goal transitions are a 3D wipe made of model pieces, a logo fly-in, a screen-grab
+  crossfade and a fade to a colour. None of them leaves gameplay showing through row-aligned
+  black rectangles of random length. Treat (a) as **corruption** unless the frame-sequence test
+  in 1.4 shows a moving wipe. Best lead: a full-screen texture (the crossfade's screen grab, or a
+  wipe piece textured with it) with some 4 KB pages or tiles never written.
+- (b) No designed noise band either (C: the only noise effect is film grain, which is
+  full-screen). New lead that the Q13 answer missed: the **sprite depth-of-field** chain
+  (`SpriteDofDetect` -> `ComputeEnergy` -> `SortForegroungBokehs` -> `SpriteDofSplat` drawn by
+  drawIndirect -> `SpriteDofCombine`) runs exactly in DOF close-ups, takes its colours from the
+  scene (so crowd-coloured), and is not in PASSES.md's 87 passes. It looks like **corruption**
+  too. Q13's skinned-mesh cause still stands; 2.4 says how one run tells them apart.
+- Q17 probe result: it does change A_videoshared_publish.md, see part 3.
+
+### 1. (a) Goal-scored frame
+
+#### 1.1 What the game has for goal and replay transitions (C)
+
+| effect | evidence | what it draws |
+|---|---|---|
+| 3D wipe ("NhlWipe") | classes NhlWipeEntity (GetType 0x10b7520), NhlWipeInstanceEntity (0x10b9850), NhlWipeServiceImpl and "Wipe Queue" (set up in 0x301af00). Wipe ids `TransitionWipe_Team`, `_Player`, `_FlexCam`, mode ones (HUT, EASHL, Threes, Stanley Cup, IIHF...). States PreInit, PreAnim, AnimIn, AnimPeaked, AnimAllowAnimOut, AnimOut, AnimOutComplete. Colours `TransitionWipeColors_*`: Full_Black (first), Dark/Medium/Light_Grey, white, and per mode `_Cap`, `_Shell`, `_Bkgd`, `_Bkgd_Highlight`, `_Gradient_0/1` (CHL "Hex", EASHL "Shield", Threes "Star") | a model in front of the camera, built from pieces (a cap face and a shell edge per piece, plus a background), drawn through the normal mesh path. Not a full-screen shader (I: the code only drives entity states; meshes and materials are game data, not in the eboot) |
+| Goal triggers | presentation script items `Overlays_ShowWipe`, `Overlays_ShowPlayerHighlightWipe` / `ShowTeamHighlightWipe`, `Overlays_WipeHasPeaked`, `Overlays_HideWipeComplete`. Tuning: gPostGoalFlexCamWipeStartMaxTicks 12, gPostGoalFlexCamWipeEndMaxTicks 300, gPostGoalXManWipeMaxTicks 300; sm{Player,Team,Generic,FlexCam}3DWipeStartUpTimeIn30HzFrames, sm3DWipeMinHoldTimeIn30HzFrames | the camera cuts at "peaked" (fully covered), then the wipe animates out |
+| Logo fly | smLogoFly*StartupTimeIn30HzFrames, gLogoFlyCompletionForCameraCut 0.72 | a 3D logo flying at the camera |
+| Crossfade with screen grab | ClientCrossFadeEntity (0x172b810), NhlCrossfadeEntity, FrameGraph pass "CrossFadeDraw" set up in 0x1709680 (CrossfadeBlackboardData), ScreenGrab component (registered in 0x16e6520 next to RuntimeTextureOverride), grab lists "noPostFxScreenGrabs" (0x171e870) and "postFxScreenGrabs" (0x171ebc0, the HDR-to-SDR pass). Tuning: gReplayCrossFadeTime 5, gCrossFadeFrameTrigger 2 ("before shot ends"), gCrossFadeOpaqueFrames 4 ("frames to hold fully opaque"), gMinCrossFadeTime 5 | copies the outgoing shot into a texture, draws it full-screen and opaque for 4 frames, then blends it out over the new shot |
+| Fade | gFadeTransitionHoldFrames 10, gFadeBlackHoldStartFrames 22, ClientScreenFadeEntity, "FadeToBlack" | a uniform colour over the whole screen |
+| Letterbox | Letterbox_Cinematic239, eICE_KEY_LETTERBOX | black bars top and bottom only |
+| Wipe movie | tuning presentation_trigger_wipe_movie_evt_fn ("Kick off video event"), MovieTextureAsset with VP6/VP8 CPU decode jobs (vp8DecodeRowsJob) and H.264 on a compute queue (PS4H264ComputeQueueId) | a video texture |
+
+#### 1.2 Why none of these matches the shot (I)
+
+- The 3D wipe's pieces are shaped tiles (hex, shield, star) in team or mode colours, lit like
+  any model, and they move from frame to frame. They follow the tile shapes, not pixel rows.
+- A fade or the crossfade covers the whole screen evenly; letterbox only the top and bottom.
+- So rectangles that sit on pixel rows, have random lengths and show the normal frame between them
+  are not a designed look.
+
+#### 1.3 What it most likely is (I)
+
+Row-aligned rectangles of random length are the footprint of whole 4 KB pages or GPU tiles of a
+surface that were never written. One 4 KB page of a 32 bpp surface is 1,024 pixels: a strip of
+1,024 px in a linear surface, or a small rectangle in a tiled one. Runs of missing pages along a
+tile row give exactly "rectangles in row-aligned strips of random lengths". Two surfaces fit the
+moment the goal overlay is up:
+1. **The crossfade's screen grab.** It is drawn opaque over the whole frame for 4 frames. Where the
+   copy landed you see gameplay (the grabbed shot); where it did not, the texture's memory is
+   still zero: black. With 60% black, most of the grab is missing.
+2. **A wipe piece textured with the grab.** ScreenGrab is registered next to
+   RuntimeTextureOverride, so a grab can be bound as a texture on a model (C for the registration,
+   I that the wipe uses it). Same failure, seen on the pieces.
+
+Both depend on how the native path creates and fills the grab target: a copy that runs before
+the source is finished, a target whose fast-clear was skipped, or a target treated as
+CPU-written and uploaded page by page from guest memory. Part 3 explains why pages can be missed.
+
+#### 1.4 One run to settle it
+
+1. Capture the 8 frames around shot 11. A designed wipe moves steadily in one direction and
+   reaches full cover at "peaked"; corruption sits still or comes and goes in one or two frames.
+2. Measure a strip. If lengths are multiples of 1,024 px (linear) or of one tile (tiled), it is
+   page or tile loss.
+3. Log the CrossFadeDraw pass and the screen-grab copy: the source, the destination, whether the
+   copy ran on the GPU, and the order against the draw. If the grab target's pages are in the
+   page-protection set, that is the bug.
+
+### 2. (b) Stoppage close-up
+
+#### 2.1 Designed noise? No (C)
+
+The only noise effect is FilmGrainComponentData (FilmGrainEnable, FilmGrainTextureScale,
+FilmGrainRandomEnable, colour scale): full-screen and faint. Nothing draws a single noise band.
+
+#### 2.2 The sprite DOF chain (C, new)
+
+The FrameGraph setup is 0x6d9f3f0 (markers "spriteDof", "spriteDofDetect",
+"spriteDofCompEnergy", "spriteDofSortFgBokehs", "spriteDofSplat", "spriteDofCombine",
+"spriteDofGatherHSimple", "spriteDofGatherVSimple"; buffers "HighQualityDof/BokehBuffer",
+"HighQualityDof/SecondaryForegroundBokehBuffer", "HighQualityDof/BokehLayers"; blackboards
+SpriteDofData and CocBlackboardData). The pass bodies use the G4GPU context:
+
+| pass fn | marker | shader (id) | work |
+|---|---|---|---|
+| 0x6d9e3d0 | computeCoC | SpriteDofComputeCoC (0x4ba5b4b9) | dispatch (already in PASSES.md) |
+| 0x5abc2c0 | bokeh detection | SpriteDofDetect (0x49f64464) | dispatch, 3 SRVs, 1 UAV, two slot-108 binds (slots 5 and 7, last arg 0) |
+| 0x5abc740 | bokeh compute energy | SpriteDofComputeEnergy (0x4daec334) | dispatch |
+| 0x5abaa70 | foreground bokeh sort | SpriteDofSortForegroungBokehs (0xe592a2d9) | dispatch, four slot-108 binds (slots 0-3, last arg 0) |
+| 0x5abbc00 | spriteDofSplat | SpriteDofSplat (0xe43b06f9) | clear, then **drawIndirect(name, 5, argsBuffer, offset)** at 0x5abbd9a |
+| 0x5abad80 | SpriteDofCombine | SpriteDofCombine (0x5a1b95a2) | full-screen draw, 13 SRVs |
+| 0x5ab9c30 | spriteDofUpsamplingBest | - | upsampling |
+
+None of these (except computeCoC) is in PASSES.md's table, so the native backend may never have
+been checked against them.
+
+#### 2.3 Why it fits the band (I)
+
+- Detect writes one entry per bokeh into an append buffer, the sort fills the argument buffer,
+  and the splat draws as many sprites as that buffer says. The slot-108 binds with a 0 argument
+  look like "bind buffer and reset its counter to 0" (I: same pattern as Hair_Rasterizer_FRSTR).
+- If the native path does not reset that counter each frame, does not wait for the compute
+  writes before the drawIndirect reads the arguments, or reads last frame's argument buffer,
+  the splat draws stale or garbage sprites. Each sprite takes its colour from the scene, so the
+  garbage comes out crowd-coloured. The separable gathers (H then V) make streaks horizontal when
+  only one direction gets good data.
+- DOF on the crowd in a stoppage close-up is exactly when this chain runs at full strength.
+
+#### 2.4 Reconciling with Q13
+
+Q13 (A_closeup_band.md) said skinned crowd meshes read an unpublished SharedVectorBuffer block
+(previous-block read, compute skinning before the graphics submit). That cause is still
+possible, and both look crowd-coloured. They split cleanly in one capture:
+1. Read the scene colour target just before the "spriteDof" marker. Band already there: geometry,
+   the Q13 cause (publish SVB at compute doorbells first). Band absent there but present after
+   SpriteDofCombine: the DOF chain.
+2. For the DOF case, log the splat's drawIndirect argument buffer (vertex and instance counts)
+   for that frame and the frame before, the detect/sort counter values, and whether a barrier
+   between the sort dispatch and the drawIndirect exists in the native recording.
+3. A band that holds still on screen while the camera moves points to the DOF buffers; a band
+   that follows the people points to the skinned meshes.
+
+### 3. Q17 probe result: what it changes in A_videoshared_publish.md (I)
+
+The Q17 answer said to publish the rings at submit and "unprotect these page ranges
+permanently". Ring pages are only 32-byte aligned, so the first and last 4 KB of each ring page
+are shared with other VideoShared buffers. Unprotecting those boundary pages would stop tracking
+the neighbours' writes, and their GPU copies would go stale. That is the same kind of
+missing-pages damage as in part 1.
+- Unprotect only the 4 KB pages that lie wholly inside a ring page.
+- For the two boundary pages of each ring page, keep the protection, or copy them whole at every
+  submit (cheap: at most 2 x 4 KB per page, 120 boundary pages for the 60 ring pages).
+- Same rule for any other buffer exempted from protection: exempt whole 4 KB pages only.
+- If ring pages were already unprotected whole, the remaining 71% of VideoShared faults will
+  come out lower than the truth, and part 1's black pages could be such a neighbour. Check that
+  first when the top writing PCs come in.
+
+### What I could not confirm
+
+- What the 3D wipe looks like on screen, and whether it uses the screen grab: the meshes,
+  materials and timings are game data, not in the eboot.
+- That the screen grab is the surface with the missing pages in (a): the CrossFadeDraw execute
+  body was not located (only its FrameGraph setup at 0x1709680).
+- That slot 108 resets a counter: inferred from its arguments, not from the device side.
