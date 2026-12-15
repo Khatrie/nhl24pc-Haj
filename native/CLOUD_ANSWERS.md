@@ -81,3 +81,48 @@ blocking. Summary per question, so nothing has to be pasted:
 
 G1-G4 (asked on claude/g4gpu-native) are answered in native/ANSWERS_G1-G4.md on
 claude/g4gpu-combined: G1 tracker fixed in g4_context.cpp, G2 no action, G3 fixed, G4 safe as is.
+
+## 2026-12-15 10:25 AM ET: SharedVectorBuffer publication: the GPU writer behind publish4 (correction)
+
+This corrects the cloud's earlier SharedVectorBuffer answer, which said "no GPU writer found".
+publish4/publish5 in NATIVE_DRAW_PATH_PLAN.md are right: one compute pass writes into the buffer.
+
+**The writer (C):** `hairUpdateHairAttachmentsGPU`, inside the strand-hair pass 0x21d6f20
+(hairGpuSim family), code at eboot 0x21da5c8..0x21da70a:
+- For each of up to 64 attachments (n = min(`[obj+0x1dc]`, 64)), it looks up an object with
+  0x6e29790, takes its SVB id = `[[e+0x58]+0x88]`, sets the keep-alive byte
+  `mgr+0x130[id] = mgr+0x190` (LruFrameCount) and stores `cur[id]` = `mgr+0x150[id]`.
+- setConstants (slot 103) stage 5 slot 0, 0x110 bytes: `+0 u32 n`, `+4 float3 [obj+0x200]`,
+  `+0x10 u32 offsets[64]` (float4 offsets into the SVB, one per id).
+- **setUAV (slot 106) stage 5 slot 0 = the whole-buffer view `mgr+0xf8`** at 0x21da6b4.
+- setCS 0xb2efd530 (StrandHairAttachmentsUpdate) perm 2, then dispatch
+  "StrandHairHairAttachmentUpdate" x = ceil(`[obj+0x1dc]` / 64), y = z = 1.
+- It writes into each id's **current** block, the one the CPU reserved through 0x5a16f10.
+  That matches publish3: changed vectors were reserved 5 to 64 submits before they changed.
+
+Every other bind of `mgr+0xf8` is an SRV (C, all 100 code references to `[eboot+0xbbdac10]`
+checked): cloth skin/wrapping 0x112d8d0 (stage 5 SRV slot 2), ComputeSkinning 0x6d49230, the
+other hair passes 0x21d6f20 / 0x21dcbd0 (SRV with a null-view fallback), and the G4GPU graphics
+binding 0x5acf940 / 0x5ad6bd0. No other UAV view over the range exists in the pass table.
+
+**Which queue (I):** publish2's first differences were all at async compute doorbells, so this
+dispatch most likely runs on the async compute context. Not confirmed in code.
+
+**What this means for the native SVB path:**
+1. The hair dispatch's UAV must resolve to the same device buffer that draws read. If the compute
+   UAV still goes through the buffer cache, the hair attachment output lands in a different copy
+   and players' hair would detach from heads. Route `is_written` binds inside the SVB range to the
+   device buffer too, in the compute bind path as well as ForkBackend::ResolveBuffer and
+   Rasterizer::BindBuffers.
+2. Publish each CPU reservation exactly once, at the first GNM submit or doorbell after it, and
+   order that copy before any later work on either queue. The hair dispatch writes the same
+   block after the reservation, so a second publish of an older range would overwrite GPU
+   output. **This replaces the "copy each logged range at two drains" suggestion in the earlier
+   cloud answer: don't do that.** The publish4 design (copy out at the submit, device buffer is
+   the only copy of GPU-written bytes) is the right one.
+3. Since the CPU never reads the range (publish5: 0 read faults), no readback is needed. Keep the
+   range out of protection, tracking and DownloadMemory entirely.
+4. One-run check: count dispatches with shader 0xb2efd530 and the queue they come from, and
+   verify that every changed vector outside a reservation lies in `[off*16, off*16 + size)` for
+   an offset in that dispatch's constants (+0x10). The per-id size is not visible statically (I:
+   it is what the shader writes; take it from the id's last reservation nVec).
