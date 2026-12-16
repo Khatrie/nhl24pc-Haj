@@ -221,6 +221,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         }
     }
 
+    // The draw log needs the full bind path.
+    const char* log_bind = std::getenv("NHLPORT_LOG_BIND");
+    native_table_enabled = !(log_bind && *log_bind && *log_bind != '0');
+    native_table_verify = Diag::ReadSwitch("NHLPORT_NATIVE_TABLE_VERIFY") == Diag::SwitchMode::On;
+
     // nhlport: exact command-thread optimizations, on by default; =0 restores the old path.
     const auto opt_on = [](const char* name) {
         const char* v = std::getenv(name);
@@ -1055,7 +1060,8 @@ void Rasterizer::BeginNativeResourceBind() {
 void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
     bind_res = &resource_packet;
     BeginNativeResourceBind();
-    ResolveResources(pipeline, resource_packet, regs, binding_native);
+    const bool table = native_table_active;
+    ResolveResources(pipeline, resource_packet, regs, binding_native && !table, table);
     native_packet.pipeline = pipeline;
     native_packet.is_indexed = false;
     ResolveVertexInputs(pipeline, regs, native_packet);
@@ -1164,9 +1170,16 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
         }
         native_draw_plan = plan.get();
         const_table = constants.get();
+        // Without the texture cache's lookup memo, a lookup that must not be skipped is not
+        // reported, so nothing may be kept.
+        native_table_active = native_table_enabled && texture_cache.TexMemoEnabled();
+        if (native_table_active) {
+            native_table.BeginList();
+        }
         if (!native_ir->Execute(*list, seed, plan ? &plan->entries : nullptr, plan_enabled)) {
             native_plan_valid.store(false, std::memory_order_release);
         }
+        native_table_active = false;
         const_table = nullptr;
         native_draw_plan = nullptr;
         if (const_ring) {
@@ -1329,7 +1342,7 @@ void Rasterizer::EndNativeDraw() {
 }
 
 void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
-                                  const AmdGpu::Regs& regs, bool native) {
+                                  const AmdGpu::Regs& regs, bool native, bool table) {
     packet.push_data = MakeUserData(regs);
     packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
     if (packet.clip_planes_enabled) {
@@ -1362,6 +1375,7 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
             }
         }
         out.tex_bind = nullptr;
+        out.native_table = table;
         for (const auto& desc : stage->images) {
             out.images.push_back(desc.GetSharp(*stage));
         }
@@ -1370,7 +1384,7 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
         }
         if (out.tex_bind) {
             out.image_bindings = out.tex_bind->image_bindings;
-        } else {
+        } else if (!table) {
             ResolveStageImageDescs(*stage, out);
         }
         for (const auto& desc : stage->samplers) {
@@ -3465,6 +3479,10 @@ void Rasterizer::StoreTexBind(const Shader::Info& stage, u64 generation, u32 num
 
 void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& sharps,
                               Shader::Backend::Bindings& binding) {
+    if (sharps.native_table) {
+        BindNativeTextures(stage, sharps, binding);
+        return;
+    }
     static const bool log_bind = [] {
         const char* v = std::getenv("NHLPORT_LOG_BIND");
         return v && *v && *v != '0';
@@ -3618,37 +3636,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
                 view = *texture_cache.FindTexture(image_id, desc).image_view;
                 tex_bind_views[i] = view;
             }
-            const auto binding = image.binding;
-
-            // The image is either bound as storage in a separate descriptor or bound as render
-            // target in feedback loop. Depth images are excluded because they can't be bound as
-            // storage and feedback loop doesn't make sense for them
-            if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
-                if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
-                        vk::PipelineStageFlagBits2::eAllGraphics, vk::AccessFlagBits2::eShaderRead);
-                } else {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        desc.view_info.range);
-                }
-            } else {
-                if (is_storage) {
-                    needs_barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        desc.view_info.range);
-                } else {
-                    const auto new_layout = image.info.props.is_depth
-                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
-                    needs_barrier |= runtime.Transit(
-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
-                }
-            }
+            needs_barrier |= TransitTexture(image, desc.view_info.range, is_storage);
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
 
@@ -3690,6 +3678,40 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
         binding.unified += array_size;
     }
 
+    BindSamplers(stage, sharps, binding);
+}
+
+bool Rasterizer::TransitTexture(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                                bool is_storage) {
+    const auto binding = image.binding;
+
+    // The image is either bound as storage in a separate descriptor or bound as render
+    // target in feedback loop. Depth images are excluded because they can't be bound as
+    // storage and feedback loop doesn't make sense for them
+    if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
+        if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
+            return runtime.Transit(&image, vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT,
+                                   vk::PipelineStageFlagBits2::eAllGraphics,
+                                   vk::AccessFlagBits2::eShaderRead);
+        }
+        return runtime.Transit(
+            &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
+    }
+    if (is_storage) {
+        return runtime.Transit(
+            &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
+    }
+    const auto new_layout = image.info.props.is_depth
+                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+    return runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                           vk::AccessFlagBits2::eShaderRead, range);
+}
+
+void Rasterizer::BindSamplers(const Shader::Info& stage, const StageResources& sharps,
+                              Shader::Backend::Bindings& binding) {
     for (const auto& sampler : stage.samplers) {
         auto ssharp = sharps.samplers[&sampler - stage.samplers.data()];
         if (!ssharp.Valid() || (ssharp.border_color_type.Value() == AmdGpu::BorderColor::Custom &&
@@ -3705,7 +3727,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
             ssharp = AmdGpu::Sampler{};
         }
         const auto vk_sampler =
-            texture_cache.GetSampler(ssharp, bind_res->ta_bc_base, sampler.is_depth);
+            sharps.native_table
+                ? TranslateNativeSampler(ssharp, sampler.is_depth)
+                : texture_cache.GetSampler(ssharp, bind_res->ta_bc_base, sampler.is_depth);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[set_write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
@@ -3717,6 +3741,275 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
     }
 }
 
+VideoCore::TextureCache::ImageDesc Rasterizer::DecodeNativeSlot(
+    const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc, u32 index, u32& count) {
+    native_scratch.image_bindings.clear();
+    native_scratch.image_descs.clear();
+    ResolveImageDescs(tsharp, image_desc, native_scratch);
+    count = static_cast<u32>(native_scratch.image_descs.size());
+    return index < count ? native_scratch.image_descs[index] : VideoCore::TextureCache::ImageDesc{};
+}
+
+bool Rasterizer::RevalidateNativeImage(NativeImageSlot& slot) {
+    for (const auto& entry : slot.images) {
+        if (!texture_cache.IsImageRegistered(entry.id) ||
+            !texture_cache.IsImageRegistered(entry.requested) ||
+            !texture_cache.ImageSetUntouched(slot.generation, entry.guest_begin, entry.guest_end)) {
+            return false;
+        }
+        auto& image = texture_cache.GetImage(entry.id);
+        const auto depth_id = texture_cache.GetAssociatedDepth(
+            entry.requested == entry.id ? image : texture_cache.GetImage(entry.requested));
+        if (image.image_uid != entry.uid || image.backing != entry.backing ||
+            (image.backing->num_samples > 1) != (image.info.num_samples > 1) ||
+            (entry.requested == entry.id ? bool(depth_id) : depth_id != entry.id)) {
+            return false;
+        }
+    }
+    slot.generation = texture_cache.ImageSetGeneration();
+    for (const auto& entry : slot.images) {
+        texture_cache.RebindTexture(entry.id);
+    }
+    return true;
+}
+
+const NativeImageSlot& Rasterizer::TranslateNativeImage(const AmdGpu::Image& tsharp,
+                                                        const Shader::ImageResource& image_desc) {
+    NativeImageKey key;
+    static_assert(sizeof(key.tsharp) == sizeof(tsharp));
+    std::memcpy(key.tsharp.data(), &tsharp, sizeof(tsharp));
+    key.declaration = u64{image_desc.is_depth} | u64{image_desc.is_atomic} << 1 |
+                      u64{image_desc.is_array} << 2 | u64{image_desc.is_written} << 3 |
+                      u64{image_desc.is_r128} << 4 |
+                      static_cast<u64>(image_desc.mip_fallback_mode) << 8 |
+                      u64{image_desc.constant_mip_index} << 32;
+
+    auto& stats = native_table.stats;
+    if ((++stats.lookups & 0xFFFFF) == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "native table: {} image lookups, {} hits, {} revalidated, {} translated; {} "
+                 "sampler lookups, {} translated",
+                 stats.lookups, stats.hits, stats.revalidated, stats.misses, stats.sampler_lookups,
+                 stats.sampler_misses);
+    }
+    auto& slot = native_table.Image(key);
+    const u64 epoch =
+        native_table.Epoch(scheduler.CurrentTick(), texture_cache.ImageSetGeneration());
+    if (slot.epoch == epoch) {
+        // A depth link or an MSAA backing can change without the image set changing.
+        const bool unchanged = std::ranges::all_of(slot.images, [&](const NativeImage& entry) {
+            return texture_cache.PeekImage(entry.requested).depth_id == entry.depth_link &&
+                   texture_cache.PeekImage(entry.id).backing == entry.backing;
+        });
+        if (unchanged) {
+            ++stats.hits;
+            return slot;
+        }
+    }
+    if (slot.reusable && RevalidateNativeImage(slot)) {
+        ++stats.revalidated;
+        slot.epoch = epoch;
+        return slot;
+    }
+
+    ++stats.misses;
+    native_scratch.image_bindings.clear();
+    native_scratch.image_descs.clear();
+    ResolveImageDescs(tsharp, image_desc, native_scratch);
+    const u64 generation = texture_cache.ImageSetGeneration();
+    const u64 uncacheable = texture_cache.UncacheableLookups();
+    slot.images.clear();
+    for (auto& desc : native_scratch.image_descs) {
+        NativeImage entry;
+        entry.requested = texture_cache.FindImage(desc);
+        auto& requested = texture_cache.GetImage(entry.requested);
+        const auto depth_id = texture_cache.GetAssociatedDepth(requested);
+        entry.depth_link = requested.depth_id;
+        entry.id = depth_id ? depth_id : entry.requested;
+        entry.guest_begin = desc.info.guest_address;
+        entry.guest_end = desc.info.guest_address + desc.info.guest_size;
+        entry.range = desc.view_info.range;
+        entry.view = *texture_cache.FindTexture(entry.id, desc).image_view;
+        const auto& image = texture_cache.GetImage(entry.id);
+        entry.uid = image.image_uid;
+        entry.backing = image.backing;
+        slot.images.push_back(entry);
+    }
+    // Storage binds mark the image written each time, and a lookup that changed the image set or
+    // could not be memoized has to run again.
+    const bool stable = !image_desc.is_written &&
+                        texture_cache.ImageSetGeneration() == generation &&
+                        texture_cache.UncacheableLookups() == uncacheable;
+    slot.generation = generation;
+    slot.reusable = stable && !slot.images.empty();
+    slot.epoch =
+        stable ? native_table.Epoch(scheduler.CurrentTick(), texture_cache.ImageSetGeneration())
+               : 0;
+    return slot;
+}
+
+vk::Sampler Rasterizer::TranslateNativeSampler(const AmdGpu::Sampler& ssharp, bool is_depth) {
+    NativeSamplerKey key;
+    static_assert(sizeof(key.ssharp) == sizeof(ssharp));
+    std::memcpy(key.ssharp.data(), &ssharp, sizeof(ssharp));
+    key.declaration = u64{is_depth} | bind_res->ta_bc_base.Address() << 1;
+    ++native_table.stats.sampler_lookups;
+    auto& slot = native_table.Sampler(key);
+    const u64 epoch =
+        native_table.Epoch(scheduler.CurrentTick(), texture_cache.ImageSetGeneration());
+    if (slot.epoch != epoch) {
+        // Once per epoch keeps the sampler's place in the cache's LRU.
+        ++native_table.stats.sampler_misses;
+        slot.sampler = texture_cache.GetSampler(ssharp, bind_res->ta_bc_base, is_depth);
+        slot.epoch = epoch;
+    } else if (native_table_verify) {
+        NoteNativeVerify(slot.sampler ==
+                             texture_cache.GetSampler(ssharp, bind_res->ta_bc_base, is_depth),
+                         "sampler", 0);
+    }
+    return slot.sampler;
+}
+
+void Rasterizer::NoteNativeVerify(bool same, const char* what, u64 address) {
+    ++native_table_verified;
+    if (!same && ++native_table_mismatches <= 16) {
+        LOG_WARNING(Render_Vulkan, "native table mismatch #{}: {} (T# address {:#x})",
+                    native_table_mismatches, what, address);
+    }
+    if ((native_table_verified & 0xFFFFF) == 0) {
+        LOG_INFO(Render_Vulkan, "native table verify: {} checks, {} mismatches",
+                 native_table_verified, native_table_mismatches);
+    }
+}
+
+void Rasterizer::VerifyNativeImage(const AmdGpu::Image& tsharp,
+                                   const Shader::ImageResource& image_desc, u32 index, u32 count,
+                                   VideoCore::ImageId id, vk::ImageView view,
+                                   const VideoCore::SubresourceRange& range) {
+    u32 full_count{};
+    auto desc = DecodeNativeSlot(tsharp, image_desc, index, full_count);
+    const u64 address = tsharp.Address();
+    if (full_count != count) {
+        NoteNativeVerify(false, "binding count", address);
+        return;
+    }
+    auto found = texture_cache.FindImage(desc);
+    if (const auto depth_id = texture_cache.GetAssociatedDepth(texture_cache.GetImage(found))) {
+        found = depth_id;
+    }
+    const auto full_view = *texture_cache.FindTexture(found, desc).image_view;
+    const char* what = found != id                     ? "image id"
+                       : full_view != view             ? "view"
+                       : desc.view_info.range != range ? "range"
+                                                       : nullptr;
+    // The layout the full path asks for must already be in place.
+    const bool barrier =
+        TransitTexture(texture_cache.GetImage(found), desc.view_info.range, image_desc.is_written);
+    needs_barrier |= barrier;
+    if (!what && barrier && !image_desc.is_written) {
+        what = "layout";
+    }
+    NoteNativeVerify(!what, what ? what : "", address);
+}
+
+void Rasterizer::BindNativeTextures(const Shader::Info& stage, const StageResources& sharps,
+                                    Shader::Backend::Bindings& binding) {
+    const u32 first_image_idx = image_infos.size();
+    boost::container::static_vector<NativeImage, Shader::NUM_IMAGES> images;
+    boost::container::small_vector<u32, 8> array_sizes;
+
+    std::optional<Diag::BindPhaseTimer> lookup_timer{std::in_place, Diag::BindPhase::TextureLookup};
+    for (const auto& image_desc : stage.images) {
+        const auto& slot =
+            TranslateNativeImage(sharps.images[&image_desc - stage.images.data()], image_desc);
+        if (slot.images.empty()) {
+            images.emplace_back();
+            array_sizes.push_back(1);
+            continue;
+        }
+        for (const auto& entry : slot.images) {
+            images.push_back(entry);
+            auto& image = texture_cache.PeekImage(entry.id);
+            if (image.binding.is_bound) {
+                image.binding.force_general |= image_desc.is_written;
+            }
+            image.binding.is_bound = 1u;
+        }
+        array_sizes.push_back(static_cast<u32>(slot.images.size()));
+    }
+    lookup_timer.reset();
+    Diag::CountProfile(Diag::C::draw_profile.bound_textures, images.size());
+
+    std::optional<Diag::BindPhaseTimer> view_timer{std::in_place, Diag::BindPhase::TextureViews};
+    u32 image_index = 0;
+    for (u32 slot = 0; slot < array_sizes.size(); ++slot) {
+        const auto& image_desc = stage.images[slot];
+        const bool is_storage = image_desc.is_written;
+        for (u32 index = 0; index < array_sizes[slot]; ++index) {
+            const auto& entry = images[image_index++];
+            if (!entry.id) {
+                image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+                continue;
+            }
+            auto id = entry.id;
+            auto view = entry.view;
+            auto range = entry.range;
+            bool rebound = false;
+            if (auto& old_image = texture_cache.PeekImage(id); old_image.binding.needs_rebind) {
+                old_image.binding = {};
+                u32 count{};
+                auto desc = DecodeNativeSlot(sharps.images[slot], image_desc, index, count);
+                id = texture_cache.FindImage(desc);
+                view = *texture_cache.FindTexture(id, desc).image_view;
+                range = desc.view_info.range;
+                rebound = true;
+            }
+            bound_images.emplace_back(id);
+            auto& image = texture_cache.PeekImage(id);
+            if (True(image.flags & VideoCore::ImageFlagBits::Dirty) || image.streamed) {
+                texture_cache.UpdateImage(id);
+            }
+            // A sampled image already in its read layout needs no transition.
+            const auto& backing = *image.backing;
+            const bool ready =
+                !is_storage && !image.binding.force_general && !image.binding.is_target &&
+                !backing.needs_init && backing.subresource_states.empty() &&
+                backing.state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                backing.state.layout == (image.info.props.is_depth
+                                             ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                             : vk::ImageLayout::eShaderReadOnlyOptimal);
+            if (!ready) {
+                needs_barrier |= TransitTexture(image, range, is_storage);
+            }
+            image.usage.storage |= is_storage;
+            image.usage.texture |= !is_storage;
+            image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
+            if (native_table_verify && !rebound) {
+                VerifyNativeImage(sharps.images[slot], image_desc, index, array_sizes[slot], id,
+                                  view, range);
+            }
+        }
+    }
+    view_timer.reset();
+
+    const Diag::BindPhaseTimer sampler_timer{Diag::BindPhase::Samplers};
+    u32 image_info_idx = first_image_idx;
+    for (u32 slot = 0; slot < array_sizes.size(); ++slot) {
+        const u32 array_size = array_sizes[slot];
+        auto& set_write = set_writes[set_write_index++];
+        set_write.dstSet = VK_NULL_HANDLE;
+        set_write.dstBinding = binding.unified;
+        set_write.dstArrayElement = 0;
+        set_write.descriptorCount = array_size;
+        set_write.descriptorType = stage.images[slot].is_written
+                                       ? vk::DescriptorType::eStorageImage
+                                       : vk::DescriptorType::eSampledImage;
+        set_write.pImageInfo = &image_infos[image_info_idx];
+        image_info_idx += array_size;
+        binding.unified += array_size;
+    }
+    BindSamplers(stage, sharps, binding);
+}
 RenderState Rasterizer::BeginRendering(const DrawPacket& packet) {
     attachment_feedback_loop = false;
     const auto& key = packet.pipeline->GetGraphicsKey();

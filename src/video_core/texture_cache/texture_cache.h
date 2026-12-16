@@ -262,6 +262,12 @@ public:
         return image;
     }
 
+    /// nhlport (native table): GetImage without the LRU touch, for the per-draw checks of an
+    /// image already touched in this epoch.
+    [[nodiscard]] Image& PeekImage(ImageId id) {
+        return slot_images[id];
+    }
+
     /// Retrieves the image view with the specified id.
     [[nodiscard]] ImageView& GetImageView(ImageId id) {
         return slot_image_views[id];

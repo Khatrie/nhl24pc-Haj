@@ -121,6 +121,11 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    list-step / draw-step interface, NHLPORT_NATIVE_TABLE + _VERIFY (0 mismatches over a match),
    est. 7-10% of busy bind. Phase 2: static (range, offset) map, per-list pre-walk, segment plan
    (barriers/layouts per segment), buffers + vertex/index in the list step, slot-based pipeline key;
+   Phase 1 done (exe-table1 3DDA3DF6B5EE): verify 141.6M checks 0 mismatches; image lookups 84.1%
+   hits, 15.8% revalidated, 0.14% translated. Uncapped ABBA 3/3: 2000-3000 draws bind busy 15.10
+   vs 15.75 ms and 6.41 vs 6.75 us/draw (both clear, -5%); <1500 and 1500-2000 us/draw level.
+   Default, A/B switch removed (NHLPORT_NATIVE_TABLE_VERIFY stays). Phase 2a (static source map,
+   ShaderBinaryVersion 11) written, unbuilt, in a stash until phase 1 is committed.
    draw step const-only. Gate: list-step ms vs draw-step ms in cinematic frames; if the list step
    alone is > ~12 ms, workers will not help. Phase 3: secondary command buffers on one thread
    (identical output). Phase 4: 2 then 3 recording workers.

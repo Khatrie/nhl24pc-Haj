@@ -21,6 +21,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_bind_queue.h"
+#include "video_core/renderer_vulkan/vk_native_table.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -384,6 +385,9 @@ private:
         /// nhlport (native bind cache): the entry these images were bound with before; when set,
         /// image_bindings come from it and image_descs are left empty.
         const TexBindEntry* tex_bind{};
+        /// nhlport (native table): the T#s are bound through native_table, so image_bindings
+        /// and image_descs are left empty.
+        bool native_table{};
     };
     struct ResourcePacket {
         std::array<StageResources, Shader::MaxStageTypes> stages;
@@ -483,7 +487,7 @@ private:
 
     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet);
     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
-                          const AmdGpu::Regs& regs, bool native = false);
+                          const AmdGpu::Regs& regs, bool native = false, bool table = false);
     void ResolveImageDescs(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
                            StageResources& out);
     bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
@@ -542,6 +546,36 @@ private:
                      Shader::Backend::Bindings& binding, Shader::PushData& push_data);
     void BindTextures(const Shader::Info& stage, const StageResources& sharps,
                       Shader::Backend::Bindings& binding);
+    void BindSamplers(const Shader::Info& stage, const StageResources& sharps,
+                      Shader::Backend::Bindings& binding);
+    /// The layout a bound texture needs for this draw; true when it queued a barrier.
+    bool TransitTexture(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
+                        bool is_storage);
+
+    // nhlport (native table, 0b phase 1; NHLPORT_NATIVE_TABLE_VERIFY=1 checks it): native
+    // IR draws bind their T#s and S#s from native_table. Translate* is the list step, the only
+    // part that looks up the texture cache; BindNativeTextures is the draw step.
+    void BindNativeTextures(const Shader::Info& stage, const StageResources& sharps,
+                            Shader::Backend::Bindings& binding);
+    const NativeImageSlot& TranslateNativeImage(const AmdGpu::Image& tsharp,
+                                                const Shader::ImageResource& image_desc);
+    bool RevalidateNativeImage(NativeImageSlot& slot);
+    vk::Sampler TranslateNativeSampler(const AmdGpu::Sampler& ssharp, bool is_depth);
+    VideoCore::TextureCache::ImageDesc DecodeNativeSlot(const AmdGpu::Image& tsharp,
+                                                        const Shader::ImageResource& image_desc,
+                                                        u32 index, u32& count);
+    void VerifyNativeImage(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
+                           u32 index, u32 count, VideoCore::ImageId id, vk::ImageView view,
+                           const VideoCore::SubresourceRange& range);
+    void NoteNativeVerify(bool same, const char* what, u64 address);
+    bool native_table_enabled{};
+    bool native_table_verify{};
+    bool native_table_active{}; ///< while a list bound through the table executes
+    u64 native_table_verified{};
+    u64 native_table_mismatches{};
+    NativeTable native_table;
+    StageResources native_scratch;
+
     bool BindResources(const Pipeline* pipeline);
 
     void BindVertexBuffers(const VertexPacket& packet);
