@@ -4,7 +4,7 @@
 // nhlport (NHLPORT_RC2_BIND_STATS=1): measures on real frames whether the RC2 identity of a draw
 // (pipeline and descriptor table contents) predicts the sharps it binds (native/CLOUD_ANSWERS.md
 // Q27). One CSV row per frame in log/nhl24_rc2_bind.csv; in the log, the resource meta header of
-// each pipeline once and about every 10 s the passes of the heaviest frame.
+// each pipeline once. Pass statistics live in pass_census.h.
 // One thread only: the one that translates the lists.
 //
 // A table's identity is what it holds: for op 36 a hash of the whole table in the heap page (the
@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -44,7 +43,7 @@ public:
     BindStats()
         : csv{Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "nhl24_rc2_bind.csv",
               std::ios::trunc} {
-        csv << "frame,flip,draws,passes,lists,pipeline_changes,content_set_changes,"
+        csv << "frame,flip,draws,lists,pipeline_changes,content_set_changes,"
                "content_same_as_previous,"
                "keys,ambiguous_ts,ambiguous_all,reused_pct,reused_same_ts_pct,"
                "keys_with_constants,const_ambiguous_ts,const_ambiguous_all,const_reused_pct,"
@@ -126,30 +125,12 @@ public:
         image_sets.insert(sharps.images);
         images.insert(image_slots.begin(), image_slots.end());
         samplers.insert(sampler_slots.begin(), sampler_slots.end());
-
-        if (passes.empty() || id.pass_serial != pass_serial) {
-            pass_serial = id.pass_serial;
-            passes.push_back({id.color, id.color_count, id.depth, id.width, id.height, 0, 0});
-            pass_keys.clear();
-        }
-        ++passes.back().draws;
-        passes.back().keys += pass_keys.insert(key).second;
     }
 
     void EndFrame(u32 flip) {
         ++frame;
         if (draws != 0) {
             WriteRow(flip);
-        }
-        if (draws > heavy_draws) {
-            heavy_draws = draws;
-            heavy_frame = frame;
-            heavy_passes = passes;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now - window_start >= std::chrono::seconds{10}) {
-            window_start = now;
-            LogHeaviest();
         }
         prev_keys.swap(keys);
         prev_const_keys.swap(const_keys);
@@ -161,7 +142,6 @@ public:
         images.clear();
         samplers.clear();
         image_sets.clear();
-        passes.clear();
         list_drawn = false;
         draws = lists = pipeline_changes = set_changes = same_as_previous = 0;
         handle_changes = handle_same = bad_tables = outside_table = 0;
@@ -185,16 +165,6 @@ private:
     struct PipelineMeta {
         u32 used = ~0u;                            ///< root slots the program reads
         std::vector<std::pair<u32, u64>> pointers; ///< A records: slot, byte offset
-    };
-
-    struct PassInfo {
-        std::array<vk::Format, 8> color;
-        u32 color_count;
-        vk::Format depth;
-        u32 width;
-        u32 height;
-        u32 draws;
-        u32 keys;
     };
 
     struct Compared {
@@ -312,8 +282,8 @@ private:
         // Handle keys include the list, so there is nothing to compare across frames.
         const Compared within = Compare(handle_keys, Keys{});
         // The "same" columns are shares of the reused keys.
-        csv << fmt::format("{},{},{},{},{},{},{},{},", frame, flip, draws, passes.size(), lists,
-                           pipeline_changes, set_changes, same_as_previous)
+        csv << fmt::format("{},{},{},{},{},{},{},", frame, flip, draws, lists, pipeline_changes,
+                           set_changes, same_as_previous)
             << fmt::format("{},{},{},{:.1f},{:.1f},", keys.size(), main.ambiguous_ts,
                            main.ambiguous_all, Percent(main.reused, keys.size()),
                            Percent(main.same_ts, main.reused))
@@ -329,27 +299,6 @@ private:
         if (frame % 60 == 0) {
             csv.flush();
         }
-    }
-
-    void LogHeaviest() {
-        if (heavy_draws == 0) {
-            return;
-        }
-        LOG_INFO(Render_Vulkan, "RC2 bind stats: heaviest frame {} has {} draws in {} passes",
-                 heavy_frame, heavy_draws, heavy_passes.size());
-        for (size_t i = 0; i < heavy_passes.size(); ++i) {
-            const PassInfo& pass = heavy_passes[i];
-            std::string formats;
-            for (u32 c = 0; c < std::min<u32>(pass.color_count, 8); ++c) {
-                formats += vk::to_string(pass.color[c]) + " ";
-            }
-            LOG_INFO(Render_Vulkan,
-                     "RC2 bind stats: pass {} {}x{} color [ {}] depth {}: {} draws, {} keys", i,
-                     pass.width, pass.height, formats, vk::to_string(pass.depth), pass.draws,
-                     pass.keys);
-        }
-        heavy_draws = 0;
-        csv.flush();
     }
 
     std::ofstream csv;
@@ -380,16 +329,9 @@ private:
     tsl::robin_set<u64> prev_images;
     tsl::robin_set<u64> samplers;
     tsl::robin_set<u64> prev_samplers;
-    tsl::robin_set<u64> pass_keys;
     tsl::robin_map<u64, u64> table_hashes; ///< of the current list
     std::vector<u8> table_bytes;
     tsl::robin_map<u64, PipelineMeta> pipelines;
-    u64 pass_serial = 0;
-    std::vector<PassInfo> passes;
-    std::vector<PassInfo> heavy_passes;
-    u64 heavy_draws = 0;
-    u64 heavy_frame = 0;
-    std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
 };
 
 } // namespace Vulkan::NativeIr

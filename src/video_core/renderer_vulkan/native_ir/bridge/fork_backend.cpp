@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/native_ir/binding_map.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/bind_stats.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/pass_census.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -535,6 +536,9 @@ ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} 
     if (BindingMapLog::Enabled()) {
         map_log = std::make_unique<BindingMapLog>();
     }
+    if (PassCensusEnabled()) {
+        census = std::make_unique<PassCensus>();
+    }
 }
 
 ForkPipelines::~ForkPipelines() = default;
@@ -547,6 +551,24 @@ void ForkPipelines::NoteDraw(const DrawIdentity& identity) {
     }
 }
 
+void ForkPipelines::NotePass(const CensusPass& pass) {
+    if (census) {
+        census->Begin(pass);
+    }
+}
+
+void ForkPipelines::NoteCensusDraw(const CensusDraw& draw) {
+    if (census) {
+        census->Draw(draw);
+    }
+}
+
+void ForkPipelines::NotePassEnd() {
+    if (census) {
+        census->EndPass();
+    }
+}
+
 void ForkPipelines::NotePipeline(u64 rc2_pipeline) {
     if (bind_stats) {
         bind_stats->Pipeline(rc2_pipeline);
@@ -556,6 +578,12 @@ void ForkPipelines::NotePipeline(u64 rc2_pipeline) {
 void ForkPipelines::EndFrame(u32 flip) {
     if (bind_stats) {
         bind_stats->EndFrame(flip);
+    }
+}
+
+void ForkPipelines::EndCensusFrame(u64 flip) {
+    if (census) {
+        census->EndFrame(flip);
     }
 }
 

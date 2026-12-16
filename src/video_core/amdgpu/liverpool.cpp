@@ -536,10 +536,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     rasterizer->RunOrdered(
-                        [] {
+                        [this] {
                             VideoCore::Perf::gpu_frame.fetch_add(1, std::memory_order_relaxed);
                             Diag::OnGpuFrameBoundary();
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                            if (Vulkan::NativeIr::PassCensusEnabled()) [[unlikely]] {
+                                rasterizer->EndNativePassCensusFrame(
+                                    VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed));
+                            }
                         },
                         0, ~0ULL);
                     break;
@@ -552,7 +556,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // which processes the fences; without it the ice, players and textures
                     // never arrive and the game eventually deadlocks.
                     rasterizer->RunOrdered(
-                        [] {
+                        [this] {
                             static const bool timing =
                                 Diag::ReadSwitch("NHLPORT_FLIP_TIMING") == Diag::SwitchMode::On;
                             using Clock = std::chrono::steady_clock;
@@ -563,6 +567,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
                             const auto flip_done = timing ? Clock::now() : Clock::time_point{};
                             Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                            if (Vulkan::NativeIr::PassCensusEnabled()) [[unlikely]] {
+                                rasterizer->EndNativePassCensusFrame(
+                                    VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed));
+                            }
                             if (timing) {
                                 const auto end = Clock::now();
                                 static u32 slow_flips{};

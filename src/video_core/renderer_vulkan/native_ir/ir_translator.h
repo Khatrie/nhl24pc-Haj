@@ -174,6 +174,8 @@ private:
     void SetBindRanges(const u8* rec, u16 size, Op op);
     const ListSnapshot::FrozenHandle* FindFrozenHandle(const u8* rec, u32 index) const;
     void NoteDrawIdentity();
+    void NoteCensusPass();
+    void NoteCensusDraw(const DrawRec& d, bool indexed);
     void SetRasterizer(const u8* rec);
     void SetDepthStencil(const u8* rec);
     void SetBlend(const u8* rec, u16 size);
@@ -208,7 +210,6 @@ private:
     struct Pass {
         bool open = false;
         bool special_logged = false;
-        u64 serial = 0;
         PassDesc desc{};
         std::array<AttachmentRef, 8> color{};
         std::array<bool, 8> color_valid{};
@@ -229,6 +230,7 @@ private:
     std::array<u8, MaxVertexRecord> vertex_rec{};
     bool vertex_rec_valid = false;
     std::array<VertexSharp, MaxVertexAttributes> vertex_sharps{};
+    u32 vertex_sharp_count{};
 
     // Index buffer (ops 32/33). Resolved again on every indexed draw (the cache uploads CPU
     // writes on lookup), rebound only when the result changes.

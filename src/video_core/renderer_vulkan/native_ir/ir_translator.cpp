@@ -585,10 +585,8 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
     }
 
     const bool special_logged = pass.special_logged;
-    const u64 serial = pass.serial + 1;
     pass = Pass{};
     pass.special_logged = special_logged;
-    pass.serial = serial;
     pass.open = true;
     ++stats.passes;
 
@@ -663,6 +661,10 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
         dirty |= DirtyScissor;
     }
 
+    if (PassCensusEnabled()) [[unlikely]] {
+        NoteCensusPass();
+    }
+
     // Begin now: a pass that only clears has no draw to begin it later.
     be.target->FlushPendingBarriers();
     SyncCommandBuffer();
@@ -681,6 +683,9 @@ void IrTranslator::EndRenderPass() {
         return;
     }
     if (!planner) {
+        if (PassCensusEnabled()) [[unlikely]] {
+            be.bindings->NotePassEnd();
+        }
         LeaveRendering();
     }
     pass.open = false;
@@ -812,6 +817,7 @@ bool IrTranslator::PrepareUserData(DrawPlanEntry* entry) {
     }
     if (vertex_rec_valid) {
         const u32 count = BuildVertexTable(vertex_rec.data(), rc2_pipeline, vertex_sharps);
+        vertex_sharp_count = count;
         native_regs.SetVertexTable(count ? reinterpret_cast<u64>(vertex_sharps.data()) : 0);
         if (entry) {
             entry->vertex_table.assign(vertex_sharps.begin(), vertex_sharps.begin() + count);
@@ -929,6 +935,7 @@ void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
         native_regs.ApplyUserData(entry->user_data);
         if (vertex_rec_valid) {
             std::ranges::copy(entry->vertex_table, vertex_sharps.begin());
+            vertex_sharp_count = static_cast<u32>(entry->vertex_table.size());
             native_regs.SetVertexTable(
                 entry->vertex_table.empty() ? 0 : reinterpret_cast<u64>(vertex_sharps.data()));
         }
@@ -985,23 +992,69 @@ void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
     });
     be.target->EndDraw();
     ++stats.draws;
+    if (PassCensusEnabled()) [[unlikely]] {
+        NoteCensusDraw(d, indexed);
+    }
     if (note_draws) [[unlikely]] {
         NoteDrawIdentity();
     }
 }
 
+void IrTranslator::NoteCensusPass() {
+    CensusPass info{};
+    info.color_count = pass.desc.color_count;
+    info.width = pass.desc.width;
+    info.height = pass.desc.height;
+    info.layers = pass.desc.layers;
+    for (u32 i = 0; i < pass.desc.color_count; ++i) {
+        if (!pass.color_valid[i]) {
+            continue;
+        }
+        info.color_views[i] = reinterpret_cast<u64>(static_cast<VkImageView>(pass.color[i].view));
+        info.color[i] = pass.color[i].format;
+        info.color_samples[i] = static_cast<u32>(pass.color[i].samples);
+        info.samples = std::max(info.samples, info.color_samples[i]);
+        info.clear_color_mask |= u32{pass.desc.color[i].clear} << i;
+    }
+    if (pass.depth_valid) {
+        info.depth_view = reinterpret_cast<u64>(static_cast<VkImageView>(pass.depth.view));
+        info.depth = pass.depth.format;
+        info.depth_samples = static_cast<u32>(pass.depth.samples);
+        info.samples = std::max(info.samples, info.depth_samples);
+        info.clear_depth = pass.desc.depth.clear_depth;
+        info.clear_stencil = pass.desc.depth.clear_stencil;
+    }
+    be.bindings->NotePass(info);
+}
+
+void IrTranslator::NoteCensusDraw(const DrawRec& d, bool indexed) {
+    std::array<u64, MaxVertexAttributes> addresses{};
+    u32 count = 0;
+    if (vertex_rec_valid) {
+        // PrepareUserData (or the planned draw) already rebuilt the table.
+        count = vertex_sharp_count;
+        for (u32 i = 0; i < count; ++i) {
+            addresses[i] = u64{vertex_sharps[i][0]} | u64{vertex_sharps[i][1] & 0xfff} << 32;
+        }
+    }
+    CensusDraw draw{.pipeline = rc2_pipeline,
+                    .index_address = indexed ? index.address : 0,
+                    .vertex_addresses = std::span{addresses}.first(count),
+                    .vertex_table_hash =
+                        XXH3_64bits(vertex_sharps.data(), count * sizeof(VertexSharp)),
+                    .first = d.first,
+                    .count = d.count,
+                    .base_vertex = indexed ? static_cast<s32>(d.base_vertex) : 0,
+                    .instances = d.instance_count ? d.instance_count : 1,
+                    .first_instance = d.first_instance,
+                    .index_bits = indexed ? (index.bound_32bit ? 32u : 16u) : 0u,
+                    .primitive = d.prim,
+                    .indexed = indexed};
+    be.bindings->NoteCensusDraw(draw);
+}
+
 void IrTranslator::NoteDrawIdentity() {
     identity.pipeline = rc2_pipeline;
-    identity.pass_serial = pass.serial;
-    identity.color_count = pass.desc.color_count;
-    for (u32 i = 0; i < identity.color.size(); ++i) {
-        identity.color[i] = i < pass.desc.color_count && pass.color_valid[i]
-                                ? pass.color[i].format
-                                : vk::Format::eUndefined;
-    }
-    identity.depth = pass.depth_valid ? pass.depth.format : vk::Format::eUndefined;
-    identity.width = pass.desc.width;
-    identity.height = pass.desc.height;
     be.bindings->NoteDraw(identity);
 }
 

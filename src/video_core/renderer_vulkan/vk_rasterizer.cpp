@@ -2451,6 +2451,12 @@ void Rasterizer::OnFence() {
     texture_cache.ProcessDownloadImages();
 }
 
+void Rasterizer::EndNativePassCensusFrame(u64 flip) {
+    if (native_ir) {
+        native_ir->EndCensusFrame(flip);
+    }
+}
+
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     if (pipeline->IsCompute()) {
         // nhlport: dispatches replaced by emulator fast paths are counted per kind for the

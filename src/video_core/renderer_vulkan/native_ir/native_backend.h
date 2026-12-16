@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <span>
 #include <vector>
 
 #include "common/types.h"
@@ -189,12 +190,49 @@ struct DrawIdentity {
     std::array<u64, MaxBindRanges> values{};
     std::array<u64, MaxBindRanges> addresses{}; ///< op 36 slots: the table in the heap page
     u64 list_serial = 0;
-    u64 pass_serial = 0;
+};
+
+/// NHLPORT_PASS_CENSUS=1, or the bind stats: a diagnostic run that counts each frame's passes.
+inline bool PassCensusEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_PASS_CENSUS");
+        return (v && v[0] == '1') || Rc2BindStatsEnabled();
+    }();
+    return enabled;
+}
+
+/// The attachments of a BeginRenderPass record, for the census.
+struct CensusPass {
+    std::array<u64, 8> color_views{}; ///< identity of each target, subresource included
+    u64 depth_view = 0;
     std::array<vk::Format, 8> color{};
-    u32 color_count = 0;
+    std::array<u32, 8> color_samples{};
     vk::Format depth = vk::Format::eUndefined;
+    u32 depth_samples = 0;
+    u32 color_count = 0;
     u32 width = 0;
     u32 height = 0;
+    u32 layers = 0;
+    u32 samples = 1;
+    u32 clear_color_mask = 0;
+    bool clear_depth = false;
+    bool clear_stencil = false;
+};
+
+/// One recorded draw, for the census.
+struct CensusDraw {
+    u64 pipeline = 0;      ///< RC2 Pipeline*
+    u64 index_address = 0; ///< 0 without indices
+    std::span<const u64> vertex_addresses;
+    u64 vertex_table_hash = 0;
+    u32 first = 0;
+    u32 count = 0;
+    s32 base_vertex = 0;
+    u32 instances = 1;
+    u32 first_instance = 0;
+    u32 index_bits = 0;
+    u8 primitive = 0;
+    bool indexed = false;
 };
 
 /// Resolves and records the draw's descriptors and vertex inputs from the native registers.
@@ -205,6 +243,10 @@ public:
     /// Rc2BindStatsEnabled().
     virtual void NoteDraw(const DrawIdentity&) {}
     virtual void NotePipeline(u64 rc2_pipeline) {}
+    /// Called for each render pass and recorded draw when PassCensusEnabled().
+    virtual void NotePass(const CensusPass&) {}
+    virtual void NotePassEnd() {}
+    virtual void NoteCensusDraw(const CensusDraw&) {}
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
     /// must survive into the draw may be recorded here. False skips the draw.
     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;

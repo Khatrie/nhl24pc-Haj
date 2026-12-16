@@ -37,6 +37,7 @@ u64 ResolveDescriptorPage(u64 encoder, u32 heap, u32 page);
 
 class BindStats;
 class BindingMapLog;
+class PassCensus;
 
 /// Stage 3 on the fork: pipelines from the fork's PipelineCache and bindings through the
 /// Rasterizer's resource resolve, both fed from the translator's native register state.
@@ -52,13 +53,18 @@ public:
     void Record(const GraphicsPipelineInfo& info) override;
     void NoteDraw(const DrawIdentity& identity) override;
     void NotePipeline(u64 rc2_pipeline) override;
+    void NotePass(const CensusPass& pass) override;
+    void NotePassEnd() override;
+    void NoteCensusDraw(const CensusDraw& draw) override;
     /// Writes the bind stats of the frame that ended.
     void EndFrame(u32 flip);
+    void EndCensusFrame(u64 flip);
 
 private:
     Rasterizer& rasterizer;
     std::unique_ptr<BindStats> bind_stats;
     std::unique_ptr<BindingMapLog> map_log;
+    std::unique_ptr<PassCensus> census;
     std::unordered_map<const void*, GraphicsPipelineInfo> infos;
     std::unique_lock<std::mutex> lookup_lock;
 };
@@ -154,6 +160,9 @@ public:
                  bool plan_enabled);
     void EndFrame(u32 flip) {
         pipelines.EndFrame(flip);
+    }
+    void EndCensusFrame(u64 flip) {
+        pipelines.EndCensusFrame(flip);
     }
 
 private:

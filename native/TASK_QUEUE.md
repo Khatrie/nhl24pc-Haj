@@ -161,8 +161,19 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    pipeline, map each shader binding to (range, byte offset) from its A records and the shader's
    SRT reads; per draw, slot address = shadow[range] + offset -> translated slot, no flattened
    user data walk, T# hashing or texture-cache lookup. Verify mode against the current path.
-   Cloud checks still open: draws per pass name cinematic vs gameplay (NHLPORT_RC2_BIND_STATS
-   per-pass breakdown); +0x148 rewrites mid-frame with a positive control; op 38 = op 35.
+   Cloud checks still open: +0x148 rewrites mid-frame with a positive control; op 38 = op 35.
+   Pass census (`NHLPORT_PASS_CENSUS=1`, diagnostic, frames closed at the guest flip; 2026-12-16,
+   q28-census2, shipped patch on, CPU match 240 s, gameplay confirmed by shots): 1316 frames of
+   2000-2723 draws, median 16 passes with draws. Per frame: G-buffer 1920x1080 5 MRT 705 draws,
+   512x256 R16F+D16 415, 768x432 RGBA16F+D32 344, 2048x1024 depth-only 289, 1080p R11G11B10 277,
+   1080p RG16F+R8 186. 39% of draws repeat geometry already drawn in an earlier pass of the frame
+   (key: index address/width, draw range, base vertex, instances, first instance, topology, hash
+   of the ordered V# table; 0% unkeyed). Largest flows: 768x432 -> G-buffer 225/f, 768x432 ->
+   1080p R11G11B10 179/f, 512x256 -> 512x256 154/f (several views of one size), 512x256 ->
+   2048x1024 117/f. These are reuse candidates only (same draw arguments, not proven same shader
+   output or visible result). No 3000+ draw frame occurred in this run or the patch-on A/B legs
+   (max 2793), so the cinematic side is not classified yet: it needs a scene with an NIS.
+   Summary script: %TEMP%\opencode\q28-census-summary2.py.
 
 1. ◐ Native IR planner split (`NHLPORT_NATIVE_IR_PLAN`, off by default, b645dc945): the command
    thread plans each draw (pipeline + resources, attachment formats predicted from CB/DB), the bind
