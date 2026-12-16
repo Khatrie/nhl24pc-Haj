@@ -28,6 +28,81 @@ whole as it was before the condense:
 | G4GPU session state and slot RVA tables | `git show 4869e11f:native/G4GPU_NEXT_STEPS.md` (branch claude/g4gpu-combined) |
 | Notes removed in the 2026-12-16 cleanup (PERFORMANCE_FINDINGS.md, AGENT_HANDOFF.md, docs/BIND_THREAD_PLAN.md and 13 others) | `git show be77fbad:<path>` |
 
+## Cloud review of the approach (2026-12-16)
+
+Khat asked for a critical review of how the native work is being run. Read against e79b2275. Each
+point says what the files already cover; the actions are in native/TASK_QUEUE.md (measurement
+rules under "Rules", A1, A7, B0, B2, B3 and new B4).
+
+1. **Decide on CPU time, not on capped FPS.** At the 60 Hz game vblank, the after-20 s rows sit
+   at 59.3-59.8 FPS and the all-frames rows at 57.6-59.0, so a real gain there shows as well under
+   1 FPS, inside leg-to-leg noise (only the first-20 s and 2000+ rows have room to move). The uncapped counters already exist and the 2000+ draw rows use them: bind-thread busy
+   ms per frame (`bt_busy_ms`: time inside bind items, idle waits for work excluded), `bt_full_ms`, us/draw,
+   command-thread ms, GPU busy. Make those, with slow-frame counts and p99, the deciding numbers
+   of every A/B, per draw bucket (< 1500, 1500-2000, 2000+, cinematic 3000+). Capped FPS stays
+   the result Khat sees, not the decision metric. A measure-only leg at a higher game vblank
+   would show headroom directly, but only if the game's timing does not follow the vblank (check
+   first; AGENTS.md rules out changing simulation speed).
+2. **More legs per side.** Recent decisions rested on 2-3 legs per side with gaps near 1 FPS
+   (exe-pools1 2+2, exe-pools2 3 on / 2 off with 57.92 vs 57.01 FPS in the first 20 s, ranged
+   ABBA 2+2). Ranged invalidation is clear on any metric (230 vs 639 slow frames). Pools stand,
+   because their p99 and allocation counts agree with the FPS gap. Rule from now on: at least 3
+   legs per side; when the gap is under ~2% of the metric, add legs until the spread between legs
+   of the same side is smaller than the gap, or record the result as inconclusive. For an in-run
+   A/B, a leg is one on or off period of the run, counted the same way.
+3. **Native table binding before more per-draw tuning (already queued as B0b).** Texture reuse
+   and the pipeline digest together gave -15% bind at best (1000-1500 draws) and -5% at 1500-2000;
+   the whole-draw cache (64% hits) was slower and was rejected. Each worked on one part of the same
+   translate-resolve-bind chain. bind-prof1 has no
+   stage above ~7%, so only removing the chain pays. Already handled: 0b is queued and the planner
+   split (B1) is parked. Change: let the precopy ABBA (B0, in progress) finish, then B4's
+   measurement (point 4), then 0b; B2's profile becomes B4's measurement and B3 folds into 0b.
+   B3's key, "RC2 view pointers", is wrong per Q27: key on the pointer value `obj+0x148` (the
+   wrapper descriptor) plus the 32 bytes it points at.
+4. **One bind thread is a hard ceiling; decide on parallel recording before committing to the
+   ~5 us/draw single-thread target.** Checked in the code at e79b2275: one command thread fills a 64-item BindQueue; one
+   `shadPS4:GpuBind` thread (vk_rasterizer.cpp, BindThreadMain) binds every draw in order; one
+   `shadPS4:GpuRecorder` replays the packets, and `CommandStream::EndTail` asserts a single
+   producer (vk_command_stream.cpp). With the `shadPS4:GpuCopy` worker, these four are pinned to
+   physical cores 1-4 (Windows, 6+ cores, one processor group; `NHLPORT_PIN_THREADS=0` turns it
+   off). Command buffers are primary only. The buffer cache is GPU-thread only by its comments
+   (buffer_cache.h), and texture-cache unmap/release and fault ownership are gated on
+   `Rasterizer::IsOwnerThread`. So recording is single-threaded end to end, while the game
+   itself encodes its lists in parallel on its job threads (Q1-Q8, slot 91). At 3,150-3,340
+   cinematic draws, 16.7 ms needs <= ~5 us/draw on one thread with nothing left for streaming
+   frames. Proposal: build 0b so the per-list step (translate table slots, all cache and page
+   work) is separate from a per-draw step that reads only that list's translated slots and writes
+   its own command buffer. Lists or render passes can then be recorded on 2-3 workers into
+   separate command buffers and submitted in order. First measure how much of today's bind time
+   is shared-cache work and how much is per-draw work that could move.
+5. **Positive control before any probe result counts.** stream-probe2 ran a full match with 0
+   calls on slots 12/14 and no proof that the hook could fire, and A6 was parked on that result.
+   Rule: every probe first catches a call known to happen in the same run (a forced texture
+   stream-in, a known caller); a zero without one counts as no result. Already stated for 0b's
+   `+0x148` watch; A7's slot 12/14 logging needs it too.
+6. **Image pool headroom soon.** ~0.8-1 GiB is free inside 2.4 GiB of blocks, and one leg in five
+   hit the 8 GiB card's heap budget (1,639 refused growths, 68 fallbacks to dedicated). A1 already
+   names the fix (smaller blocks, or retiring sparse blocks); do it right after A7, with VRAM
+   peak, refused growths and dedicated fallbacks as pass criteria.
+
+### Assumptions to check
+
+- Point 1: whether a higher game vblank leaves the game's simulation timing alone is not known;
+  NHL 24 may tie timing to flips.
+- Point 2: leg counts come from the queue text; the laptop may hold more legs than were written.
+- Point 3: assumes 0b's verify mode passes. Q27 checks 2 and 3 (exact key, `+0x148` rewrites
+  mid-frame) are still open; if the key is not exact, B2/B3 come back.
+- Point 4: that the per-list and per-draw steps can be split without rewriting the texture and
+  buffer caches is not shown; their thread safety is the real cost. Recording lists on separate
+  workers also assumes the state that carries across lists can be ordered at submit: layout
+  transitions and barriers, guest writes and page watches between lists, render passes that span
+  lists. Not checked. The pinned threads may also
+  share cores with the game's job threads, which keep the guest's affinity (pthread.cpp); not
+  measured. The ~5 us/draw figure assumes cinematic draw counts and other costs stay as measured.
+- Point 6: the effect of the budget hits on frame time or stability was not measured; the queue
+  records fallbacks, not failures.
+- OpenCode's own plan was not visible from the cloud; it may already cover point 4.
+
 ## Where the time goes (2026-12-15 baseline)
 
 Measured on the laptop, 2026-12-15, with the native default configuration (mode 2, Stage 2,
@@ -437,7 +512,7 @@ uploads of newly streamed textures. Measured refresh CPU per slow frame: buffer 
 On-time heavy frames bind at ~6.1 us/draw. Bind-thread profile, seconds at >= 40k draws/s, 41.6% of
 samples idle-waiting; of the rest IrTranslator::Draw 41.1 points, BindResources 23.9 (ObtainBuffer
 7.1, BindTextures 6.8), GetGraphics 7.3, record lambda 4.2, VWriter 4.0, SynchronizeMemory 3.7,
-page watcher update + Protect 3.4. Order: streaming bursts first (A6/A7), then per-draw bind (B3).
+page watcher update + Protect 3.4. Order: streaming bursts first (A6/A7), then per-draw bind (0b; B3 folded into it, cloud review 2026-12-16).
 
 Call tree under IrTranslator::Draw (bindprof3 folded, heavy seconds, % of 21,502 busy samples):
 Prepare 42.1 = BindResources 33.2 (BindTextures 9.4: UpdateImage 1.4, GetBarriers 1.3, FindTexture
@@ -453,7 +528,7 @@ Cinematics are worse (stream-probe2, user saw ~33 FPS near the end): 159-162 s r
 at 3,150-3,340 draws and ~63 render passes (gameplay ~1,000 and ~20), bind 22-24 ms (~7.4 us/draw),
 GPU ~11 ms, guest jobs 73-79 ms/frame; 135-138 s the same at 2,670-3,160 draws. Each window opens
 with a streaming burst (13-16 MB refresh, 7-8 new images). Bind-limited, not a 30 FPS cadence.
-60 FPS there needs bind <= ~5 us/draw, i.e. >= 30% off, so the native object work (B3) is required.
+60 FPS there needs bind <= ~5 us/draw, i.e. >= 30% off, so the native object work (0b, which B3 folded into) is required.
 Engine model that the native bind should follow (Q27 answer 7ebedbfe4 + runtime, 2026-12-16):
 the RC2 pipeline's ApplyResourceMeta program (pipeline+0x60, built once in createPipeline 0x15f60,
 never rewritten, C) makes each draw's flat table from a template plus records A (pointer

@@ -11,13 +11,23 @@ starting anything; don't repeat a rejected experiment without new evidence. Test
 newest branch, 60 Hz CPU vs CPU, in-run A/B or ABBA, and every A/B switch is deleted once its
 test passes (Khat: plan for full native, no on/off switches except for testing).
 
+Measurement rules (cloud review 2026-12-16, findings "Cloud review of the approach"): decide A/Bs on
+bind-thread busy ms per frame (`bt_busy_ms`), `bt_full_ms`, us/draw, slow-frame counts and p99 per
+draw bucket (< 1500, 1500-2000, 2000+, cinematic 3000+), not on capped FPS: the after-20 s rows sit
+at 59.3-59.8 and all frames at 57.6-59.0, so gains there show as well under 1 FPS. At least 3 legs
+per side (in an in-run A/B, each on or off period is a leg); when the gap is under ~2% of the
+metric, add legs until the spread within a side is smaller than the gap, or record it as
+inconclusive. Every
+probe first catches a call known to happen in the same run (positive control); a zero result
+without one is no result.
+
 Goal and current reference (findings file, "Range-scoped cache invalidation", 2026-12-16, BUF at
 ARI): all frames 59.00 FPS, p99 22.1; first 20 s on ice 55.73 FPS, p99 35.9; 2000+ draw frames
 55.70 FPS, p99 34.4, bind 15.42 ms/frame. 60 fps at ~2,800 draws needs bind at or under ~6 us/draw
 plus no hitches in the opening 20 s. Gameplay hitches come first. The home team sets the arena:
 compare only legs with the same home team.
 
-Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, ○ not started.
+Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in progress, ○ not started.
 
 ## A. Opening hitches: native image memory (image memory plan in the findings file, sections 4.1-4.6)
 
@@ -34,7 +44,9 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    23.4 vs 27.0; after 20 s 59.81 vs 59.56; GPU busy unchanged. Default now, switch removed.
    Open: ~0.8-1 GiB free inside blocks (2.4 GiB blocks, 1.4-1.8 GiB used); one leg in five hit
    the 8 GiB card's heap budget (1639 refused growths, 68 fallbacks to dedicated). Next: smaller
-   blocks or retiring sparse blocks by moving their few images (GC already frees them).
+   blocks or retiring sparse blocks by moving their few images (GC already frees them). Do this
+   right after A7 (cloud review 2026-12-16); pass criteria: VRAM peak, refused growths, dedicated
+   fallbacks, no slower first 20 s.
 2. ✓ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
    SetBackingSamples backings and skipped mips too (plan 4.2). Before building, the cheap check:
    one match with the pool build zero-filled, one with the current build NaN-filled (plan 5.1).
@@ -63,7 +75,9 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    into staging on the copy workers, bind thread records only the copy, one wait before submit.
    Burst window refresh CPU 244 ms per 10 s plus the memcpy faults. Claude developer. First, at run time: read settings +0xb0 /
    +0xb2 for the backing, and log calls to Rc2Ps4Texture slot 12 0x5c1d440 and slot 14 0x5c1d5a0
-   with return addresses during a match to confirm the completion point (Q26, ~60% sure).
+   with return addresses during a match to confirm the completion point (Q26, ~60% sure). This
+   logging needs a positive control in the same run (a forced texture stream-in), unlike
+   stream-probe2.
 8. ○ Codex captures still pending: `NHLPORT_IMAGE_RECYCLE_EXTEND=1` (bounded 256 MiB) and
    `NHLPORT_FLIP_TIMING`; drop them if step 1-5 make them moot.
 
@@ -86,7 +100,8 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
 
 0. ✱ Per-list precopy of RC2 op 35/38 constants on the command thread (S6.3; ~9% of busy bind
    time today goes to per-draw copies with a wait each). Claude developer, NHLPORT_CONST_PRECOPY.
-   Cinematic target: <= ~5 us/draw (now ~7.4), so B3 is required after it.
+   Cinematic target: <= ~5 us/draw (now ~7.4), so 0b is required after it (cloud review
+   2026-12-16: after this ABBA, B4's measurement, then 0b; B3 folds into 0b).
    pc-on1: 99.6% of ring-backed constant binds hit (5.22M hits, 18,945 misses), 1,311 MB copied
    in 459 ms over the match on the command thread. ABBA in progress (exe-precopy1 D60E3A84072A).
 0b. ○ Native table binding (Q27, findings "Engine model"): per list, translate each heap slot once
@@ -110,14 +125,29 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    bind thread still runs FindTexBind per stage and the full BindNativeDraw (texture cache, buffer
    obtain, descriptor writes), and still walks the IR. Planning runs synchronously on the command
    thread before DeferOp, so a big list is planned (~13 ms) then bound (~15 ms) in series. The split
-   moves the wrong work; parked until B2 shows which bind part dominates and is movable. Drop CE from
+   moves the wrong work; parked until B4's measurement (was B2) shows which bind part dominates and is movable. Drop CE from
    the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
    resource slot 21 (texture 0x3e920, buffer 0x44ae0) if resolved descriptors are kept across lists.
 2. ○ Profile the per-draw slow path into user-data walk, flatbuf build and guest buffer resolve on
    2000+ draw frames; cache only the part that dominates (Q19 part 6 order: per-frame guest
-   address -> host buffer memo, or per-shader walk cache).
+   address -> host buffer memo, or per-shader walk cache). Cloud review 2026-12-16: this profile
+   is now B4's measurement; build no cache from it, 0b replaces the walk.
 3. ○ Per-object bind state keyed by RC2 view pointers (Stage 2 reference S6.2), once 2 shows what a
-   hit must skip.
+   hit must skip. Cloud review 2026-12-16: folds into 0b unless 0b's verify mode fails, and the key
+   here is wrong per Q27: key on the pointer value `obj+0x148` (wrapper descriptor) plus the 32
+   bytes it points at, not RC2 view pointers.
+4. ○ Recording-thread check, after B0's ABBA and before 0b is built, so the ~5 us/draw single-thread
+   target is not assumed (cloud review 2026-12-16). Today one
+   GpuBind thread binds every draw and one recorder replays them (single producer, no secondary
+   command buffers), while the game encodes lists in parallel on its job threads. ~3,150-3,340
+   cinematic draws on one thread need <= ~5 us/draw with no margin. First measure how much of
+   heavy-frame bind time is shared-cache work (texture/buffer cache, page watchers) and how much is
+   per-draw work that could move (bindprof3's folded profile may already answer it; this replaces
+   B2). Then build 0b with a per-list step (translate slots, all cache
+   work) separate from a per-draw step that reads only the list's translated slots, so lists or
+   render passes can later be recorded on 2-3 workers into separate command buffers, submitted in
+   order. Check what carries across lists first (layout transitions, barriers, guest writes and
+   page watches between lists, render passes spanning lists).
 
 ## C. Remaining page faults (emulation)
 

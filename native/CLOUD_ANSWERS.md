@@ -210,6 +210,17 @@ descriptor buffer (or a set) once at 0x39d10 time, as the PS4 does, and bind it 
    (force a texture stream in), to see how often the 32 bytes change mid-frame.
 4. Draws per render pass name, cinematic vs gameplay (part 4).
 
+### Review of the approach (2026-12-16, not a question)
+
+Khat asked for a critical review of how the native work is run and asked that it go to OpenCode.
+It is in native/NATIVE_DRAW_PATH_PLAN.md, "Cloud review of the approach", with its "Assumptions to
+check"; the actions are in native/TASK_QUEUE.md (measurement rules under "Rules", A1, A7, B0, B2,
+B3 and new B4). In short: decide A/Bs on bind ms per frame and slow frames, not capped FPS; at least 3
+legs per side; after the precopy ABBA, measure which bind work could leave the bind thread (B4,
+replaces B2), then native table binding (0b, B3 folded into it), built so draw recording can later
+be split across threads (today one bind thread and one recorder); a positive control before any probe result counts; image pool block
+size right after A7.
+
 ## 2026-12-16: Working rules and file layout (read first)
 
 Khat restructured AGENTS.md and CLAUDE.md on the laptop (as of this commit the pushed branch still
