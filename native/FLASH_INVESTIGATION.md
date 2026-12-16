@@ -45,6 +45,23 @@ computed once from it), other GPU load on the machine, match flow.
   re-detiles all 0x38400 bytes from a buffer that never held its data; an alias free/recreate
   between the two dispatches; GC eviction of a GpuModified image that is also Dirty.
 
+## Corrections and checks after the cloud's 7:30 PM note
+
+- Five flashes, not six (base1 1, tracked1 1, life3 2, life4 1).
+- "Trigger outside the code" is not established: no flash frame was ever traced at the detailed
+  (W/V/D/X/R, volume bind) level, and a cross-queue race that only shows under some GPU load fits
+  the same table.
+- Eviction (cloud check 5): in life3/life4 no image at 0x10d2eb0000, 0x10d2f5ac00, 0x10d4670000,
+  0x10d4707800 or the 33^3 at 0x1100000000 was registered or unregistered within the windows
+  around the three flashes (GPU frames 9560-9610, 10170-10225, 10690-10745). Negative.
+- Camera cuts (cloud check 6): the 70 captures before the base1, life3 and life4 flashes are
+  continuous broadcast-camera play, no cut, replay or scene change. Negative.
+- Open: the 'L'/'Q' tags key on group counts (1,16,32) only, which GenerateMergePlanesLut shares,
+  and HdrToSdr's t1 address was never logged, so "HdrToSdr samples the Resample output" is
+  unproven. Next trace adds the shader hash to every (1,16,32) line and HdrToSdr's PS t0/t1 bases.
+- Life3 boot also creates a 32x32 B10G11R11 image at 0x10d2ed0000 next to the A2B10G10R10 32^3 at
+  0x10d2eb0000; one of them may be HdrToSdr's GenerateMergePlanesLut output.
+
 ## Reapplying the trace
 
 `git apply native/FLASH_TRACE_DIAG.patch`, run with `NHLPORT_IMAGE_LIFETIME=1`; analysis scripts
