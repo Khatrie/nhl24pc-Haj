@@ -1,0 +1,100 @@
+# Task queue (the one queue)
+
+This is the single, authoritative queue for the native work. Every agent (OpenCode, Claude, Codex)
+takes the next item from here and updates it here. It replaces native/NEXT_STEPS.md (never pushed)
+and the "Next, in order" list in native/G4GPU_NEXT_STEPS.md on branch claude/g4gpu-combined, whose
+open items are moved in below (section F).
+
+Rules: finish or drop an item here, with its result in native/NATIVE_DRAW_PATH_PLAN.md (the
+findings file). Newest decision wins. Check "Tried and rejected" in the findings file before
+starting anything; don't repeat a rejected experiment without new evidence. Tests run on the
+newest branch, 60 Hz CPU vs CPU, in-run A/B or ABBA, and every A/B switch is deleted once its
+test passes (Khat: plan for full native, no on/off switches except for testing).
+
+Goal and current reference (findings file, "Per-draw bind cache"): 2000+ draw frames 48.15 FPS at
+6.60 us/draw bind, p99 41 ms; 1000-1999 draw frames 59.71 FPS. 60 fps at ~2,800 draws needs bind at
+or under ~6 us/draw plus no hitches in the opening 20 s. Gameplay hitches come first.
+
+Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, ○ not started.
+
+## A. Opening hitches: native image memory (image memory plan in the findings file, sections 4.1-4.6)
+
+1. ○ Pools by class with explicit block sizes, picked per image's memoryTypeBits, grow-ahead on a
+   background thread, WITHIN_BUDGET fallback to the next memory type (plan 4.1).
+2. ○ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
+   SetBackingSamples backings and skipped mips too (plan 4.2). Before building, the cheap check:
+   one match with the pool build zero-filled, one with the current build NaN-filled (plan 5.1).
+   Note: plain VMA suballocation without a pool did not go black in 4 matches (2026-12-16).
+3. ○ GC counts free pool bytes as free (`vmaCalculatePoolStatistics`) (plan 4.5).
+4. ○ A/B on the newest branch: opening 20 s slow-frame count, vma_image_create_ns, dedicated count
+   (`NHLPORT_IMAGE_ALLOCATION_STATS=1`), VRAM peak, visual check at opening, faceoff and first replay.
+5. ○ Transient key pool for Ps4TransientTexturePool images, pre-created at match load (plan 4.4).
+   Never alias the D32S8 / R32F pair.
+6. ○ Streamed textures without page watches (plan 4.6). First, at run time: read settings +0xb0 /
+   +0xb2 for the backing, and log calls to Rc2Ps4Texture slot 12 0x5c1d440 and slot 14 0x5c1d5a0
+   with return addresses during a match to confirm the completion point (Q26, ~60% sure).
+7. ○ Texture refresh copies off the bind thread (bind-prof2 targets).
+8. ○ Codex captures still pending: `NHLPORT_IMAGE_RECYCLE_EXTEND=1` (bounded 256 MiB) and
+   `NHLPORT_FLIP_TIMING`; drop them if step 1-5 make them moot.
+
+## B. Bind cost per draw (2000+ draw frames)
+
+1. ○ Native IR planner split: make the planner drain only when a queued write overlaps RC2 upload
+   pages, descriptor heap pages or shader code ranges; count overlap hits per frame (Q25 rule).
+   Drop CE from the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
+   resource slot 21 (texture 0x3e920, buffer 0x44ae0) if resolved descriptors are kept across lists.
+2. ○ Profile the per-draw slow path into user-data walk, flatbuf build and guest buffer resolve on
+   2000+ draw frames; cache only the part that dominates (Q19 part 6 order: per-frame guest
+   address -> host buffer memo, or per-shader walk cache).
+3. ○ Per-object bind state keyed by RC2 view pointers (Stage 2 reference S6.2), once 2 shows what a
+   hit must skip.
+
+## C. Remaining page faults (emulation)
+
+1. ○ Publish crowd pose buffers at G4 unmap vf51 0x5c017a0 (Q19), make sure the slot 33 copy runs
+   after it; cover all three pose blocks (cf28, d048, cfb8).
+2. ○ Publish the vf43 linear allocator (`[[eboot+0xbbea800]+0x38]`) or keep it tracked: post-FX
+   quads read it (review correction 1). Never publish completion labels from the CPU copy.
+3. ○ VideoShared ring publish as a default path (G4 ring probe passed; keep edge pages tracked;
+   keep snapshots until the graphics submit retires, Q20).
+4. ○ Bucket the remaining faults: 0x2a11000000 (unresolved), 0x5000000 (exec vs write), libc
+   memcpy callers at 0x80990000 (log return addresses).
+
+## D. Visual bugs
+
+1. ○ False-colour flash (not reproducing since 2026-12-15 17:40): next trace adds the shader hash to
+   every (1,16,32) line and HdrToSdr PS t0/t1 bases; then the cross-queue checks (findings file,
+   "False-colour flash", open items 1-4).
+2. ○ Goal black strips: native-off A/B of the same goal decides designed wipe vs corruption.
+3. ○ Close-up band (not reproduced since sv-default-smoke shot 3): if it returns, split the capture
+   before the spriteDof pass vs after SpriteDofCombine (Q18 2.4), and check the async compute flags.
+
+## E. Codex leftovers (codex/native-dec14)
+
+1. ○ Slot 60 tracker masks: decode before changing slot 60 behaviour.
+2. ○ Mode 3 (2f336fee4) + G4 soak: results pending.
+
+## F. G4GPU native backend (moved from claude/g4gpu-combined native/G4GPU_NEXT_STEPS.md @ 4869e11f)
+
+State: native RT slots 50/51/53 always on (RT ABBA native 55.02 FPS, p99 34.99 vs guest 52.79,
+p99 45.56). Slot 54 clear stays on guest code until its per-target tracker state is decoded.
+
+1. ✓ RT ABBA held; the guest switch and verifier are deleted.
+2. ○ Codex switches `NHLPORT_G4_NATIVE_COPY_WORD` and `NHLPORT_G4_NATIVE_COLOR_CLEAR` stay opt-in:
+   the only complete combined ABBA was off 55.8 vs on 54.0 FPS. A change of default needs a
+   balanced gameplay comparison with matched ice scenes.
+3. ○ Skip slots 52, 55, 45, 46, 104, 105 for packet-writer replacement (RVA table in
+   `git show 4869e11f:native/G4GPU_NEXT_STEPS.md`). 104/105 are binding inputs: convert them with
+   their consumer.
+4. ○ Next packet writers: draw slots 64-68 (graphics 0x5c06f90, 0x5c07510, 0x5c078f0, 0x5c07de0,
+   0x5c07f90; flush 0x5c0bd50, compute 0x5c17a20). OpDraw has no ForkDevice implementation yet, so
+   recording it would drop the draw. Slot facts: findings file, "G4 draw slots 64-66". The slot-67
+   parity patch native/G4_SLOT67_WIP.patch (against 32f2d8a06, on claude/g4gpu-combined) is unbuilt
+   and untested.
+5. ○ Slot 54 clear: decode per-target state (colour lanes from target set +0xe8+8*i, depth +0x128)
+   and the tracker records before a native clear.
+
+## R. Repo housekeeping
+
+1. ○ Push the restructured AGENTS.md and CLAUDE.md from the laptop working copy (the branch still
+   has the old AGENTS.md and no CLAUDE.md).

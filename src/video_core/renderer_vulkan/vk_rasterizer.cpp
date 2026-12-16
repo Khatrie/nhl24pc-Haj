@@ -60,7 +60,7 @@ void NoteRingCopy(u64 size) {
 }
 
 /// Stage 2: names the creator of a read-only bind of 8 MB or more (the hot buffer in
-/// QUESTIONS_FOR_CLOUD Q11), once per resource, at most 64 lines.
+/// native/NATIVE_DRAW_PATH_PLAN.md, Q11), once per resource, at most 64 lines.
 void TraceLargeBind(VAddr addr, u64 size, bool is_written) {
     constexpr u64 HotMin = 8_MB;
     if (size < HotMin || !Core::NativeRc2::Stage2Enabled()) {

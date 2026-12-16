@@ -20,7 +20,7 @@ Goal: replace the game's own TAA with NVIDIA DLAA (DLSS at 1:1), for a sharper, 
 - It runs on the final presented frame, which already has the HUD composited in and has already been through the game's TAA.
 - As a result, DLSS only works as a spatial upscaler and sharpener here.
 
-## What the game provides (docs/GAME_RENDERER_DEEP_DIVE.md)
+## What the game provides (RENDERER_ARCHITECTURE.md, "Game side")
 - A velocity pass writes R16G16F motion vectors at scene resolution (1080p).
 - Depth uses reverse Z (GEQUAL), so the bridge needs `depth_inverted = 1`.
 - TAA is PostProcessAntialiasingMode 7 at TemporalAAQuality 1. The jitter sequence comes from TemporalAAJitterCount, which reads 389 in gameplay.

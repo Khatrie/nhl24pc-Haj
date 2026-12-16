@@ -27,11 +27,11 @@
 //    guest pages are never tracked, protected or turned into cached buffers.
 //
 // This file depends only on common/types.h and the standard library, so native/tests can build it
-// on its own. Layout notes: native/STAGE2_RESOURCES.md section 2 (C = confirmed in code).
+// on its own. Layout notes: native/NATIVE_DRAW_PATH_PLAN.md, Stage 2 reference S1 (C = confirmed in code).
 
 namespace Core::NativeRc2 {
 
-/// RC2 resource object fields (C, STAGE2_RESOURCES.md 2).
+/// RC2 resource object fields (C, NATIVE_DRAW_PATH_PLAN.md S1).
 struct ResourceLayout {
     static constexpr u32 OffSize = 0x0c;      // u32, buffer size in bytes
     static constexpr u32 OffMips = 0x16;      // u8

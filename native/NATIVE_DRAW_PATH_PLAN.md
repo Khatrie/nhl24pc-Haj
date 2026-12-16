@@ -1,9 +1,37 @@
-# Native draw path: what has to go for 60 fps in heavy scenes
+# Native draw path: findings
+
+This is the one findings file for the native work: what was measured, what was tried and
+rejected, what the cloud read in the eboot and the RC2 PRX, and the Stage 2 reference. Update a
+section here rather than starting a new report; the newest decision wins.
+
+## Where things are
+
+| What | File |
+|---|---|
+| Working rules | AGENTS.md (and CLAUDE.md once it is pushed from the laptop) |
+| What to do next, in order | native/TASK_QUEUE.md (the one queue) |
+| Open questions for the cloud / their answers | native/QUESTIONS_FOR_CLOUD.md / native/CLOUD_ANSWERS.md |
+| Findings, rejected experiments, game-side facts, RC2 reference | this file |
+| Emulated-path threading and the game's own renderer | RENDERER_ARCHITECTURE.md |
+| NHLPORT switches | docs/SWITCHES.md |
+
+Older detail that was condensed on 2026-12-16 is still in git. Commit 13e45b96 holds every file
+whole as it was before the condense:
+
+| Need | Command |
+|---|---|
+| Full cloud answers Q1-Q26 (eboot addresses, tests, "could not confirm" lists) | `git show 13e45b96:native/CLOUD_ANSWERS.md` |
+| The laptop's original question texts, with the laptop results between them | `git show 13e45b96:native/QUESTIONS_FOR_CLOUD.md` |
+| Stage 2 reference exactly as first written | `git show 13e45b96:native/STAGE2_RESOURCES.md` |
+| Flash capture notes as written on the laptop | `git show 13e45b96:native/FLASH_INVESTIGATION.md` |
+| Codex's full Dec 14-15 run log | `git show 13e45b96:native/CODEX_HANDOFF_LOG.md` |
+| G4GPU session state and slot RVA tables | `git show 4869e11f:native/G4GPU_NEXT_STEPS.md` (branch claude/g4gpu-combined) |
+| Notes removed in the 2026-12-16 cleanup (PERFORMANCE_FINDINGS.md, AGENT_HANDOFF.md, docs/BIND_THREAD_PLAN.md and 13 others) | `git show be77fbad:<path>` |
+
+## Where the time goes (2026-12-15 baseline)
 
 Measured on the laptop, 2026-12-15, with the native default configuration (mode 2, Stage 2,
 warm-up, stripes). Branch `claude/project-thread-2isqiy` @ 3a2b30da.
-
-## Where the time goes
 
 - **The bind thread (shadPS4:GpuBind) is the only per-draw limit.** It costs 9.4-11.7 µs per draw.
   At 16.7 ms per frame that holds 60 fps up to about 1,500 draws. Heavy frames (crowd shots,
@@ -68,6 +96,25 @@ Carried over from PERFORMANCE_FINDINGS.md, AGENT_HANDOFF.md and docs/BIND_THREAD
 - **Not the cause of cinematic slowdowns:** disk streaming (correlation -0.05) and shader compiles
   (455 of 477 frames over 50 ms compiled nothing).
 
+### Rejected or archived by Codex (codex/native-dec14, Dec 14-15)
+
+From native/CODEX_HANDOFF_LOG.md (condensed 2026-12-16; full runs:
+`git show 13e45b96:native/CODEX_HANDOFF_LOG.md`). Patches named here are in the laptop's build/.
+
+- **Patch-fast lock, parked-alias extend (`NHLPORT_PARKED_ALIAS_EXTEND`), Utah monitor off:**
+  archived after their comparisons. The monitor costs 29% of one core but gave no frame-pacing
+  gain (codex-utah-monitor-disable.patch).
+- **G4 batch reuse (`NHLPORT_G4_BATCH_REUSE`):** 86.6% reuse, no frame-time gain, p99 27.85 ->
+  32.02 ms (codex-g4-batch-reuse.patch).
+- **Serial guest copy (`NHLPORT_PARALLEL_GUEST_COPY=0`):** openings 544/601 ms vs 477/448 ms
+  parallel, p99 worse. Keep the parallel helpers (codex-serial-guest-copy.patch).
+- **Refresh skip (`NHLPORT_OPT_REFRESH_SKIP`):** avoided only 2 refreshes.
+- **Rewind mode 1:** stalls in the arena intro (label storage overwritten during the rewind).
+  Mode 2 is the validated path; mode 3 (2f336fee4) is experimental.
+- **Clear experiments:** applying every pending clear with the record's depth value, or forcing
+  implicit depth clears to 1.0, gives black scenes. Only the seeded depth-clear register works
+  (now in 381604bc).
+
 ## What a native draw path replaces
 
 Halving bind needs to remove whole stages per draw, not trim them.
@@ -86,9 +133,8 @@ Halving bind needs to remove whole stages per draw, not trim them.
 3. **Buffers.**
    - Constant buffers in upload pages are already copied at slot 8 (Stage 2) and skip protection.
    - The hot read-only buffer at 0x10de000000 (+0xadd400, stride 16) draws ~70% of all CPU write
-     faults and most of SynchronizeMemory. If the cloud finds its owner and per-frame write
-     cursor (asked in QUESTIONS_FOR_CLOUD.md), copy only the written slice once per frame and
-     never protect it. Target: most of the 10.7% plus 11%.
+     faults and most of SynchronizeMemory. Its owner turned out to be Frostbite's
+     SharedVectorBuffer; it is now native (section "SharedVectorBuffer" below).
 4. **Descriptors.** With 1-3 in place, write descriptor sets per RC2 object once and bind them per
    draw, instead of building push descriptors from fork state. Target: part of the ~19%.
 
@@ -412,3 +458,859 @@ G4 ring pages 166,577 of 638,114 VideoShared faults. Outside the rings, three PC
 0x65d91db / 0x65d91e1 / 0x65d91e8 take 413,195 (one store loop), then RVA 0x5bf9abe 6,911,
 0x5bf9cc2 3,479, 0x5c070f2 3,344, 0x5c0ec82 2,116, and PCs at 0x809aca6c-0x809aca97 (a module
 outside the eboot) ~30k.
+
+## Laptop results, 2026-12-14 to 12-16 (moved from QUESTIONS_FOR_CLOUD.md)
+
+These were posted between the questions; the original wording is in
+`git show 13e45b96:native/QUESTIONS_FOR_CLOUD.md`.
+
+- **Op 36 shadow (run 17, 5,370 checks, 0 mismatches):** the range shadow at encoder+0xa28+8*i
+  for op 36 is `[[encoder+0x958+8*heap] + 8*page] + offset` (page = raw bits 13-24, offset =
+  `(raw>>36)&0xfffffe0` for heap 0, `(raw>>37)&0x7fffff0` for heap 1). Op 35 stores the raw value,
+  op 37 stores `[raw+0x48]`.
+- **Slot 91 threads (run 18):** confirmed on Job0..Job5 (70 sampled calls). The native switch
+  starts a new list snapshot whenever the encoder's DCB cursor moved between two handlers, so the
+  NOP lands in stream order inside the context DCB. fn_2f640 dispatches only the first record;
+  every handler tail-jumps to the next (runtime Zydis dump), so the PM4 of record n is complete
+  when handler n+1 is entered.
+- **What the native side reads (live-verified, native_ir/ir_format.h):** Rc2Resource +0x20 kind,
+  +0xc size, +0x108 GPU address (ops 30/33 fold it into the view offset), +0xf8 counter base.
+  Rc2Pipeline +0xd type (1/2 graphics, 3 compute), +0x90 vertex table SGPR, +0x91 tessellation
+  (0xff none), +0x126 GDS slot (0xff none), +0xa8 VS register block, +0xe0 PS register block,
+  +0x110/+0x120 PS input list/count, +0xc4/+0xc8 fetch shader SGPR/pointer. BeginRenderPass
+  attachments are decoded from its CB blocks (15 dwords, CB_COLOR0 layout) and DB block.
+- **Observer install at PRX load crashed (2026-12-14)** in a Job0 thread at eboot 0x64ed23f
+  before the main menu. Cause and fix in "Upload pages and the resource observer" below.
+- **Dominant upload (whole session, 160k CPU-dirty uploads):** a read-only, non-texel
+  ObtainBuffer of 8-16 MB (15,493 uploads, 4.1 GB, ~265 KB dirty each); texel reads of
+  64 KB-1 MB add ~2.9 GB. This was the SharedVectorBuffer.
+- **Slot 8 probe (2026-12-14/15):** upload pages are 3 MB (queue+0x148 = 0x300000), 2-5 live at
+  0x10c1e00000-0x121e800000; shaderVisibleBindings at 0x10d9000000 (cursor up to ~0xc6000).
+- **Codex branch validation (codex/native-dec14 @ a75acd82, 180 s):** exit 0, 9.6M native draws,
+  skipped=0 stubs=0; menus with text, arena intro and all gameplay shots draw correctly.
+- **Clean timing rerun (120 s):** heavy frames 55.6 fps (p50 16.68 ms, bind 11.19 us/draw).
+  0-20 s mean 24.7 ms (16 compiles, arena load), then 16.66-16.98 ms with zero compiles.
+- **Defaults flipped (2026-12-15):** with no NHLPORT_* set, RC2 lists run native mode 2 with
+  Stage 2, pipeline warm-up and encoder stripes (each =0 turns it off). Two 240 s runs: 15.9M and
+  15.4M native draws, skipped=0, heavy-frame 54.9 / 53.8 fps. A goal, its replay transition and the
+  next faceoff drew correctly. Some 30 s windows ran 17.2-21.4 ms, so 60 fps is not yet sure in
+  every scene.
+- **A/B noise:** separate identical default runs differ by ~12% in bind us/draw (10.70 vs 11.93),
+  so only in-run A/Bs (`NHLPORT_AB_PERIOD=300`) are trusted for small changes.
+- **Descriptor pool (measured, not kept):** the 1024-set pool rotated 6,336 times in a 90 s match;
+  an 8x pool rotated 128 times. Set aside for the native draw path.
+- **G4 ring probe (Q17 layout, dc-smoke1):** 7.0 contexts, 60 ring pages (10.6 MB), ~84 KB
+  current-page + ~5 KB full-page bytes per submit, 3 unreadable reads in 43,200 walks. Rings take
+  332k of VideoShared's 1.15M faults (29%). Page CPU bases are only 32-byte aligned, so ring pages
+  share 4 KB protection pages with other VideoShared buffers: exempt only whole pages.
+- **Range-scoped invalidation (2026-12-16, in):** image register/unregister and buffer readbacks
+  invalidate cached lookups only over their own 256 KiB ranges instead of a global generation.
+  Same binary and arena: 2,000+ draw frames 53.24 vs 43.98 FPS, bind 16.60 vs 21.14 ms/frame,
+  p99 35.2 vs 50.0; all three verifiers 0 mismatches.
+- **Plain VMA suballocation (2026-12-16, reverted):** non-dedicated, no pool: no FPS win and it did
+  NOT go black in 4 matches. Reverted in favour of the image memory plan below.
+- **Native IR planner split (2026-12-16):** the command thread plans each draw (pipeline lookup,
+  resource resolve, attachment formats predicted from the CB/DB blocks) and the bind thread only
+  binds and records. 100% of 7.1M draws planned, 0 key mismatches, bind CPU per draw -20..35%, but
+  2x slower overall: the planner drains the bind queue before each list while any queued write of
+  unknown content is outstanding (~16 drains per frame). Cloud rule for when a drain is needed:
+  "Native IR planner drains" below.
+
+## Game-side facts (cloud answers Q1-Q26, corrected)
+
+Static reads of eboot 1.00 (RVAs from image base 0) and Engine.Render.Core2.PlatformPs4.prx
+(offsets from base 0). C = read in code, I = inferred. Where an answer was corrected later, only
+the corrected fact is kept here, newest first. Each answer's full text, tests and "could not
+confirm" list: `git show 13e45b96:native/CLOUD_ANSWERS.md`, search for the question number.
+
+### RC2 submit and encoding (Q1-Q8)
+
+- In the shipped config (Ps4DisplaySettings.Core2FrameSubmit = 0, dev+0x7d) slot 8 encodes
+  nothing. Queue slot 91 (PRX 0x394b0, `encodeListInline(queue, threadIndex, dcb, list)`) encodes
+  one list at a time on the job thread that records the G4GPU context, with its own encoder
+  `[queue+0x10418][threadIndex]`. Parallel across job threads, no shared DCB, no lock. Eboot
+  callers 0x5a53995, 0x5acee50, 0x5ae6755 (C).
+- The DCB is the eboot's own G4GPU context DCB, inline: `dcb = [ctx+0x60070] + 0xe8`, stored at PRX
+  0x394fd `mov [r13+0x900], rbx`. No INDIRECT_BUFFER or CALL (C).
+- Skip point (Q3): inside slot 91. Keep `slot95(queue, list, 0, 0)` (0x119b0: op 41 before-states,
+  op 2 fast-clear bits, op 43 fence counters, op 12 stats) and `fn_39d10(queue, list, &ctx)`
+  (descriptor blocks into FrameData+0xf30/+0xf48). Skip fn_33000, the chunk loop
+  `fn_2f640(enc+8, chunk)` and fn_3a290. The native side must make the GPU side effects itself:
+  op 43 fence = EOP write of `fence->vtbl[0x28]()` to `[fence+0x58]`, op 53/54 query results.
+  Finish reading the list before slot 91 returns (C).
+- Op 31: one SET_SH_REG of `[[rec+3]+0x48]` into SGPR `[pipe+0x90]` (LS if `pipe+0x91 != 0xff`,
+  else VS); the table is final in memory (C for op 29, I for op 31).
+- After slot 91 the eboot reads no encoder state back: it calls render-context vslot 40 (state
+  reset into the same DCB) and releases the list (C).
+- No handler back-patches an earlier record. Every handler tail-jumps to the next (only End
+  0x64060 returns), so "call original, then After" wrappers run in reverse order. fn_53830 reserves
+  data blocks inside the DCB that later packets point at, and the encoder caches (+0x861,
+  +0x988..+0x9b0, +0xa1c, +0xb28, +0xa28) skip packets they think were sent: don't mix native and
+  PS4 per record inside one list. Ops 0/1 write no PM4. G4GPU's overflow callback 0x5bf8700 closes
+  the 8 KB chunk and starts a new one with no chain packet; rewind only if `[dcb+0]` and `[dcb+8]`
+  are unchanged since Before (C).
+
+### Upload pages and the resource observer (Q11)
+
+- PRX createDevice 0x45970 copies DeviceDesc+0xa8..+0xe7 over PRX globals 0x400108..0x400147, so
+  an observer pointer written at load is lost. Install after createDevice (first queue slot 6, or
+  the return of createProcessQueue 0x2b030), chain to the saved object (eboot default 0xa874e00,
+  vtable 0xa664dc8), vtable of at least 4 slots (0 onCreate, 1 onDestroy, 2 return 0, 3 no-op).
+  Or patch DeviceDesc+0xe0 before the eboot's store at 0x5a38281 (C).
+- The crash at eboot 0x64ed23f is replay/state-stream job code reading a null list head; no link
+  to RC2 found (I).
+- Reaching the pages from slot 8's `this`: details in S5 below. Op 35/38 V#s cover one range of at
+  most 0xfffc bytes, never a whole page (C).
+
+### SharedVectorBuffer (Q11 follow-up, the 10:25 AM correction, Q13)
+
+- Frostbite's SharedVectorBuffer, manager `[eboot+0xbbdac10]`: 712,000 float4 (count mgr+0xf0, base
+  mgr+0x100, whole-buffer SRV view mgr+0xf8). Every CPU write goes through 0x5a16f10(mgr, id,
+  nVec), which rotates each id over 4 pool blocks; `mgr+0x150` holds the per-id current offsets
+  (C).
+- One GPU writer: `hairUpdateHairAttachmentsGPU` in the strand-hair pass 0x21d6f20
+  (0x21da5c8..0x21da70a), setUAV of mgr+0xf8 at 0x21da6b4, shader 0xb2efd530, writes each id's
+  current block. Every other bind of mgr+0xf8 is an SRV (cloth 0x112d8d0, ComputeSkinning
+  0x6d49230, hair 0x21dcbd0, G4 graphics 0x5acf940 / 0x5ad6bd0) (C). Likely async compute (I).
+  So publish each reservation exactly once, at the first submit or doorbell after it, and route
+  written binds in the range to the same device buffer (done in the native default path).
+- Every mesh draw reads the id's previous block as well as the current one (offsets from
+  0x5be7260 for G4, 0x5bc5820 for RC2); decals 0x12f1140 also read the previous block (C).
+
+### GPU heaps and their CPU writers (Q12, Q17, Q19, Q20, review)
+
+- Renderer init 0x72af9e0 builds three heaps (ctor 0x5bf2e70) in `[eboot+0xbbdaf08]`:
+  +0x10 SystemShared 12 MB onion (khat2 0x10cf800000), +0x18 VideoShared 72 MB garlic
+  (0x10d4000000), +0x20 VideoPrivate 32 MB garlic (0x10d2000000). Read the bases from the heap
+  objects, not the khat2 addresses. 0x10f0000000 (256 MB) is the RC2 heap; 0x10e0000000 (256 MB)
+  owner not traced (C).
+- G4 draw contexts: owner `[eboot+0xbbea7f8]` (stored at 0x5a3b307), contexts
+  `std::vector<ctx*>` at owner+0x800/+0x808, N+1 contexts of 0x730 bytes built by vf29 0x5acba30,
+  the last also at `[eboot+0xb95ddc0]`. The vector is rebuilt when render settings change, so read
+  it at every submit. Frame index `[ctx+0x230]` = frame % 3 (ctx vf5 0x5ace940, which also resets
+  ring f) (C).
+- Rings, stride 0x98 per frame in flight: InstanceBuffer ctx+0x2d0 + f*0x98 (0x40000-byte pages),
+  InlineVertexBuffer ctx+0x498 + f*0x98 (0x8000-byte pages). Ring +0x00 current page resource,
+  +0x08 u32 cursor, +0x0c u32 page capacity, +0x18 CPU base of the current page, +0x20 page index,
+  +0x28 page vector (0x58-byte entries: +0 resource, +8 CPU ptr). Overflow 0x5ace000 moves to the
+  next page and does not save the old page's final cursor (C).
+- Rings are graphics-only: async compute never reads them, they are never GPU-written, the CPU
+  only writes them. On a vf29 rebuild the old rings are released at once with no fence in this
+  layer, so keep each snapshot and its host buffer until that graphics submit retires (Q20, C).
+- vf43 0x5c01070 (corrected by the review): desc+0x1c picks the heap. Bit 2 set = per-thread RC2
+  upload page (`[dev+0x3b70]` records); bits 0-1 set = the lock-free linear allocator 0x642ff70
+  on `[[eboot+0xbbea800]+0x38]`, in VideoShared. Slot 64 (drawUP, writer PC 0x5c070f2) passes 1,
+  so every post-FX full-screen quad through 0x5a950d0 -> slot 64 (CrossFadeDraw grab, ConvertTo/
+  FromPq, post-FX grabs, FXAA, OffscreenFinal) reads CPU-written VideoShared bytes that the ring
+  publish does not cover (C).
+- Crowd pose loop 0x65d8930 (store PCs 0x65d91db/e1/e8, the 413k-fault writer): 3x4 bone
+  matrices into one of 4 rotating CPU-mapped G4 buffers ("poseBuffer", VideoShared, bind 8).
+  Map = G4 device vf50 0x5c01790, unmap = vf51 0x5c017a0 (clean prologue; device
+  `[eboot+0xbcb6a70]`, vtable 0xa4b0b38); map records in dev+0x3f78 (+8 CPU ptr, +0x10 size,
+  +0x30 buffer). Bytes per frame = `u16[obj+0xd1f8] * u32[obj+0xd1e8] * 48`. The render side
+  copies the newest copy into the GPU-only `[obj+0xd0d8]` (VideoPrivate) with context slot 33
+  0x5c03ec0. GPU never writes the pose buffers. Publish at vf51 (C, I for the publish).
+- The pose data has three blocks (Q24): pooled history (obj+0xcf28, filled every call), static
+  anims (obj+0xd048, only while d204 != d205, PCs 0x65d9e4e..0x65d9ef6) and transitions
+  (obj+0xcfb8, every call while d1fa != 0, PCs 0x65da79d..0x65da851), all copied into
+  `[obj+0xd0d8]` (C).
+- Smaller VideoShared writers: 0x5bf9abe / 0x5bf9cc2 are completion labels (CPU writes 0, then the
+  GPU writes 0xcafebabe; never publish the CPU copy over them; the native backend has to do the
+  label write); 0x5c0ec82 is updateSubBuffer staging (slot 37); PCs 0x809ac9d1-0x809aca97 are
+  libc.prx memcpy at base 0x80990000 (Fios2 loads first) (C). Labels and staging come from the same
+  0xbbea800 linear allocator.
+- Persistent CPU-written buffers in place, not in rings (I where not traced): crowd transform /
+  animation / variation buffers (crowd setup 0x6671c10; GPU writes the indirection buffer and
+  indirect args), Scaleform MeshCache VB / VertBuffer / UniformBuffer, the decal ring, GPU
+  particles (GPU-simulated). Static after init: shader microcode, TextureStreamingPool,
+  MeshStreamingPool, SwarmTextureArrayPool.
+- Bucket 0x1219000000: OpenCode's 0x300000 mappings at 0x1219800000 / 0x1219c00000 look like upload
+  pages; the 0x1fc000 chunks are something else (not identified). Bucket 0x5000000 is likely eboot
+  code first-touch faults (I); 0x2a11000000 is unresolved (review).
+
+### Transient textures and image memory (Q14, image memory plan, Q26)
+
+- Ps4TransientTexturePool: renderer init reserves 1 GB at 0x72b23c3 (base in pool+0xa8, khat2
+  0x1100000000). Allocation G4GPU vf37 0x5c2a440 / vf38 0x5c2abf0 -> best fit 0x5c298f0, growing by
+  MapDirectMemory2. The pool is reset and regrown on scene changes, so the same target moves.
+  Setting Ps4TransientTexturePoolEnable (0x935543e). Common sizes 0x870000 (1080p 32 bpp, 47x),
+  0x10e0000 (1080p 64 bpp), 0xb70000, 0x240000 (half-res) (C for the code and log, I for formats).
+- A transient may survive frames: the crossfade grab is held for 3 frames (CrossFadeDraw counter
+  `[r13+0x248] = 3` at 0x170972e, C). This corrects Q14's "transients never survive a frame".
+- Why every new image is a dedicated allocation today: `UniqueImage::Create` uses vmaCreateImage
+  with no pool; VMA follows the driver's prefersDedicatedAllocation unless the pool has an explicit
+  block size (vk_mem_alloc.h:13545); every non-block image gets attachment usage (image.cpp:27) (C).
+- Black screen with the VMA pool, most likely cause (H1, I, strong): pooled memory is not zeroed and
+  some paths read new images before writing them: RefreshImage returns for MSAA
+  (texture_cache.cpp:3106), the upload drops stencil (:3169), missed CMASK/HTILE clears
+  (vk_rasterizer.cpp:3371/3422), SetBackingSamples with copy_backing = false. Dedicated memory comes
+  back zeroed on Windows. Other causes ranked lower: H2 GC counting empty pool blocks as used
+  (texture_cache.cpp:3414), H3 a fixed 1 GiB pool chosen from the first image, H4 a pooled range
+  reused before the GPU is done with it.
+- The plan that follows from this is kept whole at the end of this subsection.
+- TextureStreamingPool (Q26): `mgr = [eboot+0xbbdaed8]`, settings `[mgr+0xfcf68]` (+0x48 PoolSize
+  KiB, +0xb0 UseSweepablePool, +0xb2 SweepableUseVirtualPool). Pool entries are 0x50-byte entries in
+  [mgr+0xfcf78, mgr+0xfcf80) keyed by the u32 at eboot+0xb932668; entry+8 = pool object. Contiguous
+  backing at pool+0x10888: range `[*(obj+0x48), +*(obj+0x10))`. Sweepable backing at pool+0x10870:
+  pages [obj+0xb8, obj+0xc0) of 0x48 bytes, GPU address at entry+0x20, allocate hook 0x5bf45d0.
+  Which backing is used comes from data (C).
+- Completion point (I, ~60%): Rc2Ps4Texture (vtable 0xa4b11e8) slot 12 0x5c1d440 = swap-in (contents
+  final on return, upload `[rdi+0x1c0]` once); slot 14 0x5c1d5a0 = relocate (a move, not a new
+  upload). The RC2 create is not a safe upload point for streamed textures.
+
+#### Image memory plan (cloud, 2026-12-16 2:45 AM, current; numbering kept: 4.x, 5)
+
+**4.1 Pools by class (C for the VMA behaviour, I for the sizes).**
+
+| class | which images | memory |
+|---|---|---|
+| Streamed textures | block-compressed or sampled-only textures whose guest range is in the TextureStreamingPool (section 4.6) | VMA pool, explicit 64 MiB blocks, min 0, max unlimited |
+| Transient targets | guest range in the Ps4TransientTexturePool (base at [pool+0xa8], khat2 0x1100000000, Q14) | description-keyed image pool on a VMA pool with explicit 128 MiB blocks (4.4) |
+| Large or persistent | above half a block (4K targets, 66 MB RGBA16F at 4K), swapchain-sized DLAA input/output, anything created before the first match | default VMA path, dedicated where the driver asks |
+
+- Pick each pool by the image's own `memoryTypeBits` (`vmaFindMemoryTypeIndexForImageInfo` per
+  create info, cached by usage+format class), one VmaPool per (class, memory type). Never take it
+  from the first image.
+- Set block size explicitly, so no image in these classes is dedicated (vk_mem_alloc.h:13545).
+- Grow ahead, off the bind thread. VMA keeps one empty block per pool after a free and deletes a
+  second one (vk_mem_alloc.h:11644-11653, C). So when a pool's free space drops under one block,
+  a background thread allocates a block-sized dummy from that pool (`vmaAllocateMemory` with
+  `.pool` set). That forces a new block, which the thread then frees at once, and VMA keeps it as
+  the spare. vkAllocateMemory then runs on that thread, not on the bind thread.
+- Keep `WITHIN_BUDGET` on the pools. If a pool cannot grow inside the budget, the class falls back
+  to the next memory type (the same rule the buffer arena uses), not to an assert.
+- Destroy on the reaper thread as today (`vmaDestroyImage` there is a suballocation free, a few
+  microseconds).
+
+**4.2 Every pooled image starts defined (the H1 fix, needed for correctness, not a switch).**
+At creation, record what the image's first use will not overwrite, in the same command buffer
+before the first transition:
+- colour targets, storage images and MSAA images: `vkCmdClearColorImage` to 0;
+- depth and depth-stencil: `vkCmdClearDepthStencilImage` to depth 0.0, stencil 0;
+- a new backing from `SetBackingSamples` with `copy_backing = false`: the same clear;
+- mips or layers the first upload skips (`first_level` > 0 in `RefreshImage`): clear those.
+
+Textures that `RefreshImage` uploads in full (all levels, all layers, colour only) need no clear.
+That is the streamed class, so the clears land on targets, which are few and pooled. Batch the
+clears of a frame's new images into one barrier. This matches what zeroed dedicated memory gives
+today, and what the game sees on PS4 (I: zeroed direct memory is not confirmed here). Separately,
+find and fix each missed CMASK/HTILE clear from the H1 test. The zero clear keeps them harmless;
+it does not make them right.
+
+**4.3 Reuse and lifetime.**
+- Keep the GPU-tick deferral in `DeleteImage`. Before a freed range is handed out again, check
+  that the tick covers the last *submitted* use (H4 test).
+- With suballocation, a free and a new allocation cost microseconds. Then the 128 MB recycle list
+  (image.cpp:120) only saves vkCreateImage. Measure, then remove it for the pooled classes.
+  The transient class replaces it (4.4).
+
+**4.4 Transient targets: description-keyed images, and when real aliasing is allowed.**
+- As in the Q14 answer: a free list of VkImages per key (width, height, format, mips, layers,
+  samples, usage). A new descriptor pointing into the transient range takes a free image of that
+  key and binds it as (guest address → image). It is released when another key claims an
+  overlapping guest range, or at the pool reset (the remap of the pool base seen in khat2). Steady
+  state then creates no images.
+- Real Vulkan memory aliasing (two VkImages on one allocation, `VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT`
+  + `vmaCreateAliasingImage2`) only under all three of these rules:
+  1. The game itself places the two at overlapping guest ranges, so they are never live together.
+  2. The incoming image is fully cleared or fully written before any read. Vulkan gives no defined
+     contents across aliased optimal-tiled images with different create info.
+  3. A barrier separates them. Source: the outgoing image's last stages and accesses. Destination:
+     the incoming image's first stage, with `oldLayout = UNDEFINED`. Plus, by 4.2, the clear.
+- Never alias the D32S8 / R32F pair at one address (docs/4K_PRO_MODE.md: ~130,000 recreations in
+  4 minutes). The game reads one as the other, and `DepthToColorCopy` (cb58e9d0) does that copy
+  explicitly. Keep that pair on `ParkAlias` / `ReviveParkedAlias`.
+- Pre-create at match load the keys seen in a full match (about ten keys, Q14 table), so the
+  opening frames make no transient images.
+
+**4.5 GC and budget.**
+- Feed the GC the memory actually in use: driver `heapUsage` minus the free bytes inside pool
+  blocks (`vmaCalculatePoolStatistics`: blockBytes - allocationBytes). This fixes H2.
+- Block release is VMA's: it keeps one empty block per pool and frees any second one, or any
+  empty block once over budget (vk_mem_alloc.h:11644-11653, C). With the grow-ahead thread that
+  is enough hysteresis. If the opening still frees and regrows, create the pools with
+  `minBlockCount` set from the last match's peak, read at load.
+- Keep the 2 GB VMA heap headroom (77f3ea42). Pool blocks count inside it like any VMA block.
+
+**4.6 Page faults and the buffer cache: streamed textures read once, not watched.**
+- eboot 0x704b920 is the only user of the "TextureStreamingPool" string (0x93511b1, lea at
+  0x704bac9, C). Q12 lists it with MeshStreamingPool as filled by streaming, not per draw (I).
+- Today a streamed texture costs: page protection on its guest range → guest writes fault
+  (OpenCode: 115k faults in 10 s at guest 0x809acb5e, a memcpy/memset) → invalidate → `RefreshImage`
+  reads guest memory (`CopySparseMemory` memcpy, the 161k faults on GpuBind) → protect again
+  (page-watcher Protect, 176 samples). For a texture the CPU fills once, every step after the fill
+  is overhead.
+- Native path: read the TextureStreamingPool base and size from its object (trace 0x704b920 for
+  the field, as done for the transient pool's +0xa8). Then for images in that range:
+  1. Do not install write watches.
+  2. Upload when the streamer finishes a texture or mip: the Stage 2 observer's onCreate for the
+     texture resource, or the streamer's completion callback (to find; nothing named yet).
+  3. Run the upload on the copy helpers. The bind thread records only the copy and the barrier.
+- Transient range: never protect, never read back (Q14 4.1). Its contents never come from the
+  CPU.
+- Net effect in the first 20 s (I): no dedicated allocations, no protect/fault cycle for
+  streamed pages, and the 3.5 MB/frame of refresh copies moves off the bind thread.
+
+**5. Order and tests**
+
+1. H1 test (zero-fill on the pool build, NaN fill on the current build). One CPU vs CPU match
+   each; screenshot at faceoff. This decides the rule in 4.2.
+2. Classes, pools and grow-ahead (4.1, 4.2, 4.5). A/B on the newest branch: opening 20 s
+   slow-frame count, `vma_image_create_ns`, dedicated count (`NHLPORT_IMAGE_ALLOCATION_STATS=1`),
+   VRAM peak, visual check at opening, faceoff and the first replay. The A/B switch is for the
+   test only and goes once it passes.
+3. Transient key pool and pre-create (4.4).
+4. Streamed textures without watches (4.6), after the pool base and the completion point are
+   traced.
+
+**Assumptions to check (image memory plan)**
+
+These go beyond, or differ from, what OpenCode stated:
+
+1. **The pool attempt's details.** Its code is not in the repo. I assumed one pool, one memory
+   type taken from the first image, and min = max = 4 blocks. If it fell back to the default
+   path when full, H3 drops out.
+2. **The black screen was a NaN or garbage image, not a stall.** "Game responsive" fits both.
+   A frame capture or one image dump at the black screen settles it (`dumpimage`).
+3. **NVIDIA dedicated allocations come back zeroed.** Windows usually zeroes new video memory, but
+   the driver does not promise it. The NaN-fill test in section 5 checks whether rendering depends
+   on it.
+4. **NVIDIA asks for dedicated memory because of the attachment usage bits.** Inferred from the
+   48 dedicated samples. Log `prefersDedicatedAllocation` per class to confirm.
+5. **Budget figures for H2.** The ~7.3 GB budget, and so pressure ~2.6 GB / critical ~5.1 GB, are
+   my arithmetic. Log the computed thresholds at start-up.
+6. **Recorder ordering (H4).** I read `DrainReason::Submit` as covering every recorded draw before
+   the tick advances. Not proven for the native path's stream.
+7. **TextureStreamingPool holds the textures that stream in the first 20 s.** Only the string
+   reference at 0x704b920 is read (C). The base, size and completion point are not traced yet.
+   The same goes for whether the 3.5 MB/frame refresh is all streamed textures (vs transient or
+   per-frame CPU writes).
+8. **The 115k guest-code faults at 0x809acb5e are writes into watched texture pages.** Your note
+   says guest memcpy/memset, but not which ranges. Bucket them by the TextureStreamingPool range
+   once it is known.
+9. **PS4 direct memory starts zeroed.** This is what "start defined at 0" in 4.2 matches. If the
+   game relies on other contents, the clear value changes, not the rule.
+10. **Block sizes (64/128 MiB) and the half-block cutoff for dedicated** are starting values, not
+    measured.
+
+### G4 draw slots 64-66 (Q15)
+
+- No slot writes INDEX_BASE or INDEX_BUFFER_SIZE (slot 71 does); slot 66 uses DRAW_INDEX_2.
+  Shared writers: setPrimitiveType 0x74d4cf0 (3 dw), INDEX_TYPE 0x74d5590 (2), NUM_INSTANCES
+  0x74d56b0 (2), DrawIndexAuto 0x74d4da0 (7), DrawIndex 0x74d4e80 (10). Fixed dwords: 64 and 65 =
+  10 (14 instanced), 66 = 15 (19), plus the draw flush 0x5c0bd50 and LCUE commit 0x7c89f00 (C).
+- Slot 64 0x5c06f90: desc +0x10 prim, +0x14 vertexCount, +0x18 instances, +0x20 CPU vertices
+  (copied into vf43 memory, see above). Slot 65 0x5c07510: VB at `[vb+0xb0]` + offset, no copy.
+  Slot 66 0x5c078f0: indexCount from primType (jump table 0x8f7be44; point lists give 0), index
+  type 16-bit when `ib->vf 0x78() == 0x21`, address `[ib+0xb0] + startIndex * size` (C).
+- All three stamp the bound RT/depth (0x5c0c1e0) and VB/IB objects with the frame counter
+  `[[0xbb001a8]+0x70c]` afterwards (C).
+
+### Per-object bind state (Q16, rejected build, follow-ups)
+
+- Fixed per object across frames: the RC2 pipeline object, raster/depth/blend state, attachment
+  formats, and the 32-byte words that op 36 handles point at (the view objects' own T#/V# bytes).
+  Changing every frame: op 36 handles themselves and op 35 upload-page addresses (C, I for sizes).
+- The whole-draw cache built from this design was rejected (section "Per-draw bind cache" above).
+  Follow-ups from the cloud (Q19 part 6), in order: profile the slow path into user-data walk,
+  flatbuf build and guest buffer resolve; if resolve dominates, memoize guest address to host
+  buffer per frame; if the walk dominates, cache the walk per shader; go back to whole-draw caching
+  only if a hit can skip all three (for example using the frame stamp `[res+0xa8]`).
+
+### Post-FX, colour grading and UI passes (Q18, Q21-Q23, review)
+
+- Marker names never reach the command stream: G4 slots 45 (beginEvent 0x5c05290) and 48
+  (beginDrawEvent 0x5c052c0) are `ret`. Log the name (`rsi`) at a native G4 slot, or the game's
+  shader id at setCS vf 0x380 (`esi`) next to your own hash (C).
+- colorCorrection (UpdateColorGrading 0x702d950, once per view with post FX from 0x70005fb,
+  execute 0x702e620): ColorCubeInterpolateCS 0xbeb86cdc writes a 33^3 frame-graph transient as
+  UAV u0 (dispatch (n/33, n/3, n), (1,11,33) for n = 33), then ColorCubeResample 0x90f1329a (our
+  hash 0x97428c32) samples it (t0, sampler from 0xb9325b8) and writes the persistent 32^3 cube
+  (dispatch (1,16,32)). No branch between the two. It runs when a hash of the grading inputs
+  changes (weights move during blends) or ColorGradingForceUpdateAlways (+0x255) is set (C).
+  Needs a UAV -> SRV barrier on the 33^3 between the dispatches, and a cross-queue wait for the
+  cube's readers when ColorGradingUseAsyncCompute (GlobalPostProcessSettings+0x259, object at
+  eboot+0xba09358) is on. The reader of the 32^3 cube was not traced.
+- The 33^3 is written by image stores, so a log of guest-memory writes never shows it; the
+  0x3f48-byte storage-buffer write by 0x2c569595 is a later transient at the same address (I).
+  The 0x38400 size matches a 4-byte 33^3 in 1D-thick tiling (40 x 40 x 36 x 4).
+- HdrToSdr (setup 0x171ebc0, execute 0x171f740, shader 0x58538187): PS t0 = scene colour, t1 =
+  a separate persistent 32^3 LUT at `[state+0x50]` (created by device vf26, format 0x1a),
+  written by GenerateMergePlanesLut 0xb034f3bc (one UAV, no SRV, also dispatch (1,16,32)) only
+  when DisplayMappingSdrPeakLuma changes. `[dev+0x71c]` is 0 (device ctor), so that LUT is
+  regenerated almost never (C). Two Resample outputs (0x10d2f5ac00, 0x10d2eb0000) fit two views
+  with post FX (I).
+- CrossFadeDraw: grab size from `[r13+0x240]/[r13+0x244]`, alpha forced to 1.0 for 3 frames (C).
+  Goal transitions in the eboot are a 3D wipe of model pieces (NhlWipe,
+  TransitionWipeColors_Full_Black), a logo fly-in, the crossfade and a fade to colour; there is no
+  pixelate, mosaic or noise-band effect anywhere in the strings (C).
+- Sprite DOF chain (SpriteDofDetect -> ComputeEnergy -> SortForegroungBokehs -> SpriteDofSplat by
+  drawIndirect -> SpriteDofCombine) runs in DOF close-ups and may run on async compute
+  (SpriteDofUseAsyncCompute +0x263). Sprite DOF, colorCorrection, HdrToSdr, GenerateHdrToSdrLut and
+  CrossFadeDraw are not in PASSES.md, so the native G4 path was never checked against their
+  bindings (C).
+- Scaleform goal UI draws on RC2 upload pages for its direct calls (C); whether its buffers are
+  VideoShared G4 buffers is not settled.
+
+### Crowd props (Q24)
+
+- Crowd props are crowd parts posed from the same pose data: Thunderstick part type (per-arena
+  Arena_ThunderstickColor / Arena_ThunderstickEnabled), towels, phones, signs, foam fingers;
+  created arenas have ArenaEffectsCrowdWandColor and intro light/prop options. Intro events
+  StartCrowdIntro / EndCrowdIntro. The Vegas intro sticks are designed glow sticks (Khat,
+  2026-12-15), not a bug.
+
+### Native IR planner drains (Q25)
+
+- CE DumpConstRam / WriteConstRam cannot happen: every submit wrapper passes NULL ccb pointers
+  (eboot 0x74db720, 0x74db730; RC2 0x59880, 0x59890) and the RC2 code has no CE packets (C).
+- RC2 GPU and DMA writers (copies, ClearUav, ClearCounter, UAV counters, queries, fences) only write
+  game resources, GDS or the query heap, never an upload page, a descriptor heap page or shader
+  code (C). The IR has no predication op, so query results never change a planned draw.
+- Descriptor tables (op 36 heap pages, encoder+0x958) and op 35 constants are CPU-written at encode
+  time; resource objects live in CPU heap memory (C).
+- The one mid-frame CPU rewrite of descriptor words is texture move: RC2 resource vtable slot 21
+  (texture 0x3e920, buffer 0x44ae0), called from Rc2Ps4Texture slot 14 0x5c1d5a0. It does not call
+  the Stage 2 observer. Hook it if the planner caches resolved descriptors across lists (C/I).
+- Rule: drain before planning a list only when a queued write overlaps RC2 upload pages, descriptor
+  heap pages or shader code ranges; count the overlap hits per frame (I: expected ~0 drains).
+
+### Contradictions still open (from the 6:20 PM review)
+
+| Topic | Where it stands |
+|---|---|
+| Goal black strips | Q18 said corruption (tile shapes), Q22 said a designed wipe (growth pattern). Decide with a native-off A/B of the same goal. |
+| Close-up band | Q13 (skinned crowd reads an unpublished SVB block) and Q18 (sprite DOF chain) both open; it has not reproduced since sv-default-smoke shot 3. |
+| Scaleform buffers | Upload pages (Q21) vs VideoShared G4 buffers (Q17); not traced. |
+| Crossfade opaque frames | Both exist: 4 = presentation tuning gCrossFadeOpaqueFrames, 3 = the CrossFadeDraw counter. |
+
+## False-colour flash (was native/FLASH_INVESTIGATION.md, 2026-12-15)
+
+Symptom: for 2-5 frames the whole 3D frame turns cyan/magenta with alternating horizontal lines;
+skaters stay recognisable, the score HUD is normal (HUD is drawn after HdrToSdr).
+
+Captures (60 Hz CPU-vs-CPU, consecutive-frame window capture, scan-ice.py noise score):
+
+| Run | Build | Tracing | Minutes on ice | Flashes |
+|---|---|---|---|---|
+| ice-visual-base1 | clean main 4630822a0 | none | 3 | 1 (capture 3862-3865) |
+| ice-visual-tracked1 | same, SharedVectorBuffer legacy path | none | 3 | 1 (5933-5934) |
+| ice-visual-life3 | pass/lifetime trace | light | 5 | 2 (4400, 4812) |
+| ice-visual-life4 | + LUT wall clock, flags | light | 5 | 1 (4765-4769) |
+| ice-visual-life5 | + W/V/D/X/R hooks | heavy | 7 | 0 |
+| ice-visual-life6 | + volume bind log | heavy | 7 | 0 |
+| ice-visual-life7/8 | volume/R only | medium | 10 | 0 |
+| ice-visual-off1/2 | same binary, tracing off | none | 10 | 0 |
+| ice-visual-clean1/2 | clean main rebuilt | none | 10 | 0 |
+
+Five flashes in all. It stopped reproducing from about 17:40 on every build, including clean main.
+Config, frozen user snapshot and pipeline cache were the same, no pipeline compiled near a flash,
+and image churn was similar. No flash frame was ever traced at the detailed (W/V/D/X/R, volume
+bind) level, so "the trigger is outside the code" is not established: a cross-queue race that only
+shows under some GPU load fits the same table. Capture itself adds no waits (the trace patch only
+writes CPU-side log lines). Unconfirmed trigger candidates: VRAM budget at startup (GC thresholds
+are computed once from it), other GPU load, GPU clocks and power state, the driver's own shader
+cache.
+
+What the traces established:
+- The colorCorrection pair (Interpolate (1,11,33) then Resample (1,16,32), "Post-FX" facts above)
+  runs on async compute queue 1, ~3,600 times in 5 minutes. Interpolate reads 1..16 grading LUTs
+  (persistent, e.g. 0x10d4670000 / 0x10d4707800) and writes the transient 33^3 A2B10G10R10 at
+  0x1100000000 (tile 19, 0x38400 bytes) as a storage image; Resample writes the 32^3.
+- 0x1100000000 also holds a 1920x1080 D32S8, R8, B10G11R11 mips and the 0x3f48-byte storage buffer
+  of 0x2c569595 in the same frame.
+- Normal cycle in every one of ~7,000 traced builds: `Bt src 0x40 -> Bs dst 0x4c -> R (refresh
+  from buffer, overwritten by the dispatch) -> Bt dst 0x48 -> L`. Nothing ran between the two
+  dispatches.
+- In life4 the flash lines up with the LUT build pair at GPU frames 9593/9594 and the next pair
+  (9602/9603) ends it: consistent with a bad build, not proof.
+- Ruled out: eviction or re-registration of the cube, LUT or 33^3 images in the windows around
+  the life3/life4 flashes (GPU frames 9560-9610, 10170-10225, 10690-10745), and camera cuts (the 70
+  captures before each flash are continuous broadcast play).
+- Ways the volume can be wrong in the emulated path (code audit, not observed): a buffer
+  descriptor at the volume base marks it GpuDirty and the next sampled bind re-detiles 0x38400
+  bytes from a buffer that never held its data; an alias free/recreate between the two dispatches;
+  GC eviction of a GpuModified image that is also Dirty; the R refresh copy landing after
+  Interpolate if it is recorded in another command buffer or queue.
+
+Still open, in the order to check (cloud 7:30 PM note):
+1. Whether HdrToSdr's t1 is the Resample output at all: the 'L'/'Q' tags key on group counts
+   (1,16,32) only, which GenerateMergePlanesLut shares. Next trace adds the shader hash to every
+   (1,16,32) line and HdrToSdr's PS t0/t1 bases. If t1 is the Resample address, two guest 32^3
+   images may resolve to one host image.
+2. Cross-queue sync for the cube: log a sequence number for Resample on queue 1 and for the first
+   graphics draw that binds the cube; A/B a full wait after Resample; or write 0 to
+   GlobalPostProcessSettings+0x259 at run time so grading runs on graphics.
+3. Which command buffer and queue the R refresh copy goes into; try skipping the refresh for a
+   storage-bound image with no CPU write since its last GPU write.
+4. Life3 boot also creates a 32x32 B10G11R11 image at 0x10d2ed0000 next to the 32^3 at 0x10d2eb0000;
+   one of them may be HdrToSdr's LUT.
+
+Reapplying the trace: `git apply native/FLASH_TRACE_DIAG.patch`, run with
+`NHLPORT_IMAGE_LIFETIME=1`; scripts scan-ice.py / flash-ice.py / pq-gap.py are scratch on the
+laptop. Log: user/log/scene_passes.log.
+
+Not a bug (closed): the pregame crowd's dots of light and ~2 s of white/blue sticks (life7 captures
+55-176) are the intro's designed party glow sticks, as Khat confirmed. The Q24 transition-pose lead
+is dropped.
+
+## Stage 2 reference: RC2 resource objects, views, constants and the bind plan
+
+Was native/STAGE2_RESOURCES.md (moved here unchanged except for numbering, 2026-12-16).
+Later facts that update it: the Q16 and Q25 answers above, and the rejected per-draw cache.
+
+Static analysis of Engine.Render.Core2.PlatformPs4.prx (offsets from base 0) and the NHL 24 1.00
+eboot. **C** = read in code, **I** = inferred. Cross-references (DRAW_COMMANDS.md, STAGE3_LAYOUTS.md,
+SLOT_NAMES.md, NATIVE_MODULE_DESIGN.md, HOOK_PLAN.md) are cloud analysis files in the project
+folder nhl24-zero-emu, not in this repo. Fork state checked when written: branch
+claude/project-thread-2isqiy at 98ad464. Sections are numbered S0-S8; code comments cite them.
+
+### S0. The result in five lines
+
+1. Every view the game binds (RTV, DSV, T# SRV/UAV, V# CBV/SRV/UAV, VBV) is a **small heap object
+   owned by its resource**, and the PRX already keeps a **view pointer → resource map** ("SHM",
+   queue+0x10390). The eboot reads that same map (queue slot 78). So every pointer in a draw
+   record can be turned into its RC2 resource without any guest-address lookup. (C)
+2. The PRX has a **global resource observer** pointer at PRX data **+0x400140**: slot 0
+   `onCreate(resource, name)` runs on every committed/mapped/placed resource creation (upload pages
+   included), slot 1 `onDestroy(resource)` on every release. **It is DeviceDesc+0xe0**, copied in by
+   createDevice 0x45970, and the eboot defaults it to a no-op object (eboot 0xa874e00). So it must be
+   installed **after** createDevice and chain to the saved object (S6.1; Q11 in the game-side facts above).
+   (C; updated 2026-12-14 after the live test.)
+3. Textures keep their 32-byte T# at **res+0xf8** and GPU address at **+0x120**; buffers keep
+   CPU = GPU pointer at **+0xf8**, GPU address **+0x108**, size **+0x0c**; depth targets keep their
+   0x34-byte DB register block at **+0xf8**. Dimension byte **+0x20** (1 = buffer). (C)
+4. Op 35/38 constants live in "Rc2::UploadBufferPage" buffers that the CPU writes before execute and
+   that are recycled 3 frames later. A memcpy into a native ring at queue slot 8 is always safe, and
+   those pages never need memory protection. (C)
+5. Bind plan: a native resource table filled by the observer, a per-view-pointer cache of
+   VkImageView / buffer ranges, op 36 tables resolved through the list's own chunk chain of view
+   pointers, and the ring for op 35. That removes texture lookup (18%), ObtainBuffer (17%) and
+   SynchronizeMemory re-protect (11%) from the gameplay bind path. (I for the savings.)
+
+---
+
+### S1. Resource objects
+
+All four resource kinds are built by ResourceBuilder slot 5 `createResource` 0x3b120 from a
+0x48-byte ResourceDesc that is copied into the object at +8 (C).
+
+| Kind | vtable | init | release (slot 38) | dtors (24/25) |
+|---|---|---|---|---|
+| Buffer | 0x201860 | 0x438c0 (slot 37) | 0x3ef10 | 0x44e30 / 0x44ee0 |
+| Texture | 0x201a10 | 0x3d080 | 0x3ef10 (shared) | |
+| DepthTarget | 0x201bc0 | (0x40570 DSV) | | |
+| RenderTarget | 0x201d70 | (0x3d4e0 RTV) | | |
+
+#### S1.1 ResourceDesc (0x48 bytes, at desc+0 = object+8)
+
+| desc | obj | Field | Conf |
+|---|---|---|---|
+| +0 | +0x08 | u32 0x48 (struct size) | C |
+| +4 | +0x0c | u32 width, or byte size for buffers | C |
+| +8 | +0x10 | u32 height | C |
+| +0xc | +0x14 | u16 depth or array size | C |
+| +0xe | +0x16 | u16 mip count (view mip ranges are checked against it) | C |
+| +0x10 | +0x18 | u16 stride / element size | C |
+| +0x14 | +0x1c | u16 bind flags (below) | C |
+| +0x16 | +0x1e | u8 DXGI-style format (0x39 R16_UINT, 0x2a R32_UINT seen) | C |
+| +0x17 | +0x1f | u8 heap / CPU-access kind (1 = upload pages) | C/I |
+| +0x18 | +0x20 | u8 dimension: 1 buffer, 2..5 texture kinds (3/5 = 3D or cube, I) | C |
+| +0x1a / +0x1c | | flags: 0x8000 local CB/VB/IB; 0x80000000 at +0x1a on upload pages | C |
+| +0x28 | +0x30 | 16-byte optimized clear value (BeginRenderPass compares clears to it) | C |
+| +0x38 | +0x40 | float 1.0 | C |
+| +0x3c | +0x44 | alignment (0x100 for upload pages) | C |
+| +0x40 | +0x48 | `const char*` name | C |
+
+Bind flags (from the init code, which wins over SLOT_NAMES.md's guess): 1 VBV, 2 CBV, 4 IBV,
+8 SRV, 0x10 RTV, 0x20 DSV, 0x40 indirect args / raw (I), 0x80 UAV; 0x300 forces SRV.
+
+#### S1.2 Common header
+
+| Offset | Field | Conf |
+|---|---|---|
+| +0x24 | u16 allowed view mask | C |
+| +0x26 | u16 views-created mask | C |
+| +0x29 | u8 array size | C |
+| +0x88 | refcount | C |
+| +0xa0 / +0xa8 | per-resource view hash table: buckets, bucket count. Lookup 0x3da20 (hash 0x3dd70, compare 0x3e350, insert 0x3de80). Entry +0x20 = view object | C |
+| +0xd0 | ResourceBuilder / device (its +0x2f0 is the allocator for view objects) | C |
+| +0xd8 | owning process queue (its +0x10390 is the SHM view registry) | C |
+
+#### S1.3 Buffer (vtable 0x201860)
+
+| Offset | Field | Conf |
+|---|---|---|
+| +0x50 | 16-byte CBV V# (built by 0x50500) | C |
+| +0x70 | default VBV V# (16 bytes, +0x7c zeroed) or packed IBV | C |
+| +0xc8 | default UAV view pointer | C |
+| +0xf8 | CPU pointer = GPU pointer (guest VA) | C |
+| +0x108 | GPU address | C |
+| +0x110 / +0x114 / +0x118 | Gnm resource-register handles | C |
+
+Vtable slots that touch memory (C): 39/41 `getAllocationInfo` 0x45080 returns
+{gpu +0x108, size, size × mips}; 42 0x450b0 is the array form; **44 `write` 0x45100 = memcpy into
+[+0xf8], clamped to the size**; **45 `map` 0x45120 returns [+0xf8] and the size**; 21 0x44ae0 =
+rebind (re-registers views through 0x27db0).
+
+#### S1.4 Texture (vtable 0x201a10) and render target (0x201d70)
+
+| Offset | Field | Conf |
+|---|---|---|
+| +0x70 | default RTV view pointer (when bind flag 0x10) | C |
+| +0xc8 | default UAV view pointer (flag 0x80) | C |
+| +0xf8 | **32-byte T#** (dword3 at +0x104 holds the type; RTV code tests it against 0xe0000000) | C |
+| +0x118 | allocation | C |
+| +0x120 | GPU address (what fork_backend.cpp reads today) | C (fork) |
+| +0x128 / +0x12c / +0x130 | Gnm register handles | C |
+| +0x134..+0x148 | u32 dimension and format fields read by slots 26–33 | C |
+
+Texture move 0x3e920 changes the backing and re-registers every view (it calls 0x27db0). The
+observer is **not** called on a move (C: no 0x400140 load in 0x3e920).
+
+#### S1.5 Depth target (vtable 0x201bc0)
+
+| Offset | Field | Conf |
+|---|---|---|
+| +0xf8 | 0x34-byte DB register block (DSV creation copies +0xf8..+0x12c verbatim) | C |
+| +0x140 / +0x144 / +0x148 | Gnm register handles | C |
+
+#### S1.6 Heaps and placed resources
+
+createHeap (queue slot 20, 0xbd30) builds a 0x60-byte heap: vtables 0x201800/0x201838, +0x18 size
+(default 0x10000), +0x20 type (1/2/3 → allocators builder+0x300/+0x2f8/+0x2f0), +0x28 name,
++0x40 device, +0x48 queue, +0x50 allocator, **+0x58 GPU base** (C). Placed variants (queue slots
+22–28) put the resource at heap+0x58 + offset. ResourceBuilder slot 4 0x3ad40 makes local
+CB/VB/IB/buffer views over a heap range (heap vtbl+0xb0 = GPU base) (C).
+
+---
+
+### S2. Views
+
+Every view is allocated from `[res+0xd0]+0x2f0` (C), cached in the resource's own hash table
+(S1.2), and registered in the queue-wide SHM registry with `0x27db0(queue+0x10390, viewKey,
+resource, viewDesc)` (C).
+
+| View | Creator | Object | Contents | Conf |
+|---|---|---|---|---|
+| RTV | 0x3d4e0 | 0x40 bytes | CB register block built from the T# at res+0xf8 by 0x56190 (+0 base, +0x10 CB_COLOR_INFO, +0x3c w \| h<<16, slice range patched into +0xc) | C |
+| DSV | 0x40570 | 0x34 bytes | copy of the depth object's DB block (+0x30 dims) | C |
+| SRV (texture) | 0x3d380 / 0x3e4e0 "T#:SRV" | 0x20 bytes | T# | C |
+| UAV | 0x3d6c0 / 0x3e4e0 "T#:UAV", "V#:UAV" | 0x20 bytes | T# or V# | C |
+| Buffer CBV/SRV/VB | 0x43bb0 | object | V# from [res+0xf8] + viewDesc+8, size viewDesc+0x10, stride viewDesc+0x14 (0x50500 CB, 0x50530 typed/structured, 0x50370 VB) | C |
+| IBV | 0x43bb0 | none: the key is the packed value `addr \| (stride!=2) \| count<<40` (same as op 32) | | C |
+| Eboot-made entries | queue slot 30 0xc0f0 | | SHM insert plus a 16-byte label from slot 92 | C |
+
+ViewDesc is 32 bytes and starts with a u16 view type (0x100/0x200 UAV kinds, 0x308 SRV family,
+1 = raw buffer for map) (C).
+
+#### S2.1 The SHM registry (queue+0x10390)
+
+Open-addressed hash map, linear probing `(key + i) % capacity` (C):
+
+| SHM offset | Queue offset | Field |
+|---|---|---|
+| +0x08 | +0x10398 | values: 0x38-byte entries {+0 key, +8 **resource**, +0x10 32-byte ViewDesc, +0x30 u8 flag} |
+| +0x10 | +0x103a0 | keys: u64 array |
+| +0x18 | +0x103a8 | capacity (grows from table 0x6f620, "SHM::Keys"/"SHM::Values") |
+| +0x20 | +0x103b0 | count |
+| +0x2c | +0x103bc | max probe length |
+| +0x48.. | +0x103d8.. | reader count, mutex +0x60, condvars +0x70/+0x78 (reader/writer lock) |
+
+- Insert 0x27db0, remove 0x3fd30 (called by 0x3f610, which walks a resource's views on release;
+  callers include the dtors 0x44e30/0x44ee0) (C).
+- Readers: BeginRenderPass 0x33720 (RTV pointer → resource, to compare the clear color with
+  res+0x30), queue slots 76/77/95 (0x14040, 0x10db0, 0x119b0) (C).
+- Queue slot 78 0x11020 returns pointers to values, keys, capacity and max probe. The eboot's
+  DeviceObserver caches them at eboot global 0xbcc18c0 (C, SLOT_NAMES.md). SLOT_NAMES.md calls these
+  "submit counters"; they are the SHM table (C, this pass).
+
+A view object lives until its resource is released (C). Its address is therefore a stable key for
+the resource's lifetime.
+
+---
+
+### S3. Create, update, destroy
+
+| Event | Where | Hook | Conf |
+|---|---|---|---|
+| Create (committed) | queue slots 11/12 → 0x13a30 | observer slot 0 at 0x13bb6 | C |
+| Create (with data) | slots 14/16 → 0x282d0 / 0x13a30, then resource slot 44 write or 42+43 | observer slot 0 | C |
+| Create (mapped, placed) | slots 18, 22–28 → 0xbce0 / 0xc0e0 → 0x28120 | observer slot 0 at 0x28291 (`onCreate(res, desc+0x40 name)`) | C |
+| Upload page | 0x13750 → 0x13a30, name "Rc2::UploadBufferPage" | observer slot 0 | C |
+| CPU write | resource slot 44 0x45100 (memcpy) | hook slot 44, or watch | C |
+| Map / unmap | resource slot 45 0x45120; queue slots 19/29 0xbd10 → resource slot 43 | hook | C/I |
+| Texture move | 0x3e920 | not observed: hook it or re-read +0x120 | C |
+| Buffer rebind | resource slot 21 0x44ae0 | not observed: hook it or re-read +0x108 | C/I |
+| Release | slot 38 0x3ef10, and 0x2a1a0, 0x2a4e0, 0x3f5c0 | observer slot 1 (`onDestroy(res)`) **before** the dtor (vtbl+0xc0) and free | C |
+
+Release is immediate in the PRX (C). Any delay until the GPU is done must come from the eboot (I),
+so the native side must keep its VkImage/VkBuffer alive for 3 frames after onDestroy.
+
+The observer is the pointer at PRX data +0x400140, called as `[[obj]+0](obj, res, name)` and
+`[[obj]+8](obj, res)`; return values are ignored (C). **createDevice 0x45970 overwrites it**: it
+copies DeviceDesc+0xa8..+0xe7 into PRX globals 0x400108..0x400147, so 0x400140 = DeviceDesc+0xe0
+(C). The eboot builds DeviceDesc in 0x5a36f10 and, when eboot byte 0xbcc1b00 is set, fills null hook
+pointers with defaults; the observer default is eboot 0xa874e00, vtable 0xa664dc8 =
+{ret, ret, xor eax,eax/ret, ret, ...}, a no-op (C). Only the PRX calls it (6 sites, slots 0 and 1).
+A write at PRX load is therefore lost before the first resource exists. The same copy fills
+0x400110/0x400118/0x400120/0x400130 from DeviceDesc+0xb0/+0xb8/+0xc0/+0xd0, and createDevice sets
+0x400100 = its second argument+8 (the frame-data provider) and 0x400160 = DeviceDesc+0x80.
+
+---
+
+### S4. How records reference these objects
+
+| Op | Record field | Points at | To resource |
+|---|---|---|---|
+| 2 BeginRenderPass | +0x13: 8 × u64 RTV pointers; +0x53 DSV pointer; +0x5b per-target flags (bit0 clear); +0x67 clear colors | 0x40-byte CB block / 0x34-byte DB block | SHM[ptr].resource (C) |
+| 29 VertexBufferViews | +4.. u64 pointers to prebuilt V# pairs | buffer view objects | SHM (I) |
+| 31 VertexBufferTable | +3 table object; [obj+0x48] table address | binding table | object (C) |
+| 32 / 33 IndexBufferView(Desc) | +3 packed `addr\|(stride!=2)\|count<<40` | | SHM key = packed value (C for IBV insert) |
+| 35 / 38 local constants | +3 value: bits 0–3 frame tag, 4–45 address, 48–63 dword count | upload page | address range (S5) |
+| 36 descriptor tables | handle = (heap, page = list id, offset) | shaderVisibleBindings copy of the list's chunk chain | chunk chain entry = view pointer → SHM (C) |
+| 37 permanent tables | BindingTable object (queue slot 9 0x38bb0), address at +0x48 | long-lived table | open |
+| 17 / 18 / 19 copies | +3 dst, +0xb src resource pointers | resources | direct (C) |
+| 41 ResourceTransition | resource pointers | resources | direct (C/I) |
+
+**Op 36 detail (C).** At execute, 0x39d10 takes `[list+0x44] × 32` bytes from
+FrameData.shaderVisibleBindings (+0xf30, 16 MB, `lock xadd` on +0xf38), stores the base in
+heapState+0x30[list id = list+0x3a], and copies each 32-byte descriptor from
+`*ptr` for every ptr in the chunk chain at list+0x98 (node {+0 ptrs, +8 count, +0x10 next}).
+Samplers: `[list+0x4c] × 16` bytes from +0xf48, chain list+0xa0. So **table slot k of list L is
+view pointer k of L's chain**, and a handle's offset / 32 is k (I for the handle encoding; see
+STAGE3_LAYOUTS.md 4).
+
+Draws then copy descriptors out of the bound tables into a per-draw flat table (ApplyResourceMeta
+list D, STAGE3_LAYOUTS.md 3). The fork today sees only those copied T#/V# bytes and resolves them
+through BindResources → texture cache.
+
+---
+
+### S5. Per-frame constant data (op 35/38)
+
+- **Producer (eboot, C):** 0x8d06eb0, about 8 inlined sites in 0x5acf940 (0x5ad06f3–0x5ad076a),
+  G4GPU::vf43 0x5c01070. Per request: `bytes = (size+63)&~63`; if
+  `used + bytes + 0x40 > cap` refill (0x5a339e0: release the page, acquire a new one); value =
+  `(gpu + off) | (list[+0x30] & 0xf) | ((size << 46) & 0x3fff000000000000)`. CPU writes the data
+  at once. A range never straddles pages and is at most 0xfffc bytes.
+- **Pages (PRX, C):** manager at queue+0x1a0 (vtable 0x2021f0; slot 0 acquire 0x13e10, slot 1
+  release 0x13f10, partial list queue+0x1a8, threshold 0x100), pool at queue+0x138 (vtable
+  0x200e00). allocPage 0x13750 makes a committed buffer "Rc2::UploadBufferPage" (bind 0x14f, heap
+  kind 1, align 0x100) and maps it. Page record 0x38 bytes: +0 cpu, +8 gpu (equal), +0x10 resource,
+  +0x18 base, +0x20 link, +0x28 used, +0x2c cap, +0x30 oversized.
+- **Page size:** device+0x40 = DeviceDesc+0x38 = BaseDisplaySettings+0x68
+  RenderCore2UploadPageSize. Runtime value not in the static image (open; read it with the tracer).
+- **Lifetime (C):** 3 frames in flight (eboot writes 3 at 0x5a385a8). beginFrame (queue slot 6,
+  0xb480) picks FrameData = counter % 3 and calls retireFrame 0x39790 → 0x12530, which sets used = 0
+  and returns that frame's pages to the pool. The PRX does no GPU wait first (device+0x7c = 1);
+  pacing comes from G4GPU (I). G4GPU::vf11 releases the per-thread pages right before queue slot 8.
+- **Consequence:** data for frame C is final at slot 8 of frame C and is reused only after
+  beginFrame of C+3. Copy at slot 8; never watch those pages.
+- **Reaching the pages at slot 8 (C):** from the queue (`this` of slot 8): manager mutex
+  queue+0x1c8; this frame's pages = list *(queue+0x1b0) (full pages, = FrameData+0x1d0) plus list
+  queue+0x1a8 (partly used pages), linked by page+0x20; pool free list queue+0x140; page size
+  queue+0x148; current FrameData queue+0x228. Copy `[cpu+base, cpu+base+used)` per page.
+- An op 35 V# covers only its range (at most 0xfffc bytes), never a whole page (C). An 8–16 MB
+  buffer seen in ObtainBuffer is the fork's cache merging ranges, or the 16 MB shaderVisibleBindings
+  heap (I; Q11 answer).
+- LocalAllocatorPs4 (FrameData+0x1c0) and manager 0x2021b8 are not on the op 35 path (C for
+  structure, I for unused).
+
+---
+
+### S6. Hook and bind plan
+
+#### S6.1 Native resource table (replaces guest-address lookups)
+
+1. **After createDevice** (at the first queue slot 6 call, or when createProcessQueue 0x2b030
+   returns; never at PRX load), read PRX+0x400140 (module base + 0x400140 = data segment base +
+   0x140, in BSS), keep it, and write a pointer to a native observer. Its vtable needs at least 4
+   entries to match the eboot's: 0 `onCreate(this, res, name)`, 1 `onDestroy(this, res)`, 2 return
+   0, 3 no-op, all `PS4_SYSV_ABI`. Forward each call to the saved object. Calls come from any thread
+   that creates or releases resources, so keep them short and lock-light and queue the Vulkan work
+   for slot 8. Seed resources created before the install from the upload-page lists (S5) and by
+   reading `res+0x20/+0x108/+0x120` on first bind.
+   Alternatives: patch DeviceDesc+0xe0 before the eboot calls createDevice (eboot 0x5a38281 stores
+   it), or hook the tails of 0x13a30 and 0x28120 and the head of 0x3ef10 (and 0x2a1a0, 0x2a4e0,
+   0x3f5c0).
+2. `onCreate(res, name)`: read `res+0x20`.
+   - Buffer: {gpu +0x108, size +0x0c, stride +0x18, bind +0x1c, kind +0x1f}. If the name is
+     "Rc2::UploadBufferPage", mark it **ring-backed** (never protect, never ObtainBuffer).
+   - Texture / RT: T# at +0xf8, gpu +0x120, mips +0x16, array +0x29, format +0x1e.
+   - Depth: DB block at +0xf8.
+   - Insert `NativeResource` into a map keyed by the RC2 pointer, and for buffers into an interval
+     map keyed by GPU range (only needed for op 35 and raw addresses).
+3. `onDestroy(res)`: drop its views from the view cache (S6.2), move its VkImage/VkBuffer onto the
+   retire list of the current native frame (freed 3 frames later), remove it from both maps.
+4. Hook 0x3e920 (texture move) and 0x44ae0 (buffer rebind), or compare `res+0x120` / `res+0x108`
+   with the cached value on first use each frame, and rebuild if they differ.
+
+#### S6.2 Per-view cache (the 9 µs/draw target)
+
+Key: the view pointer (or the packed IB value). Value: {NativeResource*, VkImageView or
+{VkBuffer, offset, range}, layout/state}. Filled on first use from `SHM[ptr]` (read the 0x38-byte
+entry: resource +8, ViewDesc +0x10) or, cheaper, by hooking 0x27db0 to insert into a native
+`std::unordered_map` at the same time. Cleared per resource in onDestroy, or by hooking 0x3fd30.
+
+- **Op 2:** RTV/DSV pointers → cache → color/depth attachment views. No CB/DB register decode,
+  no FindImage. The 0x40/0x34 register blocks stay useful only for format/size checks.
+- **Op 36:** at slot 8, for each list walk `list+0x98` once and build `viewPtr[k]` for its page.
+  A handle (page, offset) then gives `viewPtr[offset/32]` → cache. ApplyResourceMeta list D
+  (STAGE3_LAYOUTS.md) says which slots each draw copies, so the per-draw work becomes "look up k,
+  write one descriptor".
+  Simpler alternative if the chain walk is awkward: key a cache on the 32-byte T#/V# bytes
+  themselves. They are deterministic per view, so hits need no FindImage; evict on onDestroy by the
+  view bytes recorded at insert.
+- **Op 37:** long-lived BindingTable objects: cache one descriptor set per table object and
+  invalidate when the table's contents change (writer not mapped yet: open).
+- **Op 29 / 32 / 33:** view pointer or packed IB key → cache → `{VkBuffer, offset}`.
+- **Ops 17–19, 41:** resource pointer → NativeResource directly (what `ResolveResource` in
+  fork_backend.cpp already does by kind, minus FindImageFromRange).
+- Cache Vulkan descriptor sets per (pipeline, bound table set), as STAGE3_LAYOUTS.md 4 suggests.
+
+#### S6.3 Constants and CPU-written buffers (removes SynchronizeMemory re-protect)
+
+- **Op 35/38:** at slot 8, for each record decode `addr = v & 0xfffffffffff0`,
+  `bytes = (v >> 48) * 4`, check the tag against list+0x30, memcpy into a 3-deep native upload ring,
+  dedupe by value within the list. Bind ring offsets. Size the ring from the tracer's per-frame sum
+  of `used` over the pages on FrameData+0x1d0.
+- **Buffers written through resource slot 44:** hook 0x45100 and mark the written range dirty;
+  upload at the next slot 8.
+- **Mapped buffers (slot 45) with CPU-visible kind:** either import the guest pages as a host-visible
+  VkBuffer (VK_EXT_external_memory_host; GPU reads guest memory directly, no copy and no
+  protection), or copy the dirty range at unmap (slot 43) and at slot 8. Pick by what the tracer
+  shows these buffers are.
+- Everything else (GPU-only textures and buffers) needs no CPU tracking at all once it is created
+  from the resource table: initial data arrives through createResourceWithData / slot 44 / copies.
+
+#### S6.4 What fork_backend.cpp changes (no code written here)
+
+| Interface | Today | Stage 2 |
+|---|---|---|
+| ResolveColorTarget(cb_block) | CB block → ImageDesc → tc.FindImage | RTV pointer from op 2 → view cache |
+| ResolveDepthTarget(db_block) | DB block → FindImage | DSV pointer → view cache |
+| ResolveBuffer(gpu, size, written) | BufferCache::ObtainBuffer | ring offset (op 35) or resource interval map |
+| ResolveResource(rc2, written) | +0x20 kind, then FindImageFromRange(+0x120) | NativeResource map by pointer |
+| Draw T#/V# binds | rasterizer.BindNativeDraw → BindResources | view-pointer cache (6.2), no texture-cache lookup |
+
+---
+
+### S7. Tracer checks before building
+
+1. Value of PRX+0x400140 after createDevice (expected eboot 0xa874e00, the no-op observer), and the
+   absolute address the install writes.
+2. Runtime RenderCore2UploadPageSize and the per-frame sum of upload-page `used`.
+3. Count of SHM entries over a match, and how many distinct view pointers a gameplay frame uses.
+4. For a few op 36 handles, check `handle offset / 32 == k` against the chain at list+0x98.
+5. How often 0x3e920 (texture move) and 0x44ae0 (buffer rebind) run in gameplay.
+6. Which buffers are mapped through slot 45 and written while the GPU may read them.
+
+### S8. Open
+
+- Op 37 table writer and invalidation.
+- Whether op 29 pointers are always SHM keys (only shown for op 2 and IBV so far).
+- Whether G4GPU temp buffers on upload pages are ever GPU-written (bind mask 0x14f allows UAV).
+- Desc template 0x66b80 fields not decoded (page alignment).
+- The cause of the live crash at eboot 0x64ed23f (replay/state-stream job code, null list head);
+  no link to RC2 found (Q11).

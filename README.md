@@ -46,8 +46,9 @@ On top of HajDEO's port:
 | Inherited from hilals/nhl24pc | NVIDIA DLSS / DLAA, output up to 4K and ultrawide, 60–144 FPS caps, an experimental PS4 Pro mode, the cutscene black-bar fix, the Utah Mammoth mod ([notes](docs/UTAH_CREST_NOTES.md)), the persistent driver pipeline cache, and crash fixes for *Create a team* and *Be a Pro*. |
 | Diagnostics | Frame-time and per-thread logs, a sampling profiler, draw and image captures – all off by default. See [docs/SWITCHES.md](docs/SWITCHES.md). |
 
-The current performance plan and what was tried and rejected are in
-[native/NATIVE_DRAW_PATH_PLAN.md](native/NATIVE_DRAW_PATH_PLAN.md).
+The findings and what was tried and rejected are in
+[native/NATIVE_DRAW_PATH_PLAN.md](native/NATIVE_DRAW_PATH_PLAN.md); the one work queue is
+[native/TASK_QUEUE.md](native/TASK_QUEUE.md).
 
 ## How it works
 
@@ -98,7 +99,7 @@ src/            emulator sources (shadPS4 fork; NHL-specific changes are marked 
 externals/      third-party libraries as git submodules (clone with --recursive)
 game_patches/   nhl24.xml – memory patches applied by the emulator at start
 tools/          build, run, measurement and diagnostics scripts (PowerShell / Python)
-docs/           DEVLOG.sk.md (HajDEO's development diary, Slovak), switches, renderer notes
+docs/           DEVLOG.sk.md (HajDEO's development diary, Slovak), switches, feature notes (DLAA, 4K Pro, Utah crest)
 documents/      shadPS4's own documentation and README
 ```
 

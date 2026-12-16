@@ -1,6 +1,6 @@
 # Renderer threading contracts
 
-Ownership, queue boundaries and lifetime rules for the multi-threaded renderer work (T0–T2). The current plan is `native/NATIVE_DRAW_PATH_PLAN.md`.
+Ownership, queue boundaries and lifetime rules for the multi-threaded renderer work (T0–T2), plus the game-side renderer settings and UI hooks (last section). The current findings are in `native/NATIVE_DRAW_PATH_PLAN.md` and the work queue is `native/TASK_QUEUE.md`.
 
 ## Threads today
 
@@ -245,3 +245,77 @@ Read-only stream copies of guest memory (`ObtainBuffer`, `!is_written && size <=
   Fix: serialize `fragment`, use `!sdata.fragment.empty()` when preloading, and bump `PipelineKeyVersion` 3→4.
 - **Open question:** `runtime_infos[Fragment].hw.fs.clip_distance_emulation` is stale when no fragment shader is bound, and it is not in the pipeline key.
 - **One combined bump** costs one cold-cache session. The profile does not change, so the `.old` backup is not triggered.
+
+## Game side (eboot v1.00): renderer settings and UI hooks
+
+Moved here on 2026-12-16 from docs/GAME_RENDERER_DEEP_DIVE.md (static analysis, December 10) and
+docs/SCALEFORM_UI_HOOKS.md. Offsets are relative to the eboot load base (`MemoryPatcher::g_eboot_address`)
+of base game v1.00 and are not valid for 1.60. The full original text, with the December 3 and 5 thread
+tables, the loading and Oodle estimate and the testing notes, is
+`git show 13e45b96:docs/GAME_RENDERER_DEEP_DIVE.md` and `git show 13e45b96:docs/SCALEFORM_UI_HOOKS.md`.
+
+### What the December 10 analysis settled
+
+- The game's own threads are not the limit (Frostbite `Job0`-`Job5` at about 40% each, about 3.5 cores of
+  slack). Frame rate in heavy scenes is draw count times the emulator's per-draw cost.
+- There is no game-side cinematic frame cap. The only frame knobs in the settings are `MaxSimFps`
+  (settings object +0x30, simulation rate) and `ForceVSyncEnable` (+0x14C). The 30 Hz `sceVideoOutSetFlipRate`
+  calls are ignored by config (`ignore_flip_rate`).
+- Storing the archives decompressed is not worth it: at most about 0.1-0.2 s per match load.
+- Heavy-frame passes (draw-log classification): G-buffer 5 MRT 1080p + D32 (29-39% of draws), 1080p depth
+  prepass (9-20%), local-light shadows R16F 512x256 x2 layers + D16 (9-20%, filtered in place by a compute pass;
+  hypothesis: filtered 16-bit local-light shadows), sun cascades D16 2048x1024 (9-12%), velocity R16G16F + R8
+  (8%), forward/HDR R11G11B10 (7-11%), and in some frames a 768x432 view (6%, planar reflection candidate).
+  The G-buffer tests and writes depth with GEQUAL itself, so the prepass is not needed for correctness.
+
+### Result (shipped): depth prepass off, spotlight shadow cache on
+
+- In-run A/B (`NHLPORT_GAME_SETTINGS_SET/_FIXED/_AB`): shadow cache cut about 12% of draws in heavy scenes;
+  prepass off on top cut heavy scenes from 2,571 to 1,917 draws (median 18.8 -> 16.95 ms, p90 24.7 -> 20.1 ms,
+  frames over 17.5 ms 66% -> 40%). Shadow-occlusion and silhouette culling gave 0-5%, not shipped.
+- Flipping a setting mid-run costs about a 10-frame hitch, so it ships as a fixed patch:
+  `game_patches/nhl24.xml` "Depth prepass off, spotlight shadow cache on" (01.00 only; a 01.60 entry needs the
+  1.60 eboot). It turns two loads into constants: `ZPassEnable` read at `eboot+0x72f99f4`
+  (`mov al,[rsi+268h]`) and the shadow cache flag at `eboot+0x72f87dc` (`mov al,[r14+609h]`). The render loop
+  copies the live settings every frame; no game code writes either value after start-up.
+- Diagnostics: `NHLPORT_DIAG_GAME_SETTINGS=1` (live values), `NHLPORT_DIAG_SETTINGS_WATCH=2` (hardware read-watch).
+  A draw-log capture with the bind thread on crashed in `GpuBind`; capture with `NHLPORT_BIND_THREAD=0`.
+- Not done: the occluder-mesh prepass (0x220) and duplicated caster work across passes. Lower-quality settings
+  (crowd LOD, shadow resolution, reflections) are Khat's choice, since they change the image.
+
+### Settings manager
+
+- Global pointer at `eboot+0xBBDB0D0`; lock at +0x70 (lock `0xDF5C40`, unlock `0x8D90830`). Hash map keyed by the
+  settings class TypeInfo address: buckets +0xC8, count +0xD0, node `{key, object, next}` at +0x00/+0x08/+0x10,
+  bucket = `key % count`. Found from `0x704C5B0`, which formats `"WorldRender.Enable %d"`.
+- TypeInfo keys: WorldRenderSettings `eboot+0xA9A11A8`, ShaderSystemSettings `eboot+0xA9A0478`. Field offsets come
+  from descriptors built as `lea name; mov r64, packed` with `packed = offset << 48 | flags << 32 | name hash`
+  (`tools/hms-investigation/tools/typeinfo`, `--fields Class`).
+- WorldRenderSettings: `Enable` 0x226, `ZPassEnable` 0x268, `FullZPassEnable` 0x1DD, `PartialZPassEnable` 0x203,
+  `ForegroundZPassEnable` 0x25B, `OccluderMeshZPrepassEnable` / `...DrawEnable` 0x220 / 0x237,
+  `DynamicEnvmapEnable` 0x235, `MotionBlurEnable` 0x202 (flag 0x2000), `ShadowmapResolution` 0x144,
+  `ShadowmapQuality` 0x50 (other class).
+- `/data/commandline.txt`, then `/app0/commandline.txt`, is read at boot (`0x5EF5EBE`) into argv
+  (`0xBA24970`/`0xBA24978`). Whether settings are accepted from it is unconfirmed.
+
+### Scaleform / Zinc UI hook points
+
+From the discarded menu-mouse experiment (branch `claude/project-thread-mskkrw`, December 10). Useful for UI
+diagnostics and per-movie UI timing.
+
+| What | Offset / slot | Notes |
+|---|---|---|
+| `MovieImpl` vtable | `0xA50CA50` | Shared by every UI movie. Check two known slots before patching. |
+| `Advance` | vtable +0xD8 | Once per movie per UI frame. A naked trampoline saving rdi..r9 and xmm0-2, then `jmp` to the original, works. |
+| `HandleEvent` | +0x130 / `0x62121B0` | `HandleEvent(movie, GfxEvent*)`; mouse event `{u32 type; u32 modifiers; float x, y, scroll; u32 button; u32 mouse_index}`, type 1 move, 2 down, 3 up, 4 wheel, 1920x1080 guest space. |
+| `SetMouseCount` | +0x170 / `0x6213A60` | Count at movie +0x2400; must be 1 before mouse events are accepted. |
+| Log-state vtable | `0xA50C350` | `movie+0x10` state bag, vtable +0x20 `GetState(bag, 2)`; log object at log state +0x18, vtable +0x10 `LogMessage(self, const u32* id, const char* fmt, va_list*)`. Chaining it routes Scaleform/ActionScript warnings to shad_log. |
+| UX logging flags | `0xBB09C08`, `0xBB09C98` | Set byte +0x29 to 1 once populated (poll until non-null). |
+
+- Guest varargs are SysV `va_list`; copy it before formatting so the chained original sees it intact.
+- Globals used only from inline asm need `__attribute__((used))` or the LTO link fails.
+- Patch vtable slots with `VirtualProtect`; the vtable fills a few seconds after boot (600 x 20 ms retries was enough).
+- Menus are Zinc/UX AS3 in `zinc.swf` / `uxzinc.swf` inside
+  `Data/Gen4b/superbundlelayout/nhl_installpackage_00/cas_01.cas`, indexed by `Data/Gen4b/globals.toc`
+  (Oodle-compressed; patch by appending to the cas and updating the four toc fields, as the controls-font patch
+  does). A running game locks `cas_01.cas`.
