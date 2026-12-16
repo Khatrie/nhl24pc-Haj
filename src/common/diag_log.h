@@ -306,7 +306,7 @@ inline bool AbArmOn() {
     return C::ab_arm.load(std::memory_order_relaxed) != 0;
 }
 
-/// CP60-10 step 3 (RENDERER_PARALLEL_PREPARE.md): code on the GPU command thread that touches
+/// CP60-10 step 3: code on the GPU command thread that touches
 /// state a bind thread would own (caches, tracker, barriers, recording) runs inside a BindScope.
 /// With NHLPORT_BIND_OPS=1, an owned access outside every scope is counted and its first
 /// location per call site is logged.

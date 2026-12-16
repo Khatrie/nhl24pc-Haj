@@ -18,7 +18,7 @@ the latest run unless --session selects others (latest, all, last:N, or IDs or a
 one, such as 1531). --trend prints one row per run so builds can be tracked over many
 sessions; --compare can point at the same directory with a different --compare-session.
 --transitions appends the camera-transition window section (slow windows, 33 ms cadence, acceptance
-gates of CAMERA_TRANSITION_60FPS_PLAN.md, command-thread load and µs/draw in windows vs normal play).
+gates of the old camera-transition plan (git history), command-thread load and µs/draw in windows vs normal play).
 
 Standard library only. Per-frame thread CPU columns (cpu_ms, gpu_thr_ms, ...) are sampled with
 Windows thread-time granularity (15.625 ms) and are only meaningful when aggregated, so thread
@@ -262,7 +262,7 @@ def summarize(frames, windows):
     s["slow_runs_ge3"] = runs
     s["longest_slow_run"] = max(longest, run)
     # GPU command thread CPU time per draw/dispatch in busy seconds (>= 40k draws/s), measured
-    # from the one-second thread samples. The most robust cross-run metric (AGENT_HANDOFF.md §5).
+    # from the one-second thread samples. The most robust cross-run metric.
     per_draw = sorted(w["cp_pct"] * 10000.0 / (w["draws"] + w["dispatches"]) for w in windows
                       if w.get("cp_pct") is not None and w["draws"] + w["dispatches"] >= 40000)
     s["cp_us_per_draw"] = percentile(per_draw, 50) if per_draw else float("nan")
@@ -666,7 +666,7 @@ def concat_sessions(frames_path, threads_path, sessions):
     return frames, threads
 
 
-# --- Camera-transition windows (--transitions; CAMERA_TRANSITION_60FPS_PLAN.md §1, §2, TR-02) ---
+# --- Camera-transition windows (--transitions; old camera-transition plan, TR-02) ---
 
 TR_FPS = 58.0             # a second is slow when it presents fewer frames than this
 TR_MERGE_GAP_S = 2        # slow runs separated by at most this many seconds are merged

@@ -42,6 +42,32 @@ All runs below are in-run A/Bs unless marked otherwise.
   in the slow 2000+ draw frames VMA image creation is only 0.03-0.06 ms (median); the
   20-31 ms dedicated allocations are an opening-frames cost.
 
+### Rejected earlier, on the emulated path (Nov 27 to Dec 11)
+
+Carried over from PERFORMANCE_FINDINGS.md, AGENT_HANDOFF.md and docs/BIND_THREAD_PLAN.md
+(removed 2026-12-16; full runs in git history). Don't retry without new evidence.
+
+- **Stream-copy reuse keyed on stream position (`NHLPORT_STREAM_REUSE`, 30fd8026, reverted):** 8-11%
+  hit rate, 14.19 vs 11.54 µs/draw, and unsound because guest CPU writes are not hooked.
+- **Stream-copy dedup by hash (`NHLPORT_STREAM_DEDUP`, removed):** hashing costs as much as the copy.
+- **Host-memory stream copies (`NHLPORT_OPT_STREAM_COPY`):** GPU busy +6-10%, readback wait up, no fps gain.
+- **Page-protection batching (P1-C, M04):** 0.03 protect calls per draw; nothing to batch.
+- **Protect gap cap:** bind +1 to +7% per draw on Dec 10 with pinning, frame time flat.
+- **Skip identical push descriptors (M02, reverted):** only 0.19% of pushes repeat.
+- **Obtain memo, copy batching (CP60-09a/b), pipeline/stream/fetch reuse:** no gain.
+- **Guest-copy uploads (`NHLPORT_GUEST_COPY_UPLOADS`):** -0.2 to -0.4 µs/draw, 690 verify mismatches.
+- **Skipping re-protect of hot pages:** only ~40 of ~400 uploaded pages are hot; uploading or
+  hashing them costs more than the re-protect.
+- **Fast path for repeated texture views:** at most ~3% of bind time on top of the texture memo.
+- **Texture-lookup prefetch thread (`NHLPORT_BIND_PREFETCH`, reverted):** -17.6% then +0.5% bind
+  per draw in two A/Bs, frame time flat.
+- **`MeshCullTreeEnabled=1`:** 14% fewer heavy-frame draws but worse p90/p99.
+- **`MaxContinuousLocalReflectionUpdate=1` from boot:** loading never finishes.
+- **720p scene patch:** scene targets stayed 1920x1080, results varied.
+- **Parallel pipeline warm-up (Dec 2):** no reproducible gain then (later native warm-up is separate).
+- **Not the cause of cinematic slowdowns:** disk streaming (correlation -0.05) and shader compiles
+  (455 of 477 frames over 50 ms compiled nothing).
+
 ## What a native draw path replaces
 
 Halving bind needs to remove whole stages per draw, not trim them.

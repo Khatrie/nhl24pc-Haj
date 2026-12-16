@@ -3,7 +3,7 @@
 December 10, 2026. Static analysis only: no code, game files or settings were changed and the game was not launched.
 Sources: `release\game\eboot.bin` (the decrypted executable, base-game v1.00 as installed), the retained draw logs in
 `release\user\captures`, the frame and thread CSVs in `release\user\log` (owner sessions of December 3 and 5), and
-the CP60 measurements in `RENDERER_PARALLEL_PREPARE.md`. Offsets are relative to the eboot load base
+the CP60 measurements (in git history, `RENDERER_PARALLEL_PREPARE.md`). Offsets are relative to the eboot load base
 (`MemoryPatcher::g_eboot_address`) and are only valid for this executable. UI-side hooks are in
 `docs/SCALEFORM_UI_HOOKS.md`.
 

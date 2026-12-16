@@ -1,6 +1,6 @@
 # Renderer threading contracts
 
-Ownership, queue boundaries and lifetime rules for the multi-threaded renderer work (T0–T2). The plan and expected gains are in `PERFORMANCE_ROADMAP.md`; the task list is `PERFORMANCE_TASKS.md`.
+Ownership, queue boundaries and lifetime rules for the multi-threaded renderer work (T0–T2). The current plan is `native/NATIVE_DRAW_PATH_PLAN.md`.
 
 ## Threads today
 

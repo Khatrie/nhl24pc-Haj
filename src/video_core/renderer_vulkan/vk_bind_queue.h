@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// nhlport (CP60-10 step 4, RENDERER_PARALLEL_PREPARE.md): bounded single-producer,
+// nhlport (CP60-10 step 4): bounded single-producer,
 // single-consumer ring of in-place items between the command thread (prepare) and the bind
 // thread. The producer fills a slot it acquired and publishes it; the consumer executes slots in
 // order and releases them. Both sides spin briefly, then sleep on a condition variable.

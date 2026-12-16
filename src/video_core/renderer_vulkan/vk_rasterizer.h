@@ -219,7 +219,7 @@ public:
 #endif
 
 private:
-    /// nhlport (CP60-10 step 1, RENDERER_PARALLEL_PREPARE.md): dynamic-state setter calls decoded
+    /// nhlport (CP60-10 step 1): dynamic-state setter calls decoded
     /// from the registers, applied to the scheduler's DynamicState at bind time.
     struct DynamicStateWrites {
         std::optional<Viewports> viewports;

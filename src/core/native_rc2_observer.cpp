@@ -6,7 +6,7 @@
 // The PRX calls `observer->vtable[0](observer, res, name)` after it creates a resource and
 // `vtable[1](observer, res)` before it destroys one (0x13bb6, 0x28291; 0x3ef1a, 0x2a1aa, 0x2a4ee,
 // 0x3f5ce). The observer pointer is PRX+0x400140, which createDevice (0x45970) copies from
-// DeviceDesc+0xe0, so a pointer written there at PRX load is overwritten (native/ANSWER_Q11.md 1).
+// DeviceDesc+0xe0, so a pointer written there at PRX load is overwritten (native/CLOUD_ANSWERS.md, Q11).
 // Two ways in, both chaining to whatever was there before:
 //  1. At PRX load: the eboot's default observer object (eboot 0xa874e00, vtable 0xa664dc8, a no-op
 //     that 0x5a36f10 puts into DeviceDesc+0xe0 when the caller left it null) gets our vtable. Every
