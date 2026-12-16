@@ -122,6 +122,7 @@ inline std::atomic<u64> staging_retained_bytes{0};
 inline std::atomic<u64> tc_refresh_buffer_ns{0};
 inline std::atomic<u64> tc_refresh_detile_ns{0};
 inline std::atomic<u64> tc_refresh_upload_ns{0};
+inline std::atomic<u64> refresh_image_ns{0}; ///< time in TextureCache::RefreshImage
 struct ImageBufferCounters {
     std::atomic<u64> staging_ns{0};
     std::atomic<u64> guest_copy_ns{0};

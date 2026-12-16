@@ -72,10 +72,21 @@ struct ListSnapshot {
     std::vector<u32> runs;    ///< start offset of each run in `bytes`
     u64 encoder = 0;          ///< the RC2 encoder the list was executed on
     std::deque<std::array<u8, 0x40>> blocks; ///< guest blocks the records point at, copied
+    /// Bind stats only: the table handles FreezeRecord replaced with addresses, one entry per
+    /// value, in record order.
+    struct FrozenHandle {
+        u32 record; ///< offset of the record in `bytes`
+        SlotKind kind;
+        u64 raw;
+    };
+    std::vector<FrozenHandle> frozen_handles;
 };
 
 /// Copies the record runs of a list (chunk chain at [list+0xb8]). False when a run is malformed.
 bool SnapshotList(u64 list_object, ListSnapshot& out);
+
+/// Appends the (address, bytes) of every LocalConstants range in the list and the lists it calls.
+void CollectConstantRanges(const ListSnapshot& snapshot, std::vector<std::pair<u64, u32>>& out);
 
 /// Rewrites the record at `offset` in `snapshot.bytes` so it no longer depends on guest memory
 /// the game reuses before the GPU thread translates it (encoder pages, CB/DB blocks, vertex views,
@@ -161,6 +172,8 @@ private:
     // --- state records ----------------------------------------------------------------------
     void SetVertexBufferViews(const u8* rec, u16 size);
     void SetBindRanges(const u8* rec, u16 size, Op op);
+    const ListSnapshot::FrozenHandle* FindFrozenHandle(const u8* rec, u32 index) const;
+    void NoteDrawIdentity();
     void SetRasterizer(const u8* rec);
     void SetDepthStencil(const u8* rec);
     void SetBlend(const u8* rec, u16 size);
@@ -235,6 +248,11 @@ private:
     // Bindings (ops 35-37 graphics, 38-40 compute).
     BindRanges ranges{};
     BindRanges compute_ranges{};
+
+    // Bind stats (Rc2BindStatsEnabled): the graphics root slots and the list they come from.
+    bool note_draws = false;
+    DrawIdentity identity{};
+    const ListSnapshot* current_snapshot = nullptr;
 
     // Dynamic state the IR asked for, flushed before each draw by dirty group.
     enum Dirty : u32 {

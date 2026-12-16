@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -131,6 +132,18 @@ public:
     bool BindPlannedNativeDraw(u32 packet);
     /// Records the vertex inputs and descriptors BindNativeDraw bound.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
+    /// Bind stats only: hashes of the sharps the last native draw bound: all of them, T# and
+    /// S#, T#.
+    const std::array<u64, 3>& NativeSharpHashes() const {
+        return native_sharp_hashes;
+    }
+    /// Bind stats only: one content hash per T# and per S# the last native draw read.
+    const std::vector<u64>& NativeImageSlots() const {
+        return native_image_slots;
+    }
+    const std::vector<u64>& NativeSamplerSlots() const {
+        return native_sampler_slots;
+    }
     /// Tracks a buffer the native draw reads or writes outside its descriptors.
     void NoteNativeBuffer(const VideoCore::Buffer* buffer, u64 offset, u64 size, bool is_written);
     /// Records the queued barriers when a bound resource needs one.
@@ -483,6 +496,10 @@ private:
                              VertexPacket& packet) const;
     void BeginNativeResourceBind();
     bool BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPacket& vertex);
+    void HashNativeSharps(const GraphicsPipeline* pipeline);
+    std::array<u64, 3> native_sharp_hashes{};
+    std::vector<u64> native_image_slots;
+    std::vector<u64> native_sampler_slots;
     void ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
     void ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
     u32 DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const;
@@ -686,6 +703,36 @@ private:
     class NativePlanner;
     std::unique_ptr<NativePlanner> native_planner;
     NativeDrawPlan* native_draw_plan = nullptr;
+
+    /// nhlport: the command thread copies the RC2 LocalConstants ranges of a native IR list into
+    /// its own ring before queuing the list, so binding them copies nothing
+    /// (NHLPORT_CONST_PRECOPY=1; off by default, building block for native table binding).
+    struct ConstRange {
+        u64 begin;
+        u64 end;
+        u64 offset; ///< of `begin` in const_ring
+    };
+    struct ConstTable {
+        std::vector<ConstRange> ranges; ///< sorted by begin, not overlapping
+        u64 ring_end{};                 ///< ring position after this list's block
+        u64 bytes{};
+        u64 copy_ns{};
+        bool ring_full{};
+    };
+    std::unique_ptr<ConstTable> PrecopyConstants(const NativeIr::ListSnapshot& list);
+    void RetireConstants(const ConstTable* table);
+    const ConstRange* FindConstRange(u64 addr, u64 size) const;
+    void NoteConstLookup(bool hit, u64 size);
+    Diag::SwitchMode const_precopy_mode{};
+    std::unique_ptr<VideoCore::Buffer> const_ring;
+    u64 const_ring_head{};                        ///< command thread
+    std::vector<std::pair<u64, u32>> const_scan;  ///< command thread
+    std::atomic<u64> const_ring_tail{0};          ///< bind thread writes, command thread reads
+    std::deque<std::pair<u64, u64>> const_retire; ///< bind thread: {tick, ring_end}
+    const ConstTable* const_table{};              ///< bind thread, while its list executes
+    struct ConstStats {
+        u64 lists, ranges, bytes, copy_ns, ring_full, hits, hit_bytes, misses, miss_bytes;
+    } const_stats{};
     std::atomic_bool native_plan_valid{true};
     std::mutex pipeline_lookup_mutex;
     bool draw_packet_enabled{};

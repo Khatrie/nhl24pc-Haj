@@ -35,6 +35,8 @@ bool PredictColorTarget(u64 cb_block, AttachmentRef& out);
 bool PredictDepthTarget(u64 db_block, AttachmentRef& out);
 u64 ResolveDescriptorPage(u64 encoder, u32 heap, u32 page);
 
+class BindStats;
+
 /// Stage 3 on the fork: pipelines from the fork's PipelineCache and bindings through the
 /// Rasterizer's resource resolve, both fed from the translator's native register state.
 class ForkPipelines final : public PipelineProvider, public BindingSink {
@@ -47,9 +49,14 @@ public:
     bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) override;
     bool PreparePlanned(u32 packet) override;
     void Record(const GraphicsPipelineInfo& info) override;
+    void NoteDraw(const DrawIdentity& identity) override;
+    void NotePipeline(u64 rc2_pipeline) override;
+    /// Writes the bind stats of the frame that ended.
+    void EndFrame(u32 flip);
 
 private:
     Rasterizer& rasterizer;
+    std::unique_ptr<BindStats> bind_stats;
     std::unordered_map<const void*, GraphicsPipelineInfo> infos;
     std::unique_lock<std::mutex> lookup_lock;
 };
@@ -143,6 +150,9 @@ public:
 
     bool Execute(const ListSnapshot& snapshot, std::span<const u32> seed, const DrawPlan* plan,
                  bool plan_enabled);
+    void EndFrame(u32 flip) {
+        pipelines.EndFrame(flip);
+    }
 
 private:
     ForkPipelines pipelines;

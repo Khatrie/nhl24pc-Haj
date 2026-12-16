@@ -180,38 +180,8 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
 }
 
 namespace {
-// Debug aid: NHLPORT_DUMP_TEXTURES=<dir> writes each unique uploaded texture (mip 0) as a .dds
-// file so UI textures such as player portraits can be found. NHLPORT_DUMP_MIN / NHLPORT_DUMP_MAX
-// limit the width/height range (defaults 64..1024).
-struct DumpConfig {
-    bool enabled{};
-    std::filesystem::path dir;
-    u32 min_dim{32};
-    u32 max_dim{2048};
-};
-
-const DumpConfig& GetDumpConfig() {
-    static const DumpConfig cfg = [] {
-        DumpConfig c;
-        if (const char* d = std::getenv("NHLPORT_DUMP_TEXTURES"); d && *d) {
-            c.enabled = true;
-            c.dir = d;
-            std::error_code ec;
-            std::filesystem::create_directories(c.dir, ec);
-        }
-        // Dumping is opt-in (environment variable only). It used to switch on whenever a
-        // <user>/texture_dump folder existed, which silently slowed the game and filled the disk.
-        if (const char* v = std::getenv("NHLPORT_DUMP_MIN"); v && *v) {
-            c.min_dim = static_cast<u32>(std::strtoul(v, nullptr, 10));
-        }
-        if (const char* v = std::getenv("NHLPORT_DUMP_MAX"); v && *v) {
-            c.max_dim = static_cast<u32>(std::strtoul(v, nullptr, 10));
-        }
-        return c;
-    }();
-    return cfg;
-}
-
+// Controller prompt packs: <user>/prompt_packs/<NHLPORT_PROMPT_LAYOUT>/<hash>.dds replaces the
+// uploaded texture whose mip 0 has that XXH3 hash.
 struct TextureOverrideEntry {
     u32 width{};
     u32 height{};
@@ -222,7 +192,6 @@ struct TextureOverrideEntry {
 
 struct TextureOverrideCfg {
     bool enabled{false};
-    std::filesystem::path dir;
     std::unordered_map<u64, TextureOverrideEntry> overrides;
     std::unordered_set<u32> target_dims;
     std::unordered_set<u32> target_formats;
@@ -232,9 +201,8 @@ const TextureOverrideCfg& GetTextureOverrideCfg() {
     static const TextureOverrideCfg cfg = [] {
         TextureOverrideCfg c;
         const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
-        c.dir = user_dir / "texture_override";
         std::error_code ec;
-        std::vector<std::filesystem::path> directories{c.dir};
+        std::vector<std::filesystem::path> directories;
         if (const char* pack = std::getenv("NHLPORT_PROMPT_LAYOUT"); pack &&
             (std::strcmp(pack, "xbox") == 0 || std::strcmp(pack, "nintendo") == 0)) {
             directories.push_back(user_dir / "prompt_packs" / pack);
@@ -339,946 +307,9 @@ u32 DxgiFormatFor(vk::Format f) {
     }
 }
 
-void WriteDds(const std::filesystem::path& path, u32 w, u32 h, u32 dxgi, bool block, u32 pitch_or_size,
-              const u8* data, size_t size) {
-    u32 hdr[32] = {};
-    hdr[0] = 0x20534444; // "DDS "
-    hdr[1] = 124;
-    hdr[2] = 0x1 | 0x2 | 0x4 | 0x1000 | (block ? 0x80000 : 0x8); // CAPS|HEIGHT|WIDTH|PIXELFORMAT|LINEARSIZE/PITCH
-    hdr[3] = h;
-    hdr[4] = w;
-    hdr[5] = pitch_or_size;
-    hdr[7] = 1; // mip count
-    hdr[19] = 32; // pixel format size
-    hdr[20] = 0x4; // DDPF_FOURCC
-    hdr[21] = 0x30315844; // "DX10"
-    hdr[27] = 0x1000; // DDSCAPS_TEXTURE
-    u32 dx10[5] = {dxgi, 3 /*TEXTURE2D*/, 0, 1, 0};
-    std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(hdr), 128);
-    out.write(reinterpret_cast<const char*>(dx10), sizeof(dx10));
-    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-}
-
-struct PortraitDds {
-    bool ok{};
-    std::vector<u8> data;
-    u32 mips{};
-};
-
-PortraitDds LoadPortraitDds(const std::filesystem::path& p) {
-    PortraitDds d;
-    std::ifstream in(p, std::ios::binary);
-    if (!in) {
-        return d;
-    }
-    std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (file.size() < 128 || std::memcmp(file.data(), "DDS ", 4) != 0) {
-        LOG_WARNING(Render, "portrait override {} is not a DDS file", p.string());
-        return d;
-    }
-    u32 w, h, mips;
-    std::memcpy(&h, file.data() + 12, 4);
-    std::memcpy(&w, file.data() + 16, 4);
-    std::memcpy(&mips, file.data() + 28, 4);
-    if (w != 512 || h != 340 || std::memcmp(file.data() + 84, "DXT5", 4) != 0 || mips == 0) {
-        LOG_WARNING(Render, "portrait override {} must be 512x340 DXT5 ({}x{}, mips {})", p.string(), w,
-                    h, mips);
-        return d;
-    }
-    d.data.assign(file.begin() + 128, file.end());
-    d.mips = mips;
-    d.ok = true;
-    LOG_INFO(Render, "portrait override loaded from {} ({} mips, {} bytes)", p.string(), mips,
-             d.data.size());
-    return d;
-}
-
-struct PortraitCfg {
-    std::filesystem::path dir;
-    PortraitDds fallback;
-    u64 hash{0xc0b20d9c0948575aULL};
-    bool dir_exists{};
-    std::unordered_set<u32> ids; // players that have a <id>.dds file
-};
-
-const PortraitCfg& GetPortraitCfg() {
-    static const PortraitCfg cfg = [] {
-        PortraitCfg c;
-        std::filesystem::path p;
-        if (const char* e = std::getenv("NHLPORT_PORTRAIT_OVERRIDE"); e && *e) {
-            p = e;
-            c.dir = p.parent_path();
-        } else {
-            c.dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "portrait_override";
-            p = c.dir / "silhouette.dds";
-        }
-        if (const char* h = std::getenv("NHLPORT_SILHOUETTE_HASH"); h && *h) {
-            c.hash = std::strtoull(h, nullptr, 16);
-        }
-        std::error_code ec;
-        c.dir_exists = std::filesystem::is_directory(c.dir, ec);
-        if (c.dir_exists) {
-            c.fallback = LoadPortraitDds(p);
-            for (const auto& e : std::filesystem::directory_iterator(c.dir, ec)) {
-                const auto name = e.path().stem().string();
-                if (e.path().extension() != ".dds" || name.empty() || name.size() > 9 ||
-                    name.find_first_not_of("0123456789") != std::string::npos) {
-                    continue;
-                }
-                c.ids.insert(static_cast<u32>(std::strtoul(name.c_str(), nullptr, 10)));
-            }
-            LOG_INFO(Render, "portrait: {} player pictures found in {}", c.ids.size(),
-                     c.dir.string());
-        }
-        return c;
-    }();
-    return cfg;
-}
-
-// The game keeps small records {player id, 0, 0x13, ...} that change to the id of the player whose
-// screen is open. This finds them (ids that have a picture file).
-size_t ScanSelectedIdChunk(const u32* p, size_t n, u64* idx_out, size_t cap,
-                           const std::unordered_set<u32>& ids, bool any_id = false) {
-    size_t found = 0;
-#ifdef _MSC_VER
-    __try {
-#endif
-        for (size_t i = 0; i + 3 < n; ++i) {
-            if (p[i + 2] == 0x13u && p[i + 1] == 0u && (p[i + 3] == 0x746e6572u || p[i + 3] == 0u) &&
-                p[i] != 0u && p[i] < 70000u && (any_id ? p[i] >= 100u : ids.count(p[i]) != 0)) {
-                if (found < cap) {
-                    idx_out[found] = i;
-                }
-                ++found;
-            }
-        }
-#ifdef _MSC_VER
-    } __except (1) {
-        return static_cast<size_t>(-1);
-    }
-#endif
-    return found;
-}
-
-std::atomic<u32> selection_generation{0}; // bumped whenever the detected player changes
-
-bool ReadU32Safe(VAddr addr, u32* out) {
-#ifdef _MSC_VER
-    __try {
-        *out = *reinterpret_cast<const volatile u32*>(addr);
-    } __except (1) {
-        return false;
-    }
-    return true;
-#else
-    *out = *reinterpret_cast<const volatile u32*>(addr);
-    return true;
-#endif
-}
-
-// Tracks the "selected player" records. A full scan (slow, ~1-2 s) finds records holding an id that has
-// a picture; afterwards only those addresses are read (cheap) and a change in them means another player
-// was opened. Returns the id of a player with a picture, or 0 for any other player.
-u32 DetectSelectedPlayerId(bool allow_full_scan, bool force_rescan = false) {
-    struct Tracked {
-        u32 last{};
-        u32 changes{};
-    };
-    static std::mutex mtx;
-    static std::unordered_map<VAddr, Tracked> tracked;
-    static u32 current = 0;
-    static std::chrono::steady_clock::time_point last_full{};
-    static bool had_full = false;
-    static VAddr win_lo = 0, win_hi = 0; // where the records live (limits later rescans)
-    const auto& ids = GetPortraitCfg().ids;
-    if (ids.empty()) {
-        return 0;
-    }
-    std::scoped_lock lk{mtx};
-    if (tracked.empty() || force_rescan) {
-        const auto now = std::chrono::steady_clock::now();
-        if (!force_rescan &&
-            (!allow_full_scan || (had_full && now - last_full < std::chrono::seconds(15)))) {
-            return current;
-        }
-        const u32 prev_current = current;
-        std::unordered_set<VAddr> old_addrs;
-        for (const auto& [a, t] : tracked) {
-            old_addrs.insert(a);
-        }
-        tracked.clear();
-        had_full = true;
-        last_full = now;
-        constexpr u64 kChunk = 1u << 20;
-        constexpr u64 kOverlap = 16;
-        std::vector<u64> idx(65536);
-        std::unordered_map<u32, u32> counts;
-        std::vector<std::pair<u32, u32>> recs; // (id, word 4 after the id)
-        std::vector<VAddr> recs_addr;
-        Core::Memory::Instance()->ForEachReadableRange([&](VAddr base, u64 size) {
-            if (win_hi != 0) {
-                const VAddr lo = std::max(base, win_lo);
-                const VAddr hi = std::min<VAddr>(base + size, win_hi);
-                if (lo >= hi) {
-                    return;
-                }
-                base = lo;
-                size = hi - lo;
-            }
-            for (u64 off = 0; off < size; off += kChunk - kOverlap) {
-                const u64 bytes = std::min<u64>(kChunk, size - off);
-                const u32* p = reinterpret_cast<const u32*>(base + off);
-                const size_t f = ScanSelectedIdChunk(p, bytes / 4, idx.data(), idx.size(), ids);
-                if (f != static_cast<size_t>(-1)) {
-                    for (size_t k = 0; k < std::min(f, idx.size()); ++k) {
-                        const VAddr a = base + off + idx[k] * 4;
-                        if (tracked.emplace(a, Tracked{p[idx[k]], 0}).second) {
-                            ++counts[p[idx[k]]];
-                            if (idx[k] + 4 < bytes / 4) {
-                                recs.emplace_back(p[idx[k]], p[idx[k] + 4]);
-                                recs_addr.push_back(a);
-                            }
-                            if (tracked.size() <= 0 && idx[k] >= 4 && idx[k] + 8 < bytes / 4) {
-                                const u32* r = p + idx[k];
-                                LOG_INFO(Render,
-                                         "portrait: rec {:x} id {} w[-4..7] {:x} {:x} {:x} {:x} | {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
-                                         a, r[0], r[-4], r[-3], r[-2], r[-1], r[0], r[1], r[2], r[3],
-                                         r[4], r[5], r[6], r[7]);
-                            }
-                        }
-                    }
-                }
-                if (off + bytes >= size) {
-                    break;
-                }
-            }
-        });
-        u32 best = 0, best_n = 0;
-        for (const auto& [id, n] : counts) {
-            if (n > best_n) {
-                best = id;
-                best_n = n;
-            }
-        }
-        for (const auto& [id, n] : counts) {
-            LOG_INFO(Render, "portrait: full scan id {} x{}", id, n);
-        }
-        // Most of these records are static roster entries, so the open player can't be told from
-        // them yet; it is learned from the records that change when another player is opened.
-        if (win_hi == 0 && !tracked.empty()) {
-            VAddr lo = ~VAddr{0}, hi = 0;
-            for (const auto& [a, t] : tracked) {
-                lo = std::min(lo, a);
-                hi = std::max(hi, a);
-            }
-            constexpr VAddr kPad = 128ull << 20;
-            win_lo = lo > kPad ? lo - kPad : 0;
-            win_hi = hi + kPad;
-        }
-        // The live record differs from the static roster entries in the word 4 after the id (the
-        // static ones all share one value): take the id of the records that stand out.
-        current = 0;
-        selection_generation.fetch_add(1);
-        {
-            std::unordered_map<u32, u32> w4;
-            u32 mode = 0, mode_n = 0;
-            for (const auto& r : recs) {
-                if (++w4[r.second] > mode_n) {
-                    mode_n = w4[r.second];
-                    mode = r.second;
-                }
-            }
-            std::unordered_map<u32, u32> odd;
-            // After a rescan only records at new addresses count: odd records that were already
-            // there are leftovers of earlier players.
-            for (size_t i = 0; i < recs.size(); ++i) {
-                if (recs[i].second != mode && (!force_rescan || !old_addrs.count(recs_addr[i]))) {
-                    ++odd[recs[i].first];
-                }
-            }
-            u32 best_odd = 0;
-            for (const auto& [id, cnt] : odd) {
-                if (cnt > best_odd) {
-                    best_odd = cnt;
-                    current = id;
-                }
-            }
-            if (force_rescan && odd.empty()) {
-                current = prev_current; // nothing new found: keep what the watched records said
-            }
-            LOG_INFO(Render, "portrait: record word4 mode {:x}, {} odd records, initial id {}", mode,
-                     odd.size(), current);
-        }
-        (void)best;
-        LOG_INFO(Render, "portrait: full scan tracked {} records, selected id {}", tracked.size(),
-                 current);
-        return current;
-    }
-    std::unordered_map<u32, u32> votes;
-    for (auto& [addr, t] : tracked) {
-        u32 v;
-        if (!ReadU32Safe(addr, &v) || v == t.last) {
-            continue;
-        }
-        const bool new_in = ids.count(v) != 0;
-        static std::atomic<u32> dbg_n{0};
-        if (dbg_n.fetch_add(1) < 300) {
-            LOG_INFO(Render, "portrait: record {:x} {} -> {}", addr, t.last, v);
-        }
-        // Only plausible player ids count; the fields also hold pointers and small counters.
-        if (new_in || (v >= 100 && v < 70000)) {
-            votes[new_in ? v : 0] += 1 + t.changes;
-            ++t.changes;
-        }
-        t.last = v;
-    }
-    u32 best = current, best_votes = 0;
-    for (const auto& [id, n] : votes) {
-        if (n > best_votes) {
-            best = id;
-            best_votes = n;
-        }
-    }
-    if (best_votes != 0 && best != current) {
-        LOG_INFO(Render, "portrait: selected id {} -> {} (votes {})", current, best, best_votes);
-        current = best;
-        selection_generation.fetch_add(1);
-    }
-    return current;
-}
-
-// nhlport diag (team select): NHLPORT_TS_IDS="13836,20885,26282,..." lists numbers to look for in guest memory when a
-// multi-player portrait screen uploads its portraits. Hits that sit close together (the team's featured players) are
-// logged with their surroundings, so the portrait order can be tied to player ids. Does nothing when the variable is unset.
-size_t ScanForValuesChunk(const u32* p, size_t n, const u64* bits, u64* idx_out, size_t cap) {
-    size_t found = 0;
-#ifdef _MSC_VER
-    __try {
-#endif
-        for (size_t i = 0; i < n; ++i) {
-            const u32 v = p[i];
-            if (v < 65536u && ((bits[v >> 6] >> (v & 63)) & 1ull) != 0) {
-                if (found < cap) {
-                    idx_out[found] = i;
-                }
-                ++found;
-            }
-        }
-#ifdef _MSC_VER
-    } __except (1) {
-        return static_cast<size_t>(-1);
-    }
-#endif
-    return found;
-}
-
-void DiagScanTeamSelect(u64 frame, VAddr trigger) {
-    static const std::vector<u32> wanted = [] {
-        std::vector<u32> v;
-        if (const char* e = std::getenv("NHLPORT_TS_IDS"); e && *e) {
-            const char* s = e;
-            while (*s) {
-                char* end = nullptr;
-                const unsigned long x = std::strtoul(s, &end, 10);
-                if (end == s) {
-                    ++s;
-                    continue;
-                }
-                if (x < 65536ul) {
-                    v.push_back(static_cast<u32>(x));
-                }
-                s = end;
-            }
-        }
-        return v;
-    }();
-    if (wanted.empty()) {
-        return;
-    }
-    static std::mutex mtx;
-    static u64 last_frame = 0;
-    static u32 scans = 0;
-    std::scoped_lock lk{mtx};
-    if (scans >= 8 || (last_frame != 0 && frame < last_frame + 600)) {
-        return;
-    }
-    last_frame = frame;
-    ++scans;
-    std::vector<u64> bits(1024, 0);
-    for (const u32 v : wanted) {
-        bits[v >> 6] |= 1ull << (v & 63);
-    }
-    LOG_INFO(Render, "portrait-ts: scan {} at frame {} (trigger upload {:x}), {} values", scans, frame, trigger,
-             wanted.size());
-    std::vector<std::pair<VAddr, u32>> hits;
-    constexpr u64 kChunk = 1u << 20;
-    constexpr u64 kOverlap = 16;
-    std::vector<u64> idx(65536);
-    Core::Memory::Instance()->ForEachReadableRange([&](VAddr base, u64 size) {
-        for (u64 off = 0; off < size; off += kChunk - kOverlap) {
-            const u64 bytes = std::min<u64>(kChunk, size - off);
-            const u32* p = reinterpret_cast<const u32*>(base + off);
-            const size_t f = ScanForValuesChunk(p, bytes / 4, bits.data(), idx.data(), idx.size());
-            if (f != static_cast<size_t>(-1)) {
-                for (size_t k = 0; k < std::min(f, idx.size()); ++k) {
-                    const VAddr a = base + off + idx[k] * 4;
-                    u32 v;
-                    if (ReadU32Safe(a, &v) && hits.size() < 400000) {
-                        hits.emplace_back(a, v);
-                    }
-                }
-            }
-            if (off + bytes >= size) {
-                break;
-            }
-        }
-    });
-    std::sort(hits.begin(), hits.end());
-    hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
-    std::unordered_map<u32, u32> per_value;
-    for (const auto& h : hits) {
-        ++per_value[h.second];
-    }
-    for (const auto& [v, n] : per_value) {
-        LOG_INFO(Render, "portrait-ts: value {} found {} times", v, n);
-    }
-    // clusters: hits closer than 512 bytes that hold at least two different values
-    u32 clusters = 0;
-    size_t i = 0;
-    while (i < hits.size() && clusters < 40) {
-        size_t j = i + 1;
-        std::unordered_set<u32> vals{hits[i].second};
-        while (j < hits.size() && hits[j].first - hits[j - 1].first <= 512) {
-            vals.insert(hits[j].second);
-            ++j;
-        }
-        if (vals.size() >= 2) {
-            ++clusters;
-            const VAddr first = hits[i].first;
-            const VAddr last = hits[j - 1].first;
-            std::string members;
-            for (size_t k = i; k < j && k < i + 24; ++k) {
-                members += fmt::format("{}@{:x} ", hits[k].second, hits[k].first);
-            }
-            LOG_INFO(Render, "portrait-ts: cluster {} {} hits, {} values: {}", clusters, j - i, vals.size(), members);
-            const VAddr from = first >= 32 ? first - 32 : first;
-            for (VAddr a = from; a <= last + 32 && a < from + 256; a += 32) {
-                std::string line;
-                for (int w = 0; w < 8; ++w) {
-                    u32 v = 0;
-                    ReadU32Safe(a + w * 4, &v);
-                    line += fmt::format("{:x} ", v);
-                }
-                LOG_INFO(Render, "portrait-ts:   {:x}: {}", a, line);
-            }
-        }
-        i = j;
-    }
-    LOG_INFO(Render, "portrait-ts: scan done, {} hits, {} clusters", hits.size(), clusters);
-}
-
-struct PortraitState {
-    u32 installed{0xFFFFFFFFu};
-    u64 last_frame{0};
-    u64 settle_until{0};
-    u32 settle_gen{0};
-    bool need_rescan{false};
-    // Uploaded together with other player portraits (team select, lines): the picture there belongs
-    // to a roster player, not to the "open player" record, so the game's own silhouette is kept.
-    bool multi{false};
-};
-std::mutex portrait_state_mtx;
-std::unordered_map<VAddr, PortraitState> portrait_state;
-PortraitDds portrait_original; // the unmodified silhouette, captured on first sight
-u64 last_portrait_upload_frame{0};      // guarded by portrait_state_mtx
-u64 recent_silhouette_frame{0};         // guarded by portrait_state_mtx
-std::vector<VAddr> recent_silhouettes;  // guarded by portrait_state_mtx
-constexpr u64 kPortraitBatchFrames = 3;
 } // namespace
 
-void TextureCache::InstallPortrait(Image& image, u32 player_id) {
-    const auto& cfg = GetPortraitCfg();
-    const auto& info = image.info;
-    const PortraitDds* src = nullptr;
-    if (player_id != 0) {
-        static std::mutex cache_mtx;
-        static std::unordered_map<u32, PortraitDds> cache;
-        std::scoped_lock lk{cache_mtx};
-        auto it = cache.find(player_id);
-        if (it == cache.end()) {
-            it = cache.emplace(player_id, LoadPortraitDds(cfg.dir / fmt::format("{}.dds", player_id))).first;
-        }
-        if (it->second.ok) {
-            src = &it->second;
-        }
-    }
-    if (!src && cfg.fallback.ok) {
-        src = &cfg.fallback;
-    }
-    if (!src && portrait_original.ok) {
-        src = &portrait_original;
-    }
-    {
-        std::scoped_lock lk{portrait_state_mtx};
-        portrait_state[info.guest_address].installed = player_id;
-    }
-    LOG_INFO(Render, "portrait: showing picture for player id {} ({})", player_id,
-             !src ? "nothing" : src == &portrait_original ? "original" : src == &cfg.fallback ? "fallback" : "player file");
-    if (!src) {
-        return;
-    }
-    const u32 levels = std::min<u32>(src->mips, info.resources.levels);
-    SmallVector<vk::BufferImageCopy, 12> copies;
-    u64 total = 0;
-    for (u32 m = 0; m < levels; ++m) {
-        const u32 w = std::max(512u >> m, 1u);
-        const u32 h = std::max(340u >> m, 1u);
-        const u64 size = u64(Common::DivCeil(w, 4u)) * Common::DivCeil(h, 4u) * 16;
-        if (total + size > src->data.size()) {
-            break;
-        }
-        copies.push_back({
-            .bufferOffset = total,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                 .mipLevel = m,
-                                 .baseArrayLayer = 0,
-                                 .layerCount = 1},
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {w, h, 1},
-        });
-        total += size;
-    }
-    if (copies.empty()) {
-        return;
-    }
-    const auto staging =
-        runtime.GetStagingPool().Request(total, MemoryType::HostUncached, 16, false);
-    std::memcpy(staging.mapped, src->data.data(), total);
-    staging.buffer->Flush(staging.offset, total);
-    for (auto& c : copies) {
-        c.bufferOffset += staging.offset;
-    }
-    scheduler.EndRendering();
-    runtime.UploadImage(&image, staging.buffer, copies);
-}
-
-void TextureCache::RefreshPortraitOnBind(Image& image) {
-    const auto& info = image.info;
-    if (info.size.width != 512 || info.size.height != 340 ||
-        info.pixel_format != vk::Format::eBc3UnormBlock || info.resources.layers != 1 ||
-        info.num_samples > 1 || image.usage.render_target || info.props.is_depth) {
-        return;
-    }
-    // The game updates its "open player" record a little after the portrait is first drawn. When the
-    // portrait comes back after not being drawn for a while, show the plain silhouette until the
-    // record has changed (or a short time has passed) so the previous player's picture is never shown.
-    const u64 frame = VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed);
-    u32 installed;
-    u64 settle_until;
-    u32 settle_gen;
-    bool need_rescan;
-    bool multi;
-    {
-        std::scoped_lock lk{portrait_state_mtx};
-        const auto it = portrait_state.find(info.guest_address);
-        if (it == portrait_state.end()) {
-            return;
-        }
-        auto& st = it->second;
-        multi = st.multi;
-        if (st.installed != 0xFFFFFFFFu && st.last_frame + 20 < frame) {
-            st.settle_until = frame + 30;
-            st.settle_gen = selection_generation.load();
-            st.need_rescan = true;
-        }
-        st.last_frame = frame;
-        installed = st.installed;
-        settle_until = st.settle_until;
-        settle_gen = st.settle_gen;
-        need_rescan = st.need_rescan;
-    }
-    if (multi) {
-        if (installed != 0) {
-            InstallPortrait(image, 0);
-        }
-        return;
-    }
-    u32 id = DetectSelectedPlayerId(false);
-    const bool unchanged = selection_generation.load() == settle_gen;
-    if (frame < settle_until && unchanged) {
-        id = 0;
-    } else if (need_rescan) {
-        // Nothing changed in the watched records since the portrait came back: the game may have
-        // moved them, so look again (limited to the area where they live).
-        if (unchanged) {
-            id = DetectSelectedPlayerId(false, true);
-        }
-        std::scoped_lock lk{portrait_state_mtx};
-        portrait_state[info.guest_address].need_rescan = false;
-    }
-    if (id != installed) {
-        InstallPortrait(image, id);
-    }
-}
-
-void TextureCache::ApplyPortraitOverride(Image& image) {
-    // Replaces the grey "no photo" silhouette (512x340 BC3 player portrait). Files are legacy DXT5 .dds
-    // with a mip chain, in <user dir>\portrait_override\ (or next to NHLPORT_PORTRAIT_OVERRIDE):
-    //   <player id>.dds  picture for that player (id = wBIz in the roster file)
-    //   silhouette.dds   optional fallback for every other player without a photo
-    // NHLPORT_SILHOUETTE_HASH overrides the content hash of the silhouette.
-    const auto& info = image.info;
-    if (info.size.width != 512 || info.size.height != 340 ||
-        info.pixel_format != vk::Format::eBc3UnormBlock || info.resources.layers != 1 ||
-        info.num_samples > 1 || image.usage.render_target || info.props.is_depth) {
-        return;
-    }
-    const auto& cfg = GetPortraitCfg();
-    if (!cfg.dir_exists) {
-        return;
-    }
-
-    // Read mip 0 back and compare its content with the known silhouette.
-    const u32 mip0_size = 128 * 85 * 16;
-    const auto download =
-        runtime.GetStagingPool().Request(mip0_size, MemoryType::HostCached, 16, false);
-    const vk::BufferImageCopy dl = {
-        .bufferOffset = download.offset,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                             .mipLevel = 0,
-                             .baseArrayLayer = 0,
-                             .layerCount = 1},
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {512, 340, 1},
-    };
-    scheduler.EndRendering();
-    runtime.DownloadImage(&image, download.buffer, std::span{&dl, 1});
-    scheduler.Finish();
-    download.Invalidate();
-    const u64 hash = XXH3_64bits(download.mapped, mip0_size);
-    static std::atomic<u32> logged{0};
-    const bool match = hash == cfg.hash;
-    if (logged.fetch_add(1) < 64) {
-        LOG_INFO(Render, "portrait upload hash {:016x} {}", hash, match ? "-> silhouette" : "(kept)");
-    }
-    // Several portraits uploaded within a few frames = a multi-player screen (team select, lines).
-    const u64 upload_frame = VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed);
-    bool multi = false;
-    {
-        std::scoped_lock lk{portrait_state_mtx};
-        multi = last_portrait_upload_frame != 0 &&
-                upload_frame <= last_portrait_upload_frame + kPortraitBatchFrames;
-        last_portrait_upload_frame = upload_frame;
-        if (upload_frame > recent_silhouette_frame + kPortraitBatchFrames) {
-            recent_silhouettes.clear();
-        }
-        if (multi) {
-            for (const VAddr a : recent_silhouettes) {
-                const auto it = portrait_state.find(a);
-                if (it != portrait_state.end() && !it->second.multi) {
-                    it->second.multi = true;
-                    LOG_INFO(Render, "portrait: silhouette {:x} is on a multi-player screen", a);
-                }
-            }
-        }
-    }
-    if (!match) {
-        std::scoped_lock lk{portrait_state_mtx};
-        portrait_state.erase(info.guest_address);
-        return;
-    }
-
-    // Keep a copy of the untouched silhouette (all mips) so it can be put back for other players.
-    if (!portrait_original.ok) {
-        const u32 levels = info.resources.levels;
-        SmallVector<vk::BufferImageCopy, 12> copies;
-        u64 total = 0;
-        for (u32 m = 0; m < levels; ++m) {
-            const u32 w = std::max(512u >> m, 1u);
-            const u32 h = std::max(340u >> m, 1u);
-            copies.push_back({
-                .bufferOffset = total,
-                .bufferRowLength = 0,
-                .bufferImageHeight = 0,
-                .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                     .mipLevel = m,
-                                     .baseArrayLayer = 0,
-                                     .layerCount = 1},
-                .imageOffset = {0, 0, 0},
-                .imageExtent = {w, h, 1},
-            });
-            total += u64(Common::DivCeil(w, 4u)) * Common::DivCeil(h, 4u) * 16;
-        }
-        const auto all = runtime.GetStagingPool().Request(total, MemoryType::HostCached, 16, false);
-        for (auto& c : copies) {
-            c.bufferOffset += all.offset;
-        }
-        runtime.DownloadImage(&image, all.buffer, copies);
-        scheduler.Finish();
-        all.Invalidate();
-        portrait_original.data.assign(static_cast<const u8*>(all.mapped),
-                                      static_cast<const u8*>(all.mapped) + total);
-        portrait_original.mips = levels;
-        portrait_original.ok = true;
-    }
-    {
-        std::scoped_lock lk{portrait_state_mtx};
-        auto& st = portrait_state[info.guest_address];
-        st.installed = 0xFFFFFFFFu;
-        st.multi = multi;
-        recent_silhouettes.push_back(info.guest_address);
-        recent_silhouette_frame = upload_frame;
-    }
-    {
-        static std::atomic<u32> ts_log{0};
-        if (ts_log.fetch_add(1) < 300) {
-            LOG_INFO(Render, "portrait-ts: silhouette upload addr {:x} frame {} multi {}", info.guest_address, upload_frame, multi);
-        }
-    }
-    if (multi) {
-        DiagScanTeamSelect(upload_frame, info.guest_address);
-    }
-    InstallPortrait(image, multi ? 0 : DetectSelectedPlayerId(true));
-}
-
-static const std::string& ArrayBlankSpec() {
-    static const std::string blank_spec = [] {
-        const char* v = std::getenv("NHLPORT_ARRAY_BLANK");
-        std::string s(v ? v : "");
-        if (s.empty()) {
-            // Same spec from <user>/array_blank.txt (first line), so it survives without env vars.
-            std::ifstream in(Common::FS::GetUserPath(Common::FS::PathType::UserDir) /
-                             "array_blank.txt");
-            std::getline(in, s);
-            while (!s.empty() && (s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
-                s.pop_back();
-            }
-        }
-        if (s.empty()) {
-            // Default: hide the leftover Coyotes chest crest / shoulder patches on Utah jerseys
-            // (hashes below), leaving every other team's crest layers alone.
-            s = "512x512:Bc3Srgb:0f:H";
-        }
-        return s;
-    }();
-    return blank_spec;
-}
-
-static bool IsArrayBlankHashCandidate(const ImageInfo& ai, bool render_target) {
-    if (ai.resources.layers <= 1 || ai.props.is_volume || ai.props.is_depth || ai.num_samples > 1 ||
-        render_target) {
-        return false;
-    }
-    const std::string& spec = ArrayBlankSpec();
-    const std::string size = fmt::format("{}x{}", ai.size.width, ai.size.height);
-    const std::string format = vk::to_string(ai.pixel_format);
-    size_t pos = 0;
-    while (pos < spec.size()) {
-        size_t end = spec.find(';', pos);
-        if (end == std::string::npos)
-            end = spec.size();
-        const std::string_view item = std::string_view{spec}.substr(pos, end - pos);
-        pos = end + 1;
-        const size_t c1 = item.find(':');
-        const size_t c2 = c1 == std::string_view::npos ? c1 : item.find(':', c1 + 1);
-        const size_t c3 = c2 == std::string_view::npos ? c2 : item.find(':', c2 + 1);
-        if (c3 == std::string_view::npos || item.size() <= c3 + 1 || item[c3 + 1] != 'H')
-            continue;
-        if (item.substr(0, c1) != size)
-            continue;
-        if (format.find(item.substr(c1 + 1, c2 - c1 - 1)) == std::string::npos)
-            continue;
-        return true;
-    }
-    return false;
-}
-
-void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_upload) {
-    // nhlport debug: NHLPORT_ARRAY_BLANK="WxH:FormatSubstr:layerMaskHex;..." zeroes the chosen layers
-    // (all mips) of matching texture arrays, so we can find which array layer draws the Coyotes crest.
-    // NHLPORT_ARRAY_LOG=1 logs every array image seen.
-    {
-        const auto& ai = image.info;
-        const std::string& blank_spec = ArrayBlankSpec();
-        static const bool arr_log = [] {
-            const char* v = std::getenv("NHLPORT_ARRAY_LOG");
-            return v && *v && *v != '0';
-        }();
-        if ((!blank_spec.empty() || arr_log) && ai.resources.layers > 1 && !ai.props.is_volume &&
-            !ai.props.is_depth && ai.num_samples <= 1 && !image.usage.render_target) {
-            const u32 aw = ai.size.width;
-            const u32 ah = ai.size.height;
-            const std::string afmt = vk::to_string(ai.pixel_format);
-            if (arr_log) {
-                LOG_INFO(Render, "ARRAYSEEN {}x{} {} layers {} levels {} @ {:#x}", aw, ah, afmt,
-                         u32(ai.resources.layers), u32(ai.resources.levels), ai.guest_address);
-            }
-            size_t pos = 0;
-            while (pos < blank_spec.size()) {
-                size_t end = blank_spec.find(';', pos);
-                if (end == std::string::npos) end = blank_spec.size();
-                const std::string item = blank_spec.substr(pos, end - pos);
-                pos = end + 1;
-                const size_t c1 = item.find(':');
-                const size_t c2 = item.find(':', c1 == std::string::npos ? 0 : c1 + 1);
-                if (c1 == std::string::npos || c2 == std::string::npos) continue;
-                if (item.substr(0, c1) != fmt::format("{}x{}", aw, ah)) continue;
-                if (afmt.find(item.substr(c1 + 1, c2 - c1 - 1)) == std::string::npos) continue;
-                const u64 mask = std::strtoull(item.substr(c2 + 1).c_str(), nullptr, 16);
-                // Optional 4th field "WxH:Fmt:mask:N": only blank the Nth (0-based) matching array in
-                // the order first seen (by guest address), so one player model's crest can be hit alone.
-                const size_t c3 = item.find(':', c2 + 1);
-                // "...:H" instead of an index: blank only layers whose content hash (mip 2) is listed in
-                // <user>/array_blank_hashes.txt (one hex hash per line). Hashes of layers 0-3 are always logged.
-                const bool by_hash = c3 != std::string::npos && item.size() > c3 + 1 && item[c3 + 1] == 'H';
-                if (c3 != std::string::npos && !by_hash) {
-                    static std::mutex ord_mtx;
-                    static std::unordered_map<u64, u32> ord_by_addr;
-                    const u32 want = u32(std::strtoul(item.substr(c3 + 1).c_str(), nullptr, 10));
-                    u32 got;
-                    {
-                        std::scoped_lock lk{ord_mtx};
-                        auto [oit, ins] = ord_by_addr.try_emplace(ai.guest_address, u32(ord_by_addr.size()));
-                        got = oit->second;
-                    }
-                    if (got != want) continue;
-                }
-                const auto abx = vk::blockExtent(ai.pixel_format)[0];
-                const auto aby = vk::blockExtent(ai.pixel_format)[1];
-                const u32 abw = Common::DivCeil(aw, u32(abx));
-                const u32 abh = Common::DivCeil(ah, u32(aby));
-                const u32 absz = vk::blockSize(ai.pixel_format);
-                const u64 zsize = u64(abw) * abh * absz;
-                std::vector<vk::BufferImageCopy> zc;
-                const u32 lv = u32(ai.resources.levels);
-                std::array<u64, 4> layer_hash{};
-                // The hashed mip is uploaded from guest memory whenever the guest range is not
-                // GPU-modified, so its contents follow from the guest bytes and the image layout.
-                u64 content_key = 0;
-                bool hashes_known = false;
-                const u64 guest_hash =
-                    by_hash && guest_hash_before_upload != 0 &&
-                            !buffer_cache.IsRegionGpuModified(ai.guest_address, ai.guest_size)
-                        ? Core::Memory::Instance()->HashSparseMemory(ai.guest_address,
-                                                                     ai.guest_size)
-                        : 0;
-                if (guest_hash != 0 && guest_hash == guest_hash_before_upload) {
-                    const std::array<u32, 9> layout{u32(ai.pixel_format),
-                                                    aw,
-                                                    ah,
-                                                    u32(ai.resources.layers),
-                                                    lv,
-                                                    ai.guest_size,
-                                                    u32(ai.tile_mode),
-                                                    u32(ai.array_mode),
-                                                    ai.pitch};
-                    content_key = HashCombine(
-                        HashCombine(guest_hash, XXH3_64bits(layout.data(), sizeof(layout))),
-                        XXH3_64bits(ai.mips_layout.data(), sizeof(ai.mips_layout)));
-                    std::scoped_lock lk{array_hash_mutex};
-                    if (const auto it = array_layer_hashes.find(content_key);
-                        it != array_layer_hashes.end()) {
-                        layer_hash = it->second;
-                        hashes_known = true;
-                    }
-                }
-                if (!hashes_known) {
-                    const u32 hm = std::min<u32>(2, lv - 1);
-                    const u32 hw = std::max(aw >> hm, 1u);
-                    const u32 hh = std::max(ah >> hm, 1u);
-                    const u64 hsz = u64(Common::DivCeil(hw, u32(abx))) * Common::DivCeil(hh, u32(aby)) * absz;
-                    const u32 nl = std::min<u32>(ai.resources.layers, 4);
-                    const auto hbuf = runtime.GetStagingPool().Request(hsz * nl, MemoryType::HostCached, 16, false);
-                    std::vector<vk::BufferImageCopy> hc;
-                    for (u32 l = 0; l < nl; ++l) {
-                        hc.push_back({
-                            .bufferOffset = hbuf.offset + l * hsz,
-                            .bufferRowLength = 0,
-                            .bufferImageHeight = 0,
-                            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                                 .mipLevel = hm,
-                                                 .baseArrayLayer = l,
-                                                 .layerCount = 1},
-                            .imageOffset = {0, 0, 0},
-                            .imageExtent = {hw, hh, 1},
-                        });
-                    }
-                    scheduler.EndRendering();
-                    runtime.DownloadImage(&image, hbuf.buffer, hc);
-                    scheduler.Finish();
-                    hbuf.Invalidate();
-                    for (u32 l = 0; l < nl; ++l) {
-                        layer_hash[l] = XXH3_64bits(static_cast<const u8*>(hbuf.mapped) + l * hsz, hsz);
-                    }
-                    if (content_key) {
-                        std::scoped_lock lk{array_hash_mutex};
-                        if (array_layer_hashes.size() >= MaxArrayLayerHashes) {
-                            array_layer_hashes.clear();
-                        }
-                        array_layer_hashes.emplace(content_key, layer_hash);
-                    }
-                }
-                {
-                    static std::mutex hl_mtx;
-                    static std::unordered_set<u64> hl_seen;
-                    std::scoped_lock lk{hl_mtx};
-                    if (hl_seen.insert(ai.guest_address ^ layer_hash[0] ^ (layer_hash[1] << 1)).second) {
-                        LOG_INFO(Render, "ARRAYHASH @ {:#x} layers {} L0 {:016x} L1 {:016x} L2 {:016x} L3 {:016x}",
-                                 ai.guest_address, u32(ai.resources.layers), layer_hash[0], layer_hash[1],
-                                 layer_hash[2], layer_hash[3]);
-                    }
-                }
-                static const std::unordered_set<u64> blank_hashes = [] {
-                    // Coyotes chest kachina (array L0) and shoulder patches (array L1/L2).
-                    std::unordered_set<u64> s{0xba10aa88955cd737ULL, 0xe69f43c5d25dcaebULL};
-                    std::ifstream in(Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "array_blank_hashes.txt");
-                    std::string line;
-                    while (std::getline(in, line)) {
-                        const u64 h = std::strtoull(line.c_str(), nullptr, 16);
-                        if (h != 0) s.insert(h);
-                    }
-                    return s;
-                }();
-                for (u32 layer = 0; layer < std::min<u32>(ai.resources.layers, 64); ++layer) {
-                    if (!((mask >> layer) & 1)) continue;
-                    if (by_hash && (layer >= 4 || blank_hashes.count(layer_hash[layer]) == 0)) continue;
-                    for (u32 m = 0; m < lv; ++m) {
-                        const u32 mw = std::max(aw >> m, 1u);
-                        const u32 mh = std::max(ah >> m, 1u);
-                        zc.push_back({
-                            .bufferOffset = 0,
-                            .bufferRowLength = 0,
-                            .bufferImageHeight = 0,
-                            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                                 .mipLevel = m,
-                                                 .baseArrayLayer = layer,
-                                                 .layerCount = 1},
-                            .imageOffset = {0, 0, 0},
-                            .imageExtent = {mw, mh, 1},
-                        });
-                    }
-                }
-                if (!zc.empty()) {
-                    const auto zbuf = runtime.GetStagingPool().Request(
-                        zsize, MemoryType::HostUncached, 16, false);
-                    std::memset(zbuf.mapped, 0, zsize);
-                    zbuf.buffer->Flush(zbuf.offset, zsize);
-                    for (auto& copy : zc) {
-                        copy.bufferOffset = zbuf.offset;
-                    }
-                    scheduler.EndRendering();
-                    runtime.UploadImage(&image, zbuf.buffer, zc);
-                    LOG_INFO(Render, "ARRAYBLANK {}x{} {} mask {:x} @ {:#x} ({} copies)", aw, ah, afmt, mask,
-                             ai.guest_address, zc.size());
-                }
-            }
-        }
-    }
+void TextureCache::ApplyTextureOverride(Image& image) {
     const auto& info = image.info;
     if (info.props.is_depth || info.num_samples > 1 || info.resources.layers != 1 ||
         info.props.is_volume || image.usage.render_target) {
@@ -1291,11 +322,8 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
     const u32 w = info.size.width;
     const u32 h = info.size.height;
     const u32 dxgi = DxgiFormatFor(info.pixel_format);
-    static const bool log_all = [] {
-        const char* v = std::getenv("NHLPORT_LOG_BIND");
-        return v && *v && *v != '0';
-    }();
-    if ((dxgi == 0 || cfg.target_dims.count((w << 16) | h) == 0 || cfg.target_formats.count(dxgi) == 0) && !log_all) {
+    if (dxgi == 0 || cfg.target_dims.count((w << 16) | h) == 0 ||
+        cfg.target_formats.count(dxgi) == 0) {
         return;
     }
 
@@ -1306,7 +334,8 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
     const u32 bsize = vk::blockSize(info.pixel_format);
     const u32 mip0_size = blocks_w * blocks_h * bsize;
 
-    const auto download = runtime.GetStagingPool().Request(mip0_size, MemoryType::HostCached, 16, false);
+    const auto download =
+        runtime.GetStagingPool().Request(mip0_size, MemoryType::HostCached, 16, true);
     const vk::BufferImageCopy dl = {
         .bufferOffset = download.offset,
         .bufferRowLength = 0,
@@ -1320,31 +349,36 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
     };
     scheduler.EndRendering();
     runtime.DownloadImage(&image, download.buffer, std::span{&dl, 1});
-    scheduler.Finish();
-    download.Invalidate();
-
-    const u8* data = reinterpret_cast<const u8*>(download.mapped);
-    const u64 hash = XXH3_64bits(data, mip0_size);
-    image.content_hash = hash ? hash : 1ULL;
-
-    const bool is_ui_cand = (w <= 512 && h <= 512 && w >= 32 && h >= 32 && (w == h || (w == 256 && h == 512) || (w == 512 && h == 256)));
-    if (log_all) {
-        if (is_ui_cand) {
-            LOG_INFO(Render, "UI tex {}x{} format {} hash {:016x} (override: {})", w, h, vk::to_string(info.pixel_format), hash, cfg.overrides.count(hash) != 0);
-        } else {
-            LOG_INFO(Render, "Gear/Jersey tex {}x{} format {} hash {:016x} (override: {})", w, h, vk::to_string(info.pixel_format), hash, cfg.overrides.count(hash) != 0);
+    // Hash once the GPU has run the download instead of waiting for it here; a matching prompt
+    // is replaced a frame or two later.
+    const ImageId image_id = slot_images.GetSlotId(image);
+    scheduler.DeferOperation([this, image_id, uid = image.image_uid, download, mip0_size] {
+        download.Invalidate();
+        const u64 hash = XXH3_64bits(download.mapped, mip0_size);
+        runtime.GetStagingPool().FreeDeferred(download);
+        if (!IsImageRegistered(image_id) || slot_images[image_id].image_uid != uid) {
+            return;
         }
-    }
+        Image& target = slot_images[image_id];
+        target.content_hash = hash ? hash : 1ULL;
+        const auto& overrides = GetTextureOverrideCfg().overrides;
+        if (const auto it = overrides.find(hash); it != overrides.end()) {
+            UploadTextureOverride(target, it->second.mips, it->second.data);
+        }
+    });
+}
 
-    auto it = cfg.overrides.find(hash);
-    if (it == cfg.overrides.end()) {
-        return;
-    }
-
-    const auto& oe = it->second;
+void TextureCache::UploadTextureOverride(Image& image, u32 mips, std::span<const u8> data) {
+    const auto& info = image.info;
+    const u32 w = info.size.width;
+    const u32 h = info.size.height;
+    const u64 hash = image.content_hash;
+    const auto bx = vk::blockExtent(info.pixel_format)[0];
+    const auto by = vk::blockExtent(info.pixel_format)[1];
+    const u32 bsize = vk::blockSize(info.pixel_format);
     LOG_INFO(Render, "Applying texture override for hash {:016x} ({}x{})", hash, w, h);
 
-    const u32 levels = std::min<u32>(oe.mips, info.resources.levels);
+    const u32 levels = std::min<u32>(mips, info.resources.levels);
     SmallVector<vk::BufferImageCopy, 12> copies;
     u64 total = 0;
     for (u32 m = 0; m < levels; ++m) {
@@ -1353,7 +387,7 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
         const u32 mbw = Common::DivCeil(mw, u32(bx));
         const u32 mbh = Common::DivCeil(mh, u32(by));
         const u64 msize = u64(mbw) * mbh * bsize;
-        if (total + msize > oe.data.size()) {
+        if (total + msize > data.size()) {
             break;
         }
         copies.push_back({
@@ -1374,7 +408,7 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
     }
     const auto staging =
         runtime.GetStagingPool().Request(total, MemoryType::HostUncached, 16, false);
-    std::memcpy(staging.mapped, oe.data.data(), total);
+    std::memcpy(staging.mapped, data.data(), total);
     staging.buffer->Flush(staging.offset, total);
     for (auto& c : copies) {
         c.bufferOffset += staging.offset;
@@ -1382,157 +416,6 @@ void TextureCache::ApplyTextureOverride(Image& image, u64 guest_hash_before_uplo
     scheduler.EndRendering();
     runtime.UploadImage(&image, staging.buffer, copies);
     LOG_INFO(Render, "Successfully replaced texture {:016x} ({} mips uploaded)", hash, copies.size());
-}
-
-void TextureCache::DumpImageToDisk(Image& image) {
-    // NHLPORT_PORTRAIT_CTX=<dir>: for 512x340 BC3 (player portrait) uploads, save the guest memory
-    // around the texture so the player id / name that selected it can be searched for offline.
-    if (const char* ctx_dir = std::getenv("NHLPORT_PORTRAIT_CTX"); ctx_dir && *ctx_dir) {
-        const auto& pi = image.info;
-        static std::atomic<u32> ctx_count{0};
-        if (pi.size.width == 512 && pi.size.height == 340 &&
-            pi.pixel_format == vk::Format::eBc3UnormBlock && ctx_count.load() < 24) {
-            constexpr u64 kPad = 0x40000;
-            const VAddr lo = pi.guest_address > kPad ? pi.guest_address - kPad : pi.guest_address;
-            const VAddr hi = pi.guest_address + pi.guest_size + kPad;
-            auto* mem = Core::Memory::Instance();
-            if (mem->IsValidMapping(lo, hi - lo)) {
-                std::error_code ec;
-                std::filesystem::create_directories(ctx_dir, ec);
-                const auto name = fmt::format("ctx_{}_a{:x}_off{:x}.bin", ctx_count.fetch_add(1),
-                                              pi.guest_address, pi.guest_address - lo);
-                std::ofstream out(std::filesystem::path(ctx_dir) / name, std::ios::binary);
-                out.write(reinterpret_cast<const char*>(lo), static_cast<std::streamsize>(hi - lo));
-            }
-        }
-    }
-    const DumpConfig& cfg = GetDumpConfig();
-    if (!cfg.enabled) {
-        return;
-    }
-    const auto& info = image.info;
-    if (info.props.is_depth || info.num_samples > 1 || info.resources.layers != 1 ||
-        info.props.is_volume || image.usage.render_target) {
-        return;
-    }
-    const u32 w = info.size.width;
-    const u32 h = info.size.height;
-    if (w < cfg.min_dim || h < cfg.min_dim || w > cfg.max_dim || h > cfg.max_dim) {
-        return;
-    }
-    const u32 dxgi = DxgiFormatFor(info.pixel_format);
-    if (dxgi == 0) {
-        return;
-    }
-    const auto bx = vk::blockExtent(info.pixel_format)[0];
-    const auto by = vk::blockExtent(info.pixel_format)[1];
-    const bool block = bx > 1;
-    const u32 blocks_w = Common::DivCeil(w, u32(bx));
-    const u32 blocks_h = Common::DivCeil(h, u32(by));
-    const u32 bsize = vk::blockSize(info.pixel_format);
-    const u32 size = blocks_w * blocks_h * bsize;
-
-    const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16, false);
-    const vk::BufferImageCopy copy = {
-        .bufferOffset = download.offset,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                             .mipLevel = 0,
-                             .baseArrayLayer = 0,
-                             .layerCount = 1},
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {w, h, 1},
-    };
-    scheduler.EndRendering();
-    runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
-    scheduler.Finish();
-    download.Invalidate();
-
-    const u8* data = reinterpret_cast<const u8*>(download.mapped);
-    const u64 hash = XXH3_64bits(data, size);
-    {
-        static std::mutex mtx;
-        static std::unordered_set<u64> seen;
-        std::scoped_lock lk{mtx};
-        if (!seen.insert(hash).second) {
-            return;
-        }
-    }
-    const std::string name = fmt::format("{}x{}_{}_{:016x}_a{:x}.dds", w, h, vk::to_string(info.pixel_format),
-                                         hash, info.guest_address);
-    LOG_INFO(Render, "Dumped texture: {}", name);
-    WriteDds(cfg.dir / name, w, h, dxgi, block, block ? blocks_w * blocks_h * bsize : w * (bsize), data, size);
-}
-
-// nhlport debug: texture arrays / other images that DumpImageToDisk and ApplyTextureOverride skip.
-// Logs why, and for arrays (layers > 1) dumps mip 0 of every layer as its own .dds file.
-void TextureCache::DebugDumpLayers(Image& image) {
-    const auto& info = image.info;
-    if (info.props.is_depth || info.num_samples > 1 || image.usage.render_target) {
-        return;
-    }
-    const DumpConfig& cfg = GetDumpConfig();
-    if (!cfg.enabled) {
-        return;
-    }
-    const u32 w = info.size.width;
-    const u32 h = info.size.height;
-    const u32 layers = info.resources.layers;
-    if (info.resources.layers == 1 && !info.props.is_volume) {
-        return; // normal textures are handled by the regular paths
-    }
-    LOG_INFO(Render, "ARRAYTEX {}x{} {} layers {} levels {} volume {} @ {:#x}", w, h,
-             vk::to_string(info.pixel_format), layers, u32(info.resources.levels), u32(info.props.is_volume),
-             info.guest_address);
-    if (info.props.is_volume || w < 32 || h < 32 || w > 2048 || h > 2048) {
-        return;
-    }
-    const u32 dxgi = DxgiFormatFor(info.pixel_format);
-    if (dxgi == 0) {
-        return;
-    }
-    const auto bx = vk::blockExtent(info.pixel_format)[0];
-    const auto by = vk::blockExtent(info.pixel_format)[1];
-    const bool block = bx > 1;
-    const u32 blocks_w = Common::DivCeil(w, u32(bx));
-    const u32 blocks_h = Common::DivCeil(h, u32(by));
-    const u32 bsize = vk::blockSize(info.pixel_format);
-    const u32 size = blocks_w * blocks_h * bsize;
-    for (u32 layer = 0; layer < std::min<u32>(layers, 64); ++layer) {
-        const auto download = runtime.GetStagingPool().Request(size, MemoryType::HostCached, 16, false);
-        const vk::BufferImageCopy copy = {
-            .bufferOffset = download.offset,
-            .bufferRowLength = 0,
-            .bufferImageHeight = 0,
-            .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                 .mipLevel = 0,
-                                 .baseArrayLayer = layer,
-                                 .layerCount = 1},
-            .imageOffset = {0, 0, 0},
-            .imageExtent = {w, h, 1},
-        };
-        scheduler.EndRendering();
-        runtime.DownloadImage(&image, download.buffer, std::span{&copy, 1});
-        scheduler.Finish();
-        download.Invalidate();
-        const u8* data = reinterpret_cast<const u8*>(download.mapped);
-        const u64 hash = XXH3_64bits(data, size);
-        static std::mutex mtx;
-        static std::unordered_set<u64> seen;
-        {
-            std::scoped_lock lk{mtx};
-            if (!seen.insert(hash).second) {
-                continue;
-            }
-        }
-        const std::string name = fmt::format("{}x{}_{}_{:016x}_L{}_a{:x}.dds", w, h,
-                                             vk::to_string(info.pixel_format), hash, layer,
-                                             info.guest_address);
-        LOG_INFO(Render, "ARRAYLAYER {} layer {}/{} hash {:016x}", name, layer, layers, hash);
-        WriteDds(cfg.dir / name, w, h, dxgi, block, block ? blocks_w * blocks_h * bsize : w * bsize, data,
-                 size);
-    }
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
@@ -2507,7 +1390,6 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     }
     u64 copy_ns = 0;
     if (copy_gpu_data) {
-        new_image.content_hash = src_image.content_hash ? src_image.content_hash : 1ULL;
         const auto copy_start = measure ? Clock::now() : Clock::time_point{};
         runtime.CopyImage(&src_image, &new_image);
         if (measure) {
@@ -2963,7 +1845,6 @@ void TextureCache::RebindTexture(ImageId image_id) {
     Image& image = slot_images[image_id];
     image.tick_accessed_last = scheduler.CurrentTick();
     UpdateImage(image_id);
-    RefreshPortraitOnBind(image);
 }
 
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
@@ -2977,7 +1858,6 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
         }
     }
     UpdateImage(image_id);
-    RefreshPortraitOnBind(image);
     return image.FindView(desc.view_info);
 }
 
@@ -3112,6 +1992,20 @@ void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
     RENDERER_TRACE;
     TRACE_HINT(fmt::format("{:x}:{:x}", image.info.guest_address, image.info.guest_size));
 
+    struct RefreshTimer {
+        std::chrono::steady_clock::time_point start{};
+        ~RefreshTimer() {
+            if (start != std::chrono::steady_clock::time_point{}) {
+                Diag::C::refresh_image_ns.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count(),
+                    std::memory_order_relaxed);
+            }
+        }
+    } const refresh_timer{Diag::Enabled() ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{}};
+
     if (True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
         False(image.flags & ImageFlagBits::CpuDirty)) {
         // The image size should be less than page size to be considered MaybeCpuDirty
@@ -3196,12 +2090,6 @@ void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
     using Clock = std::chrono::steady_clock;
     const bool measure = Diag::Enabled();
     ImageBufferTiming source_timing;
-    const u64 guest_hash_before_upload =
-        IsArrayBlankHashCandidate(image.info, image.usage.render_target) &&
-                !buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size)
-            ? Core::Memory::Instance()->HashSparseMemory(image.info.guest_address,
-                                                         image.info.guest_size)
-            : 0;
     const auto buffer_start = measure ? Clock::now() : Clock::time_point{};
     const bool partial = first_level > 0 && copy_begin < copy_end && copy_end <= image.info.guest_size;
     const u32 upload_bytes = partial ? copy_end - copy_begin : image.info.guest_size;
@@ -3236,9 +2124,7 @@ void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
         source_total.flush_ns.fetch_add(source_timing.flush_ns, std::memory_order_relaxed);
         source_total.sync_ns.fetch_add(source_timing.sync_ns, std::memory_order_relaxed);
     }
-    ApplyPortraitOverride(image);
-    ApplyTextureOverride(image, guest_hash_before_upload);
-    DumpImageToDisk(image);
+    ApplyTextureOverride(image);
     if (refresh_stats_on) {
         NoteRefreshStats(image.info.guest_size, ElapsedNanoseconds(refresh_stats_start), expanding,
                          image.streamed, refresh_from_buffer);

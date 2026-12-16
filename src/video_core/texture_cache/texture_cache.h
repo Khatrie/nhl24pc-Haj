@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -73,13 +74,9 @@ class TextureCache {
     using PageTable = Common::MultiLevelPageTable<Traits>;
 
 public:
-    /// nhlport debug: hash/dump/override an image that was never refreshed through the normal upload path.
-    void DebugHashAndDump(Image& image) {
-        ApplyTextureOverride(image);
-        DumpImageToDisk(image);
-        DebugDumpLayers(image);
-    }
-    void DebugDumpLayers(Image& image);
+    /// nhlport: empty since the texture dumper was removed; only the NHLPORT_LOG_BIND block in
+    /// vk_rasterizer.cpp still calls it.
+    void DebugHashAndDump(Image&) {}
 
     enum class BindingType : u32 {
         Texture,
@@ -441,11 +438,8 @@ private:
 
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id, bool sync = false);
-    void DumpImageToDisk(Image& image);
-    void ApplyPortraitOverride(Image& image);
-    void ApplyTextureOverride(Image& image, u64 guest_hash_before_upload = 0);
-    void InstallPortrait(Image& image, u32 player_id);
-    void RefreshPortraitOnBind(Image& image);
+    void ApplyTextureOverride(Image& image);
+    void UploadTextureOverride(Image& image, u32 mips, std::span<const u8> data);
 
     /// Register image in the page table
     void RegisterImage(ImageId image);

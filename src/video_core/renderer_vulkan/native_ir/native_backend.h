@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <cstdlib>
 #include <vector>
 
 #include "common/types.h"
@@ -167,10 +168,43 @@ struct BindRange {
 constexpr u32 MaxBindRanges = 32;
 using BindRanges = std::array<BindRange, MaxBindRanges>;
 
+/// NHLPORT_RC2_BIND_STATS=1: a diagnostic run that measures how well the RC2 identity of a draw
+/// predicts the descriptors it binds.
+inline bool Rc2BindStatsEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_RC2_BIND_STATS");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+/// What a root slot holds, for the bind stats.
+enum class SlotKind : u8 { Constants, LocalTable, PermTable };
+
+/// The RC2 state one graphics draw was recorded with, for the bind stats.
+struct DrawIdentity {
+    u64 pipeline = 0; ///< RC2 Pipeline*
+    std::array<SlotKind, MaxBindRanges> kinds{};
+    /// Op 35 value, op 36 handle (only stable within its list) or op 37 table object.
+    std::array<u64, MaxBindRanges> values{};
+    std::array<u64, MaxBindRanges> addresses{}; ///< op 36 slots: the table in the heap page
+    u64 list_serial = 0;
+    u64 pass_serial = 0;
+    std::array<vk::Format, 8> color{};
+    u32 color_count = 0;
+    vk::Format depth = vk::Format::eUndefined;
+    u32 width = 0;
+    u32 height = 0;
+};
+
 /// Resolves and records the draw's descriptors and vertex inputs from the native registers.
 class BindingSink {
 public:
     virtual ~BindingSink() = default;
+    /// Called after each recorded draw, and for each pipeline record, when
+    /// Rc2BindStatsEnabled().
+    virtual void NoteDraw(const DrawIdentity&) {}
+    virtual void NotePipeline(u64 rc2_pipeline) {}
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
     /// must survive into the draw may be recorded here. False skips the draw.
     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;

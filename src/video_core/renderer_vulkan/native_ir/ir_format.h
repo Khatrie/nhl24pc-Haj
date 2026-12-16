@@ -611,10 +611,18 @@ inline bool DecodeResourceMeta(u64 pipeline, ResourceMetaProgram& p) noexcept {
     return p.total_dwords >= p.template_dwords;
 }
 
+/// LocalConstants range value (ops 35 and 38): address bits 4-47, size in dwords bits 48-63.
+inline u64 ConstantRangeAddress(u64 range) noexcept {
+    return range & 0xfffffffffff0ull;
+}
+inline u32 ConstantRangeBytes(u64 range) noexcept {
+    return static_cast<u32>(range >> 46) & ~3u;
+}
+
 /// Constant buffer V# from an op 35 range value (0x50500).
 inline std::array<u32, 4> MakeConstantSharp(u64 range) noexcept {
-    const u64 address = range & 0xfffffffffff0ull;
-    const u32 size_bytes = static_cast<u32>(range >> 46) & ~3u;
+    const u64 address = ConstantRangeAddress(range);
+    const u32 size_bytes = ConstantRangeBytes(range);
     constexpr u32 Stride = 16;
     return {static_cast<u32>(address), static_cast<u32>(address >> 32) | (Stride << 16),
             size_bytes / Stride, 0x20077fac};

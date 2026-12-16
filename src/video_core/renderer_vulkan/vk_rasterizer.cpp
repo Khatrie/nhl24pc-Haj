@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -206,6 +207,19 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+
+    const_precopy_mode = Diag::ReadSwitch("NHLPORT_CONST_PRECOPY", Diag::SwitchMode::Off);
+    if (const_precopy_mode != Diag::SwitchMode::Off && !EmulatorSettings.IsNullGPU()) {
+        constexpr u64 ConstRingSize = 64_MB;
+        const_ring = std::make_unique<VideoCore::Buffer>(
+            instance, 0, ConstRingSize, VideoCore::MemoryType::Stream, "Constant pre-copy ring");
+        if (const_ring->mapped_data.empty() || !const_ring->is_coherent) {
+            LOG_WARNING(Render_Vulkan, "Constant pre-copy needs a coherent mapped buffer, off");
+            const_ring.reset();
+        } else {
+            LOG_INFO(Render_Vulkan, "Constant pre-copy enabled (NHLPORT_CONST_PRECOPY=1)");
+        }
+    }
 
     // nhlport: exact command-thread optimizations, on by default; =0 restores the old path.
     const auto opt_on = [](const char* name) {
@@ -1057,10 +1071,42 @@ bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPa
     if (!bound) {
         return false;
     }
+    if (NativeIr::Rc2BindStatsEnabled()) [[unlikely]] {
+        HashNativeSharps(pipeline);
+    }
     const bool defer = std::exchange(defer_binds, true);
     BindVertexBuffers(vertex);
     defer_binds = defer;
     return true;
+}
+
+void Rasterizer::HashNativeSharps(const GraphicsPipeline* pipeline) {
+    const auto chain = [](const auto& sharps, u64 seed) {
+        return XXH3_64bits_withSeed(sharps.data(), sharps.size() * sizeof(*sharps.data()), seed);
+    };
+    u64 images = 0;
+    u64 textures = 0;
+    u64 buffers = 0;
+    u32 index = 0;
+    native_image_slots.clear();
+    native_sampler_slots.clear();
+    for (const auto* stage : pipeline->GetStages()) {
+        const auto& sharps = bind_res->stages[index++];
+        if (!stage) {
+            continue;
+        }
+        for (const auto& image : sharps.images) {
+            native_image_slots.push_back(XXH3_64bits(&image, sizeof(image)));
+        }
+        for (const auto& sampler : sharps.samplers) {
+            native_sampler_slots.push_back(XXH3_64bits(&sampler, sizeof(sampler)));
+        }
+        images = chain(sharps.images, images);
+        textures = chain(sharps.samplers, chain(sharps.images, textures));
+        buffers = chain(sharps.buffers, buffers);
+    }
+    native_sharp_hashes = {XXH3_64bits_withSeed(&buffers, sizeof(buffers), textures), textures,
+                           images};
 }
 
 bool Rasterizer::BindPlannedNativeDraw(u32 index) {
@@ -1103,8 +1149,12 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
         }
         plan = native_planner->Plan(*snapshot, seed);
     }
+    std::unique_ptr<ConstTable> constants;
+    if (deferred && const_ring && (const_precopy_mode == Diag::SwitchMode::On || Diag::AbArmOn())) {
+        constants = PrecopyConstants(*snapshot);
+    }
     auto execute = [this, list = std::move(snapshot), seed = std::move(seed),
-                    plan = std::move(plan), plan_enabled] {
+                    plan = std::move(plan), plan_enabled, constants = std::move(constants)] {
         if (!native_ir) {
             if (!NativeIr::ForkBackend::DeviceSupported(instance)) {
                 LOG_CRITICAL(Render_Vulkan, "native IR: device lacks the dynamic state it needs");
@@ -1113,16 +1163,134 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
             native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
         }
         native_draw_plan = plan.get();
+        const_table = constants.get();
         if (!native_ir->Execute(*list, seed, plan ? &plan->entries : nullptr, plan_enabled)) {
             native_plan_valid.store(false, std::memory_order_release);
         }
+        const_table = nullptr;
         native_draw_plan = nullptr;
+        if (const_ring) {
+            RetireConstants(constants.get());
+        }
     };
     // The list runs with the caches, in order with the draws queued before it.
     if (deferred) {
         DeferOp(std::move(execute), 0, 0);
     } else {
         execute();
+    }
+}
+
+std::unique_ptr<Rasterizer::ConstTable> Rasterizer::PrecopyConstants(
+    const NativeIr::ListSnapshot& list) {
+    const_scan.clear();
+    NativeIr::CollectConstantRanges(list, const_scan);
+    if (const_scan.empty()) {
+        return nullptr;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::ranges::sort(const_scan);
+    auto table = std::make_unique<ConstTable>();
+    auto& ranges = table->ranges;
+    ranges.reserve(const_scan.size());
+    for (const auto& [addr, size] : const_scan) {
+        const u64 end = addr + size;
+        if (!ranges.empty() && end <= ranges.back().end) {
+            continue; // contained in a range already taken
+        }
+        if (!Core::NativeRc2::RingBacked(addr, size) || PendingWriteOverlaps(addr, size)) {
+            continue;
+        }
+        if (!ranges.empty() && addr < ranges.back().end) {
+            ranges.back().end = end;
+        } else {
+            ranges.push_back({addr, end, 0});
+        }
+    }
+    if (ranges.empty()) {
+        return nullptr;
+    }
+
+    // Each range keeps its guest address modulo the binding alignment.
+    const u64 alignment = std::max<u64>(instance.StorageMinAlignment(), 16);
+    u64 total = 0;
+    for (auto& range : ranges) {
+        range.offset = Common::AlignUp(total, alignment) + (range.begin & (alignment - 1));
+        total = range.offset + (range.end - range.begin);
+    }
+    total = Common::AlignUp(total, alignment);
+
+    const u64 capacity = const_ring->SizeBytes();
+    u64 head = const_ring_head;
+    if (head % capacity + total > capacity) {
+        head += capacity - head % capacity;
+    }
+    // Never waits: without room the list binds its constants the usual way.
+    if (head + total - const_ring_tail.load(std::memory_order_acquire) > capacity) {
+        ranges.clear();
+        table->ring_full = true;
+        return table;
+    }
+    const u64 base = head % capacity;
+    for (auto& range : ranges) {
+        range.offset += base;
+        const u64 size = range.end - range.begin;
+        memory->CopySparseMemory(range.begin, const_ring->mapped_data.data() + range.offset, size);
+        table->bytes += size;
+    }
+    // Drains write-combining buffers before the list is handed to the thread that submits it.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const_ring_head = head + total;
+    table->ring_end = const_ring_head;
+    table->copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+    return table;
+}
+
+void Rasterizer::RetireConstants(const ConstTable* table) {
+    if (table) {
+        ++const_stats.lists;
+        const_stats.ranges += table->ranges.size();
+        const_stats.bytes += table->bytes;
+        const_stats.copy_ns += table->copy_ns;
+        const_stats.ring_full += table->ring_full;
+        // Every use of the block is recorded by now, so the current tick is its last one.
+        if (table->ring_end != 0) {
+            const_retire.emplace_back(scheduler.CurrentTick(), table->ring_end);
+        }
+    }
+    while (!const_retire.empty() && scheduler.IsFree(const_retire.front().first)) {
+        const_ring_tail.store(const_retire.front().second, std::memory_order_release);
+        const_retire.pop_front();
+    }
+}
+
+const Rasterizer::ConstRange* Rasterizer::FindConstRange(u64 addr, u64 size) const {
+    const auto& ranges = const_table->ranges;
+    auto it = std::ranges::upper_bound(ranges, addr, {}, &ConstRange::begin);
+    if (it == ranges.begin()) {
+        return nullptr;
+    }
+    --it;
+    return addr + size <= it->end ? &*it : nullptr;
+}
+
+void Rasterizer::NoteConstLookup(bool hit, u64 size) {
+    auto& s = const_stats;
+    if (hit) {
+        ++s.hits;
+        s.hit_bytes += size;
+    } else {
+        ++s.misses;
+        s.miss_bytes += size;
+    }
+    if (((s.hits + s.misses) & 0xFFFFF) == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Constant pre-copy: {} hits ({} MB), {} misses ({} MB); {} lists, {} ranges, "
+                 "{} MB copied in {} ms, {} lists without ring room",
+                 s.hits, s.hit_bytes >> 20, s.misses, s.miss_bytes >> 20, s.lists, s.ranges,
+                 s.bytes >> 20, s.copy_ns / 1000000, s.ring_full);
     }
 }
 
@@ -2221,6 +2389,9 @@ void Rasterizer::OnSubmit() {
         return;
     }
     const Diag::BindScope scope;
+    if (NativeIr::Rc2BindStatsEnabled() && native_ir) [[unlikely]] {
+        native_ir->EndFrame(DebugState.GetFrameNum());
+    }
     // nhlport (T1-03): sampler GC below destroys samplers immediately; queued packets may use them.
     scheduler.DrainCommandStream();
     if (std::this_thread::get_id() != bind_thread_id.load(std::memory_order_relaxed)) {
@@ -3117,7 +3288,30 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
                 }
                 steps.Lap(Diag::BufferStep::Sharp);
                 TraceLargeBind(vsharp.base_address, size, desc.is_written);
-                if (!desc.is_written && Core::NativeRc2::RingBacked(vsharp.base_address, size)) {
+                const ConstRange* copied = nullptr;
+                if (const_table && !desc.is_written) {
+                    copied = FindConstRange(vsharp.base_address, size);
+                }
+                u64 copied_offset = 0;
+                if (copied) {
+                    copied_offset = copied->offset + (vsharp.base_address - copied->begin);
+                    if (copied_offset % alignment % 4 != 0) {
+                        copied = nullptr;
+                    }
+                }
+                if (copied) {
+                    const u64 offset_aligned = Common::AlignDown(copied_offset, alignment);
+                    const u64 adjust = copied_offset - offset_aligned;
+                    push_data.AddOffset(binding.buffer, adjust);
+                    buffer_infos.emplace_back(const_ring->Handle(), offset_aligned, size + adjust);
+                    NoteConstLookup(true, size);
+                    steps.Lap(Diag::BufferStep::ObtainStream);
+                    Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+                } else if (!desc.is_written &&
+                           Core::NativeRc2::RingBacked(vsharp.base_address, size)) {
+                    if (const_table) {
+                        NoteConstLookup(false, size);
+                    }
                     // Stage 2: RC2 constants live in upload pages the CPU fills before the list
                     // runs and reuses only 3 frames later. Copy the bound range into the stream
                     // ring so the page is never tracked, protected or cached.

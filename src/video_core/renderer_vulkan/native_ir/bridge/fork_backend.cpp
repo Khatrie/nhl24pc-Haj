@@ -19,6 +19,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/bind_stats.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -526,9 +527,33 @@ u64 ForkBackend::ProcessTimeCounter() {
 
 // --- ForkPipelines ---------------------------------------------------------------------------
 
-ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} {}
+ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} {
+    if (Rc2BindStatsEnabled()) {
+        bind_stats = std::make_unique<BindStats>();
+    }
+}
 
 ForkPipelines::~ForkPipelines() = default;
+
+void ForkPipelines::NoteDraw(const DrawIdentity& identity) {
+    if (bind_stats) {
+        const auto& hashes = rasterizer.NativeSharpHashes();
+        bind_stats->Draw(identity, {hashes[0], hashes[1], hashes[2]}, rasterizer.NativeImageSlots(),
+                         rasterizer.NativeSamplerSlots());
+    }
+}
+
+void ForkPipelines::NotePipeline(u64 rc2_pipeline) {
+    if (bind_stats) {
+        bind_stats->Pipeline(rc2_pipeline);
+    }
+}
+
+void ForkPipelines::EndFrame(u32 flip) {
+    if (bind_stats) {
+        bind_stats->EndFrame(flip);
+    }
+}
 
 const GraphicsPipeline* LookupGraphics(Rasterizer& rasterizer, const GraphicsKey& key,
                                        const AmdGpu::Regs& regs) {

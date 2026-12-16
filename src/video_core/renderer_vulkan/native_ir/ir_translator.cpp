@@ -122,6 +122,41 @@ bool SnapshotList(u64 list_object, ListSnapshot& out) {
 
 namespace {
 
+void CollectFromRecords(const u8* rec, u32 depth, std::vector<std::pair<u64, u32>>& out) {
+    for (u64 n = 0; n < MaxRecordsPerNode; ++n) {
+        const u8 op = rec[0];
+        if (op == static_cast<u8>(Op::End)) {
+            return;
+        }
+        const u16 size = RecSize(rec);
+        if (op >= NumOps || size < 3) {
+            return; // the translator reports and drops the list
+        }
+        if (op == static_cast<u8>(Op::GraphicsLocalConstants) ||
+            op == static_cast<u8>(Op::ComputeLocalConstants)) {
+            const BindRangesRec b = DecodeBindRanges(rec);
+            const u32 count = std::min<u32>(b.count, size > 5 ? (size - 5u) / 8u : 0u);
+            for (u32 k = 0; k < count; ++k) {
+                const u64 range = Rd<u64>(b.values, 8 * k);
+                const u64 address = ConstantRangeAddress(range);
+                const u32 bytes = ConstantRangeBytes(range);
+                if (address != 0 && bytes != 0) {
+                    out.emplace_back(address, bytes);
+                }
+            }
+        } else if (op == static_cast<u8>(Op::CallCommandList) && depth < MaxCallDepth) {
+            for (u64 node = DecodeCallCommandListHead(rec); node != 0;
+                 node = RdGuest<u64>(node, ChunkView::OffNext)) {
+                const u64 records = RdGuest<u64>(node, ChunkView::OffBegin);
+                if (records) {
+                    CollectFromRecords(reinterpret_cast<const u8*>(records), depth + 1, out);
+                }
+            }
+        }
+        rec += size;
+    }
+}
+
 constexpr u64 EncoderDescriptorPages = 0x958;
 
 template <typename T>
@@ -162,6 +197,12 @@ u64 ResolveBindRange(u32 kind, u64 raw, u64 encoder) {
 
 } // Anonymous namespace
 
+void CollectConstantRanges(const ListSnapshot& snapshot, std::vector<std::pair<u64, u32>>& out) {
+    for (const u32 run : snapshot.runs) {
+        CollectFromRecords(snapshot.bytes.data() + run, 0, out);
+    }
+}
+
 void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
     u8* r = snapshot.bytes.data() + offset;
     const Op op = RecOp(r);
@@ -194,6 +235,10 @@ void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
         const u32 kind = (static_cast<u32>(op) - static_cast<u32>(Op::GraphicsLocalConstants)) % 3;
         const u32 count = std::min<u32>(r[3], size > 5 ? (size - 5u) / 8u : 0u);
         for (u32 k = 0; k < count; ++k) {
+            if (Rc2BindStatsEnabled()) {
+                snapshot.frozen_handles.push_back(
+                    {static_cast<u32>(offset), static_cast<SlotKind>(kind), Rd<u64>(r, 5 + 8 * k)});
+            }
             Wr<u64>(r, 5 + 8 * k, ResolveBindRange(kind, Rd<u64>(r, 5 + 8 * k), encoder));
         }
         r[0] = static_cast<u8>(static_cast<u32>(op) - kind);
@@ -207,9 +252,13 @@ void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
 void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
     InvalidateRecorded();
     called_records = 0;
+    note_draws = !planner && Rc2BindStatsEnabled();
+    current_snapshot = &snapshot;
+    ++identity.list_serial;
     for (const u32 run : snapshot.runs) {
         TranslateRecords(snapshot.bytes.data() + run);
     }
+    current_snapshot = nullptr;
     if (draw_plan &&
         (plan_cursor != draw_plan->draws.size() || called_records != draw_plan->called_records)) {
         InvalidatePlan();
@@ -477,6 +526,9 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
         }
         rc2_pipeline = p;
         native_regs.SetPipeline(p);
+        if (note_draws) [[unlikely]] {
+            be.bindings->NotePipeline(p);
+        }
         return;
     }
     case Op::GraphicsLocalConstants:
@@ -933,6 +985,45 @@ void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
     });
     be.target->EndDraw();
     ++stats.draws;
+    if (note_draws) [[unlikely]] {
+        NoteDrawIdentity();
+    }
+}
+
+void IrTranslator::NoteDrawIdentity() {
+    identity.pipeline = rc2_pipeline;
+    identity.pass_serial = pass.serial;
+    identity.color_count = pass.desc.color_count;
+    for (u32 i = 0; i < identity.color.size(); ++i) {
+        identity.color[i] = i < pass.desc.color_count && pass.color_valid[i]
+                                ? pass.color[i].format
+                                : vk::Format::eUndefined;
+    }
+    identity.depth = pass.depth_valid ? pass.depth.format : vk::Format::eUndefined;
+    identity.width = pass.desc.width;
+    identity.height = pass.desc.height;
+    be.bindings->NoteDraw(identity);
+}
+
+/// The handle FreezeRecord replaced in value `index` of the record, null when it replaced none.
+const ListSnapshot::FrozenHandle* IrTranslator::FindFrozenHandle(const u8* rec, u32 index) const {
+    if (!current_snapshot || current_snapshot->frozen_handles.empty()) {
+        return nullptr;
+    }
+    const auto& bytes = current_snapshot->bytes;
+    const auto at = reinterpret_cast<uintptr_t>(rec);
+    const auto begin = reinterpret_cast<uintptr_t>(bytes.data());
+    if (at < begin || at >= begin + bytes.size()) {
+        return nullptr; // a called list, never frozen
+    }
+    const u32 offset = static_cast<u32>(at - begin);
+    const auto& handles = current_snapshot->frozen_handles;
+    const auto it =
+        std::ranges::lower_bound(handles, offset, {}, &ListSnapshot::FrozenHandle::record);
+    if (handles.end() - it <= static_cast<std::ptrdiff_t>(index) || it[index].record != offset) {
+        return nullptr;
+    }
+    return &it[index];
 }
 
 template <typename Cmd>
@@ -1020,9 +1111,9 @@ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
         }
         BindRange r{.op = static_cast<u8>(op), .raw = Rd<u64>(b.values, 8 * k)};
         switch (kind) {
-        case 0: // LocalConstants: address bits 4-47, size in dwords bits 48-63 (STAGE3 2, 3A)
-            r.address = r.raw & 0xfffffffffff0ull;
-            r.size = static_cast<u32>(r.raw >> 46) & ~3u;
+        case 0: // LocalConstants (STAGE3 2, 3A)
+            r.address = ConstantRangeAddress(r.raw);
+            r.size = ConstantRangeBytes(r.raw);
             break;
         case 1: { // LocalTables: heap bit 0, page bits 13-24, offset per heap
             const u32 heap = static_cast<u32>(r.raw & 1);
@@ -1041,6 +1132,13 @@ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
             break;
         }
         dst[i] = r;
+        if (note_draws && !compute) [[unlikely]] {
+            const auto* frozen = kind == 0 ? FindFrozenHandle(rec, k) : nullptr;
+            identity.kinds[i] = frozen ? frozen->kind : static_cast<SlotKind>(kind);
+            identity.values[i] = frozen ? frozen->raw : r.raw;
+            // A frozen record's value is the table address the handle resolved to.
+            identity.addresses[i] = frozen ? r.raw : r.address;
+        }
     }
     if (compute) {
         // Kept so a compute path can start from them; nothing consumes them yet.
