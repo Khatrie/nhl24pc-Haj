@@ -2379,3 +2379,213 @@ These go beyond, or differ from, what OpenCode stated:
    game relies on other contents, the clear value changes, not the rule.
 10. **Block sizes (64/128 MiB) and the half-block cutoff for dedicated** are starting values, not
     measured.
+
+## 2026-12-16 4:20 AM ET: Q25 (when the native IR planner can skip bind-queue drains), Q26 (TextureStreamingPool object)
+
+C = read in eboot 1.00 or Engine.Render.Core2.PlatformPs4.prx (RC2), addresses checked twice.
+I = inferred. Eboot addresses are eboot-relative, RC2 addresses are PRX-relative. The planner code
+is not pushed, so the planner side is taken from your Q25 text.
+
+### Q25 short answer
+
+No queued write in your list can change the structures the SRT walk reads, with one exception
+class you must still guard: a GPU or DMA write whose destination is an RC2 upload page, a
+descriptor heap page or shader code. I found no path in the game that targets those, so the
+planner can drain only when a queued write overlaps those registered ranges. Everything else the
+queue writes is draw input data, which needs ordering at execution time, not a re-plan.
+
+How sure: high for CE (code shows it cannot happen), high for the RC2 writers (each one's
+destination is read in code), medium-high overall, because "no game path targets an upload or
+heap page" is a search result, not a proof. Keep the range check as the guard, not a blanket
+skip.
+
+#### Writer by writer
+
+1. **CE DumpConstRam / WriteConstRam: cannot happen in NHL 24 (C).** No constant command buffer
+   is ever submitted, so CE packets never run:
+   - eboot 0x74db720 (SubmitCommandBuffers wrapper): `xor ecx,ecx; xor r8d,r8d; jmp 0x8d91b50`,
+     so ccbGpuAddrs and ccbSizes are NULL. It is the only caller of the import.
+   - eboot 0x74db730 (SubmitAndFlip wrapper): `xor ecx,ecx; xor r8d,r8d` before
+     `call 0x8d91d50`. Only caller of that import.
+   - eboot has no direct calls to SubmitCommandBuffersForWorkload (0x8d91c30) or
+     SubmitAndFlipCommandBuffersForWorkload (0x8d91d30).
+   - RC2 0x59880 (submit): `xor ecx,ecx; xor r8d,r8d; jmp 0xd58` (ccb NULL).
+   - RC2 0x59890 (present, ForWorkload form): `xor r8d,r8d; xor r9d,r9d` before `call 0xf38`,
+     which are the ccb arguments of the ForWorkload signature (C).
+   - An immediate scan of the RC2 code found no CE packet headers (LOAD/WRITE/DUMP_CONST_RAM, opcodes 0x80/0x81/0x83)
+     (C). Suggestion: drop CE from the writer list and keep a counter or assert in
+     liverpool.cpp's DumpConstRam case (src/video_core/amdgpu/liverpool.cpp:315) so a surprise
+     shows up in logs.
+
+2. **RC2 GPU writers and their destinations (C, from the RC2 command handlers):**
+   - CopyResource / CopySubresource / UpdateSubresource: compute copies into the destination
+     resource's own memory.
+   - ClearUav: compute fill into the buffer at [res+0x108].
+   - ClearCounter: DMA_DATA of 4 bytes to [res+0xf8]+[res+0xc] (the counter, not a descriptor).
+   - UAV counters: DMA from the shadow heap at encoder+0xaa8 into GDS. That reads descriptor
+     memory and writes GDS; it never writes a heap page.
+   - Queries: ZPASS / EOP timestamp into the query heap ([heap+0x40]); ResolveQueryHeap is a
+     compute copy into the destination buffer.
+   - Fence: EOP write to [fence+0x58].
+   None of these destinations is an upload page, a descriptor heap page or shader code, as long
+   as the destination resource is a game resource, which is the only kind these commands take.
+
+3. **Query results cannot change an encoded list (C from the op list, I for the conclusion).**
+   The IR op list (ops 0-54) has no predication op, so a query result can only be read later as
+   data (by the CPU or as a buffer a shader reads). It never decides whether or how an already
+   planned draw runs.
+
+4. **Descriptors and constant tables are CPU-written (C).**
+   - Descriptor tables (op 36) point into heap pages (heap 0 = 32-byte T#, heap 1 = 16-byte S#,
+     page array at encoder+0x958). The CPU fills them from the view chunk chain
+     (shaderVisibleBindings copy). No GPU or DMA command writes a heap page.
+   - Local constants (op 35) point into upload pages ("Rc2::UploadBufferPage", heap kind 1),
+     filled by the CPU at encode time.
+   - Resource objects (T# at res+0xf8, texture GPU address at res+0x120, buffer address at
+     res+0x108) live in CPU heap memory. They are never a GPU target.
+   So the answer to "does the game ever DMA or GPU-write descriptors or constant tables that a
+   later draw in the same frame reads through user data" is no for RC2 (C) and no as far as I
+   found for the G4GPU path (I, see assumption 3).
+
+5. **The one CPU path that rewrites descriptor words mid-frame: texture move (C).** RC2 resource
+   vtable slot 21 (texture: 0x3e920; buffer: 0x44ae0) relocates a resource: new address =
+   offset + [heap+0x58], then it rewrites res+0x120, the T# at res+0xf8 (via 0x58ee0) and every
+   view's descriptor words, and it does not call the Stage 2 observer. The eboot calls it from
+   Rc2Ps4Texture vtable slot 14 (0x5c1d5a0, see Q26). This is a CPU write, so it is not in your
+   queue, but it changes T# words the planner may already have resolved for a list that is
+   encoded and not yet run. If the planner caches resolved descriptors across lists, hook slot
+   21 and invalidate the resource's range there (I).
+
+6. **What the queue does write that a draw reads: data only.** Readback destinations, DMA copy
+   and fill targets, query buffers and, outside RC2, the SVB written by
+   hairUpdateHairAttachmentsGPU and the G4 indirect argument buffers (DrawIndexIndirect,
+   DrawIndirectCountMulti). These change what a draw reads, not which descriptors or shaders it
+   uses. They need the GPU-side order kept (the write lands before the draw executes), which your
+   bind thread already gives by recording in order. They do not need a plan-time drain, unless
+   the planner reads indirect argument contents at plan time (assumption 4).
+
+#### Recommended rule
+
+Drain before planning a list only when an outstanding queued write overlaps one of these
+registered range sets:
+- RC2 upload pages (register at page create, unregister at release),
+- descriptor heap pages (the encoder+0x958 page array),
+- shader code ranges (the ranges you already hash for the pipeline key).
+Everything else plans without a drain. With the CE writer gone and no game path targeting those
+ranges, I expect the ~16 drains per frame to drop to about 0 (I, not measured). Count the overlap
+hits per frame so a non-zero number is visible.
+
+### Q26 short answer
+
+There is no single "TextureStreamingPool" range. 0x704b920 registers a pool by name with the
+texture streaming manager, and the pool's memory is either a set of separately allocated pages
+(sweepable pool) or one contiguous block (contiguous pool), picked from settings at run time. The
+recipe below finds the instance, the base and size of the contiguous block, or the page list.
+The per-texture completion point is not pinned to a call site yet: I found the two Rc2Ps4Texture
+methods a finished stream must go through (swap-in and relocate), but not the streamer line that
+calls them.
+
+How sure: high (C) for the instance path, the backing choice and the offsets. Low-medium for the
+completion point; it is inference from what the texture methods do (I, about 60%).
+
+#### Finding the instance at run time (C)
+
+1. `mgr = *(u64*)(eboot + 0xbbdaed8)`: the texture streaming manager. 0x704b920 loads it at
+   0x704b94d, 0x704b9b2 and 0x704ba84.
+2. `settings = *(u64*)(mgr + 0xfcf68)`: TextureStreamingSettings. Fields read in code:
+   +0x48 PoolSize in KiB (0x5a2f0cb, `shl 0xa`), +0x2c PoolHeadroomSize (0x704bb28), +0x7c
+   DefragJobCount (0x5a2f1d1), +0xa8 PoolMaxAllocCount (0x704bb0f), +0xb0 UseSweepablePool
+   (0x5a2f64c), +0xb2 SweepableUseVirtualPool (0x5a2f76a).
+3. Pool entries: a vector [mgr+0xfcf78, mgr+0xfcf80) of 0x50-byte entries, sorted by the u32
+   key at entry+0 (lookup 0x5a32930 returns entry+8). The texture pool's key is the u32 at
+   eboot+0xb932668 (0x704bb22).
+   - entry+0x08 = pool object (0x10a08 bytes)
+   - entry+0x10 = pool size in bytes (default PoolSize << 10)
+   - entry+0x20 = headroom in bytes
+4. The pool object picks one backing (0x5a2f070):
+   - **Sweepable** (UseSweepablePool set and the platform check passes): object at
+     pool+0x10870 (ctor 0x5bf3bc0, stored at 0x5a2fa12). If SweepableUseVirtualPool is set, a
+     virtual pool object at pool+0x10878 (ctor 0x5bf76f0, stored at 0x5a2f7ff).
+   - **Contiguous**: object at pool+0x10888 (ctor 0x5c2b9e0, stored at 0x5a2f954).
+   At most one of +0x10870 and +0x10888 is set after setup (I did not prove one always is). Read
+   both.
+
+#### Contiguous pool: base and size (C)
+
+From 0x5c2b9e0: obj+0x08 backing kind, obj+0x10 size in bytes (aligned), obj+0x18 alignment,
+**obj+0x48 base GPU address** (0x5c2beaf; from the arena allocator 0xde2f80 for kind 0, or the
+allocator's vf+0x18 for kind 1, whose 24-byte result is also kept at obj+0x30). So the range is
+`[*(obj+0x48), *(obj+0x48) + *(obj+0x10))`.
+
+#### Sweepable pool: the page list (C)
+
+From 0x5bf3eb0 and 0x5bf45d0: obj+0x08 page allocator, obj+0x10 virtual pool (or null), obj+0x18
+u32 page size, obj+0x1c page alignment. Pages are an array [obj+0xb8, obj+0xc0) of 0x48-byte
+entries; each page's GPU address is at entry+0x20 (written at 0x5bf465d, cleared at 0x5bf4784 on
+release), size = the page size. Pages are allocated with the name "SweepablePage" (virtual pool
+vf+0x38, or allocator vf+0x10) and released with allocator vf+0x18. Pages come and go during a
+match, so for this backing hook 0x5bf45d0 (page allocate: rdi = sweepable object, rsi = page
+entry, address at [rsi+0x20] after return) and the release path in the same object rather than
+reading the array once.
+
+Which backing PS4 uses comes from data, not code. Read [settings+0xb0] and [settings+0xb2] once
+after level load to know (assumption 7).
+
+#### Completion point (I)
+
+What the code shows (C):
+- **Rc2Ps4Texture vtable** at eboot 0xa4b11e8. Slot 39 (0x5c1e150) creates the RC2 texture on a
+  placed allocation and stores the RC2 resource at texture+0x1c0.
+- **Slot 12 (0x5c1d440) = swap-in.** rdi = live texture, rsi = temporary texture. It releases the
+  live texture's RC2 resource (slot 29, 0x5c1d720), takes rsi's RC2 resource (rsi+0x1c0), its
+  GPU address (+0x110) and its descriptor fields (+0x118..+0x1b8), and clears the source.
+  After it returns, the live texture's resource is [rdi+0x1c0].
+- **Slot 14 (0x5c1d5a0) = relocate.** rdi = texture, rsi = new GPU address. It calls RC2 move
+  (resource slot 21) with heap NULL and offset = rsi, then stores the address at texture+0x110.
+  This is the path a defrag move takes (sweepableFinishCopiesGpu 0x5bf6880 and
+  AsyncTexturePool:finalizeDefrag 0x5a49780 do the GPU copies around it).
+
+What I infer: a mip upgrade builds a temporary texture with more mips in new pool memory, fills
+it (IO plus GPU copies of the mips already resident) and then swaps it into the live texture with
+slot 12. If that holds, the texture's contents are final when slot 12 returns, and the upload
+point is: hook 0x5c1d440, after return, upload the RC2 resource at [rdi+0x1c0] once. For
+relocates, hook 0x5c1d5a0 (or RC2 0x3e920 you already know) and treat it as a move of contents
+already uploaded, not a new upload. I did not find the streamer's call site of slot 12 (the
+vtable call is indirect; the +0x60 calls I checked in the streaming code belong to the texture
+atlas updater 0x5a11210 and a defrag listener in 0x5a50440). A run-time check settles it: log
+calls to 0x5c1d440 and 0x5c1d5a0 during a match with the return address. If the 2,000+ draw
+scenes show steady slot 12 calls from one caller, that caller is the completion point.
+
+The RC2 texture create (slot 39 / Stage 2 onCreate) is **not** a safe upload point for streamed
+textures under this reading: the data arrives after the create (I).
+
+### Assumptions to check
+
+1. **No other submit path.** CE is ruled out from the submit wrappers and their callers. That
+   assumes no code calls the Gnm submit imports through a function pointer. The fork can confirm
+   in one line: count DumpConstRam/WriteConstRam packets in a match (expect 0).
+2. **Upload pages and heap pages are never a copy or clear destination.** Copy, clear and
+   resolve commands take game resources as destinations, and I found no code that wraps an
+   upload page or heap page as a game resource. This is a search result, not a proof, which is
+   why the rule keeps the overlap check.
+3. **G4GPU temporary buffers.** The G4GPU path builds descriptors in its own temp memory on
+   upload pages (open question from STAGE2). I assumed the CPU writes those, as with RC2. If a
+   G4 compute job writes a descriptor table there, the overlap check catches it, but please
+   say if your logs show a G4 GPU write into an upload page.
+4. **The planner does not read indirect argument buffers.** Your Q25 lists the read set as
+   upload pages, heap pages, resource objects and shader headers. If the planner also predicts
+   draw counts or vertex ranges from indirect arguments, those are GPU-written (G4 indirect
+   draws) and need a drain or a deferred plan for those draws only.
+5. **Texture move happens between encode and execute.** I assumed the planner may keep resolved
+   descriptors from the time a list is planned until it binds. If it re-reads the resource at
+   bind time, item 5 above needs nothing.
+6. **Drain count.** "About 0 drains a frame" is my estimate from the writer list. Not measured.
+7. **Which streaming backing is active.** UseSweepablePool and SweepableUseVirtualPool come from
+   settings data. I did not read their values; check [settings+0xb0] and [+0xb2] at run time.
+8. **Completion point.** Slot 12 as the moment a streamed texture is complete is inferred from
+   what the method does, about 60% confident. The call-site log above confirms or rejects it.
+   This differs from the "per texture/mip completion point" you asked for: if the streamer
+   writes new mips into the live texture in place (no swap), slot 12 is not it, and the answer
+   would be the IO completion callback instead, which I did not find.
+9. **Your Stage 2 observer misses moves.** RC2 move does not call onCreate or onDestroy, so any
+   range bookkeeping keyed on the observer goes stale after a defrag unless slot 21 is hooked.
