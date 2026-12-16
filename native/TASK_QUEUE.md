@@ -21,9 +21,16 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
 
 ## A. Opening hitches: native image memory (image memory plan in the findings file, sections 4.1-4.6)
 
-1. ○ Pools by class with explicit block sizes, picked per image's memoryTypeBits, grow-ahead on a
+1. ◐ Pools by class with explicit block sizes, picked per image's memoryTypeBits, grow-ahead on a
    background thread, WITHIN_BUDGET fallback to the next memory type (plan 4.1).
-2. ○ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
+   Built with A2/A3 behind `NHLPORT_IMAGE_POOLS` (off by default): one-block pools (VMA locks a
+   pool while it grows), 128 MiB attachment / 64 MiB block-compressed classes, one spare block per
+   class and memory type, zeroed on first GetBarriers via the upload command buffer. ABBA
+   (exe-pools1 4E19694EBD4B, BUF at ARI, 2 legs each): first 20 s 58.83 vs 57.50 FPS, p99 22.8 vs
+   29.0; 2000+ draws 57.47 vs 57.48; allocations over 4 ms 0 vs 3-8; visuals clean (anthem,
+   faceoffs, replay). Open before default: grow-ahead falls behind in bursts (243 / 661 images
+   without room in a match) and 500-800 MiB of block slack (1.2 GiB blocks, 450 MiB used in menus).
+2. ◐ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
    SetBackingSamples backings and skipped mips too (plan 4.2). Before building, the cheap check:
    one match with the pool build zero-filled, one with the current build NaN-filled (plan 5.1).
    Note: plain VMA suballocation without a pool did not go black in 4 matches (2026-12-16).
@@ -47,7 +54,11 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    slower overall while it drained before every list with any queued write (drain sites: InlineData
    94%, CopyBuffer 5%). Now it drains only when a queued write overlaps an RC2 upload page, or a
    16 KiB window at a descriptor table the planner reads (Q25 rule); counters log list and table
-   drains. Next: same-arena ABBA plan on/off. Drop CE from the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
+   drains. ABBA plan3 (EFB323B2F1C2, BUF at ARI): 0 list and 0 table drains in 140k lists, yet
+   plan on 37.85 vs 57.25 FPS in 2000+ frames, first 20 s 41.48 vs 57.67. The command thread goes
+   3 -> 16-17.6 ms per heavy frame while bind stays 15.7-18.1 ms: the work is duplicated, not moved.
+   Next: bind-thread profile with plan on to find what the bind side still redoes. Drop CE from
+   the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
    resource slot 21 (texture 0x3e920, buffer 0x44ae0) if resolved descriptors are kept across lists.
 2. ○ Profile the per-draw slow path into user-data walk, flatbuf build and guest buffer resolve on
    2000+ draw frames; cache only the part that dominates (Q19 part 6 order: per-frame guest

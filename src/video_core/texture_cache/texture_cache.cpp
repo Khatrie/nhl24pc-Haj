@@ -3416,6 +3416,8 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 void TextureCache::GarbageCollectImages() {
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
+        // Heap usage counts whole image pool blocks, including their free space.
+        total_used_memory -= std::min(total_used_memory, UniqueImage::PoolFreeBytes());
     }
     if (total_used_memory < trigger_gc_memory) {
         return;

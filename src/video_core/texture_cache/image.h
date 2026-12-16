@@ -50,7 +50,8 @@ struct UniqueImage {
         : device{other.device}, allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
           image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)},
-          size_bytes{std::exchange(other.size_bytes, 0)} {}
+          size_bytes{std::exchange(other.size_bytes, 0)},
+          pooled{std::exchange(other.pooled, false)} {}
     UniqueImage& operator=(UniqueImage&& other) {
         device = other.device;
         image = std::exchange(other.image, VK_NULL_HANDLE);
@@ -58,10 +59,13 @@ struct UniqueImage {
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image_ci = std::move(other.image_ci);
         size_bytes = std::exchange(other.size_bytes, 0);
+        pooled = std::exchange(other.pooled, false);
         return *this;
     }
 
-    void Create(const vk::ImageCreateInfo& image_ci);
+    /// With allow_pool the image may be placed in a shared block (NHLPORT_IMAGE_POOLS) and then
+    /// has undefined contents until the owner initializes it, see pooled.
+    void Create(const vk::ImageCreateInfo& image_ci, bool allow_pool = false);
 
     void Destroy();
 
@@ -71,6 +75,15 @@ struct UniqueImage {
 
     /// Destroys kept images that waited too long, or all of them.
     static void TrimRecycled(std::chrono::milliseconds max_age = {});
+
+    /// Bytes of the pool blocks that no image occupies.
+    static u64 PoolFreeBytes();
+
+    /// Stops the pool thread and destroys the pools, before the allocator goes away.
+    static void DestroyPools();
+
+    /// Block size of the pool class for block-compressed images; half of it is the largest one.
+    static constexpr u64 TexturePoolBlockSize = 64ULL << 20;
 
     operator vk::Image() const {
         return image;
@@ -87,6 +100,7 @@ public:
     vk::Image image{};
     vk::ImageCreateInfo image_ci{};
     vk::DeviceSize size_bytes{};
+    bool pooled{};
 };
 
 struct Image : public Common::LRUNode<> {
@@ -160,6 +174,7 @@ public:
         SmallVector<ImageViewInfo, 2> image_view_infos;
         SmallVector<ImageViewId, 2> image_view_ids;
         u32 num_samples;
+        bool needs_init{}; ///< pooled memory, not written yet
     };
     SmallVector<BackingImage, 2> backing_images;
     BackingImage* backing{};

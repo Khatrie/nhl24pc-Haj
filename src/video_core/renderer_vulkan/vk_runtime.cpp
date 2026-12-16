@@ -97,6 +97,25 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format
            width_in_blocks * block_size;
 }
 
+static bool CoversWholeImage(const vk::ImageCreateInfo& image_ci,
+                             std::span<const vk::BufferImageCopy> copies) {
+    for (u32 mip = 0; mip < image_ci.mipLevels; ++mip) {
+        const vk::Extent3D extent{std::max(image_ci.extent.width >> mip, 1u),
+                                  std::max(image_ci.extent.height >> mip, 1u),
+                                  std::max(image_ci.extent.depth >> mip, 1u)};
+        const bool covered = std::ranges::any_of(copies, [&](const vk::BufferImageCopy& copy) {
+            return copy.imageSubresource.mipLevel == mip &&
+                   copy.imageSubresource.baseArrayLayer == 0 &&
+                   copy.imageSubresource.layerCount == image_ci.arrayLayers &&
+                   copy.imageOffset == vk::Offset3D{} && copy.imageExtent == extent;
+        });
+        if (!covered) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_} {
     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
@@ -217,6 +236,12 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies) {
     SetBackingSamples(dst, dst->info.num_samples, false);
     scheduler.EndRendering();
+
+    // The copy defines every texel, depth uploads leave stencil out.
+    if (dst->backing->needs_init && !dst->info.props.is_depth &&
+        CoversWholeImage(dst->backing->image.image_ci, upload_copies)) {
+        dst->backing->needs_init = false;
+    }
 
     bool needs_flush =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
@@ -706,7 +731,8 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         new_backing = &backing_images.emplace_back();
         new_backing->num_samples = num_samples;
         new_backing->image = VideoCore::UniqueImage{instance.GetDevice(), instance.GetAllocator()};
-        new_backing->image.Create(new_image_ci);
+        new_backing->image.Create(new_image_ci, true);
+        new_backing->needs_init = new_backing->image.pooled;
 
         Vulkan::SetObjectName(instance.GetDevice(), new_backing->image.image,
                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
@@ -756,6 +782,9 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
             info.size.width, info.size.height, new_backing->num_samples, info.pixel_format,
             backing->num_samples > 1, backing->image, new_backing->image);
 
+        // The blit wrote the whole backing.
+        new_backing->needs_init = false;
+
         // Update current layout in tracker to new backings layout
         new_backing->state.layout = dst_layout;
         new_backing->state.access_mask = dst_access;
@@ -763,6 +792,93 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     }
 
     backing = new_backing;
+}
+
+void Runtime::InitBacking(VideoCore::Image* image) {
+    auto& backing = *image->backing;
+    backing.needs_init = false;
+    const auto& image_ci = backing.image.image_ci;
+    const vk::Image handle = backing.image;
+
+    // The recorder records into buffers of the same command pool.
+    scheduler.DrainCommandStream();
+    const auto cmdbuf = scheduler.UploadCommandBuffer();
+
+    const bool is_depth = static_cast<bool>(image->aspect_mask & vk::ImageAspectFlagBits::eDepth);
+    const vk::ImageSubresourceRange range = {
+        .aspectMask = image->aspect_mask,
+        .baseMipLevel = 0,
+        .levelCount = VK_REMAINING_MIP_LEVELS,
+        .baseArrayLayer = 0,
+        .layerCount = VK_REMAINING_ARRAY_LAYERS,
+    };
+    constexpr auto stages = vk::PipelineStageFlagBits2::eClear | vk::PipelineStageFlagBits2::eCopy;
+    const vk::ImageMemoryBarrier2 barrier = {
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = stages,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = handle,
+        .subresourceRange = range,
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier,
+    });
+
+    if (is_depth) {
+        cmdbuf.clearDepthStencilImage(handle, vk::ImageLayout::eTransferDstOptimal,
+                                      vk::ClearDepthStencilValue{}, range);
+    } else if (vk::blockExtent(image_ci.format)[0] == 1) {
+        cmdbuf.clearColorImage(handle, vk::ImageLayout::eTransferDstOptimal, vk::ClearColorValue{},
+                               range);
+    } else {
+        // Compressed formats cannot be cleared. A pooled one is at most half a block, so is
+        // any of its mips.
+        constexpr u64 ZeroSize = VideoCore::UniqueImage::TexturePoolBlockSize / 2;
+        if (!zero_buffer) {
+            zero_buffer = std::make_unique<VideoCore::Buffer>(
+                instance, 0, ZeroSize, VideoCore::MemoryType::DeviceLocal, "Image zero buffer");
+            cmdbuf.fillBuffer(zero_buffer->Handle(), 0, ZeroSize, 0);
+            const vk::MemoryBarrier2 filled = {
+                .srcStageMask = vk::PipelineStageFlagBits2::eClear,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+            };
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .memoryBarrierCount = 1,
+                .pMemoryBarriers = &filled,
+            });
+        }
+        boost::container::small_vector<vk::BufferImageCopy, 16> copies;
+        for (u32 mip = 0; mip < image_ci.mipLevels; ++mip) {
+            copies.push_back({
+                .imageSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = image_ci.arrayLayers,
+                },
+                .imageExtent = {std::max(image_ci.extent.width >> mip, 1u),
+                                std::max(image_ci.extent.height >> mip, 1u),
+                                std::max(image_ci.extent.depth >> mip, 1u)},
+            });
+        }
+        cmdbuf.copyBufferToImage(zero_buffer->Handle(), handle,
+                                 vk::ImageLayout::eTransferDstOptimal, copies);
+    }
+
+    // The first use transitions from here, which also orders it after the zeroing.
+    backing.state = {
+        .pl_stage = stages,
+        .access_mask = vk::AccessFlagBits2::eTransferWrite,
+        .layout = vk::ImageLayout::eTransferDstOptimal,
+    };
 }
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
