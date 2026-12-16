@@ -2136,3 +2136,246 @@ C = read in OpenCode's notes, patch or the code, I = inferred.
 - Where the R refresh copy is recorded, and the Interpolate thread group size.
 - The run times of base1 and tracked1, so I can't tell which machine state they had.
 - The count: the commit message says 6 flashes, but the table adds up to 5 (1 + 1 + 2 + 1).
+
+
+## 2026-12-16 2:45 AM ET: Image memory plan (why the VMA image pool never loaded a match, and the native allocation path)
+
+C = read in the fork source on this branch (941892eb), in VMA at the pinned submodule
+(f378e7b3), or in eboot 1.00. I = inferred. Eboot addresses are eboot-relative.
+
+**Short answer.** The pool code was never pushed, so this works from the symptom and the code it
+went through. The most likely cause is that pooled memory is not zeroed and the renderer reads
+images before anything writes them. Today every new image gets its own driver allocation, and
+Windows hands that memory out zeroed. So images the emulator never initialises happen to start
+black, with depth 0 (far plane for reversed Z). Several paths depend on that: MSAA images, the
+stencil aspect, fast clears whose metadata entry was missed, and new sample-count backings.
+Suballocated memory holds the bytes of whatever image used it last. Read through another format,
+those bytes give NaN or Inf. Exposure and TAA/DLAA history carry a NaN from frame to frame, so
+the whole frame stays black while the game runs. That is "black screen, game responsive, no
+Vulkan error" (I). The plan is a native allocation path with four parts:
+
+1. Explicit-size VMA pools by image class, picked per image, never one pool for all.
+2. A rule that every pooled image starts in a defined state.
+3. GC that counts the pools' free space as free.
+4. Streamed and transient textures taken out of page protection, driven by the game's own
+   pools.
+
+### 1. What OpenCode reported (from NATIVE_DRAW_PATH_PLAN.md)
+
+- 91ec1cd6: "VMA image pool (4 x 256 MiB device-local blocks made at the first image): the match
+  never loaded (black screen, game responsive, no Vulkan error; pool-abba-p1)". No pool code is
+  in any branch: `git log --all -S vmaCreatePool` finds nothing (C).
+- c193130e and fa63d063 put the slow frames in the first 20 s after the faceoff. In that window a
+  frame refreshes 3.5 MB of images, creates 1.8 new images and takes 448 page faults. VMA dedicated
+  allocations take 248 of 9,242 bind-thread samples in slow seconds. The next target is "image
+  creation without a dedicated vkAllocateMemory per image".
+- CODEX_HANDOFF_LOG: all 48 sampled slow allocations were dedicated, in memory type 1, with
+  repeated 1920x1080 chain sizes at 20-31 ms each.
+
+### 2. Why every new image is a dedicated allocation today (C)
+
+- `UniqueImage::Create` (image.cpp:185) calls `vmaCreateImage` with
+  `VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE`, `WITHIN_BUDGET` and no pool (image.cpp:214-221).
+- With Vulkan 1.3 (`TargetVulkanApiVersion`), VMA asks the driver for
+  `prefersDedicatedAllocation` and follows it. In `AllocateMemoryOfType`, a dedicated allocation is
+  possible only if `pool == VK_NULL_HANDLE || !blockVector.HasExplicitBlockSize()`
+  (vk_mem_alloc.h:13545). So only a custom pool **with an explicit block size** stops VMA from
+  making dedicated allocations.
+- `ImageUsageFlags` (image.cpp:27) gives every non-block image ColorAttachment + Storage (+
+  FeedbackLoop), and every depth image DepthStencilAttachment. NVIDIA reports "prefers dedicated"
+  for attachment images (I, from the "all 48 dedicated" sample), so nearly every uncompressed
+  texture is created like a render target and gets its own vkAllocateMemory.
+
+### 3. Likely causes of the failed pool, most likely first
+
+**H1. Images read before they are written; pooled memory is not zeroed (I, strong).**
+These paths leave a new image's contents as whatever the memory held (C):
+- `RefreshImage` returns at once for `num_samples > 1` (texture_cache.cpp:3106). MSAA images are
+  never uploaded.
+- The upload drops the stencil aspect (`aspect_mask & ~eStencil`, texture_cache.cpp:3169), so a
+  new depth-stencil image's stencil is never written.
+- Fast clears are replayed only when the CMASK/HTILE entry is known (`IsMetaCleared`,
+  vk_rasterizer.cpp:3371 and 3422; `EliminateFastClear` returns early otherwise, :1155). The
+  NHLPORT_META_ERASE comment (texture_cache.cpp:3569) shows these entries have been wrong before.
+  A missed clear on a freshly allocated target is invisible today because zeroed memory already
+  equals a clear to 0.
+- `SetBackingSamples` makes a new backing and transitions it from UNDEFINED. With
+  `copy_backing = false` (vk_runtime.cpp:218, 289, 384, 533), only the copied region is written.
+
+With a dedicated allocation each of these starts as zero. With a 256 MiB block whose ranges are
+handed back and reused, they start as the previous image's texels. Packed RGBA8 0xFFFFFFFF read as
+R32F is a NaN, for example. Frostbite's eye-adaptation value and the AA history read their
+previous value, so one NaN never washes out (I). The match is the first time memory freed by the
+frontend is handed to new targets, which fits "the match never loaded" (I). Validation layers do
+not report reads of undefined contents, so "no Vulkan error" fits too.
+Against it: the 128 MB recycle list (image.cpp:120-183) already reuses stale images. Those
+matches need identical create info, though, mostly the per-frame depth/colour alias targets that
+the game rewrites in full. The pool hands memory across formats and uses.
+**Test:** with the pool build, zero every pooled allocation at creation (vkCmdClear* to 0 before
+first use). If the match loads, H1 is confirmed. The reverse test also works: fill dedicated
+images with a NaN pattern on the current build and see the same black screen.
+
+**H2. GC counted the empty pool blocks as used memory (C for the code, I for the effect).**
+`GarbageCollectImages` (texture_cache.cpp:3414) reads the driver's `heapUsage`, which counts whole
+VMA blocks. On a card with ~7.3 GB budget, the thresholds work out to: trigger 0 (always on),
+pressure ~2.6 GB, critical ~5.1 GB (texture_cache.cpp:83-106, `GetTotalMemoryBudget` minus 1/8;
+the budget figure is I). 1 GiB of empty blocks at the first image moves every frame closer to
+critical. At critical the GC trims recycled images older than 250 ms, expires parked aliases and frees 40 images
+a tick, and pressured frees of GPU-modified linear images download synchronously
+(`DownloadImageMemory(..., true)` → `scheduler.Finish()`). That gives churn and stalls. On its
+own it explains a slow load better than a black one.
+**Test:** log `total_used_memory` and the GC mode per second in the pool build's opening.
+
+**H3. A fixed 1 GiB pool chosen from the first image (I).** "4 x 256 MiB made at the first image"
+suggests min = max = 4 blocks and one memory type taken from the first image's requirements.
+- An image larger than a block, or created once the pool is full, fails with
+  OUT_OF_DEVICE_MEMORY.
+- An image whose `memoryTypeBits` excludes the pool's type fails with FEATURE_NOT_PRESENT.
+- `Create` asserts on failure (image.cpp:237), so this would crash unless the attempt fell back to
+  the default path.
+Its blocks also count against the VMA heap cap (heap minus 2 GB, vk_instance.cpp:695), on top of
+the buffer arena, which reserves a fifth of the total budget (64 MiB to 1.5 GiB) with its own
+vkAllocateMemory outside VMA (buffer_cache.cpp:1264). Lower odds, but the new design must not repeat any of these.
+
+**H4. Memory reused before the GPU is done with it (I, low).** `DeleteImage` defers the free to
+`CurrentTick()` (vk_scheduler.h:544), and the reaper recycles or destroys after that. The recorder
+drains the command stream before every submit (`DrainReason::Submit`), so the tick should cover
+recorded draws (C for the drain reason, I for the guarantee). A dedicated allocation freed early
+mostly goes unnoticed. A pooled range reused early is overwritten while the GPU still reads it.
+**Test:** run the pool build with `VK_LAYER_KHRONOS_validation` synchronization validation for
+the opening.
+
+### 4. Plan: native image allocation path
+
+**4.1 Pools by class (C for the VMA behaviour, I for the sizes).**
+
+| class | which images | memory |
+|---|---|---|
+| Streamed textures | block-compressed or sampled-only textures whose guest range is in the TextureStreamingPool (section 4.6) | VMA pool, explicit 64 MiB blocks, min 0, max unlimited |
+| Transient targets | guest range in the Ps4TransientTexturePool (base at [pool+0xa8], khat2 0x1100000000, Q14) | description-keyed image pool on a VMA pool with explicit 128 MiB blocks (4.4) |
+| Large or persistent | above half a block (4K targets, 66 MB RGBA16F at 4K), swapchain-sized DLAA input/output, anything created before the first match | default VMA path, dedicated where the driver asks |
+
+- Pick each pool by the image's own `memoryTypeBits` (`vmaFindMemoryTypeIndexForImageInfo` per
+  create info, cached by usage+format class), one VmaPool per (class, memory type). Never take it
+  from the first image.
+- Set block size explicitly, so no image in these classes is dedicated (vk_mem_alloc.h:13545).
+- Grow ahead, off the bind thread. VMA keeps one empty block per pool after a free and deletes a
+  second one (vk_mem_alloc.h:11644-11653, C). So when a pool's free space drops under one block,
+  a background thread allocates a block-sized dummy from that pool (`vmaAllocateMemory` with
+  `.pool` set). That forces a new block, which the thread then frees at once, and VMA keeps it as
+  the spare. vkAllocateMemory then runs on that thread, not on the bind thread.
+- Keep `WITHIN_BUDGET` on the pools. If a pool cannot grow inside the budget, the class falls back
+  to the next memory type (the same rule the buffer arena uses), not to an assert.
+- Destroy on the reaper thread as today (`vmaDestroyImage` there is a suballocation free, a few
+  microseconds).
+
+**4.2 Every pooled image starts defined (the H1 fix, needed for correctness, not a switch).**
+At creation, record what the image's first use will not overwrite, in the same command buffer
+before the first transition:
+- colour targets, storage images and MSAA images: `vkCmdClearColorImage` to 0;
+- depth and depth-stencil: `vkCmdClearDepthStencilImage` to depth 0.0, stencil 0;
+- a new backing from `SetBackingSamples` with `copy_backing = false`: the same clear;
+- mips or layers the first upload skips (`first_level` > 0 in `RefreshImage`): clear those.
+
+Textures that `RefreshImage` uploads in full (all levels, all layers, colour only) need no clear.
+That is the streamed class, so the clears land on targets, which are few and pooled. Batch the
+clears of a frame's new images into one barrier. This matches what zeroed dedicated memory gives
+today, and what the game sees on PS4 (I: zeroed direct memory is not confirmed here). Separately,
+find and fix each missed CMASK/HTILE clear from the H1 test. The zero clear keeps them harmless;
+it does not make them right.
+
+**4.3 Reuse and lifetime.**
+- Keep the GPU-tick deferral in `DeleteImage`. Before a freed range is handed out again, check
+  that the tick covers the last *submitted* use (H4 test).
+- With suballocation, a free and a new allocation cost microseconds. Then the 128 MB recycle list
+  (image.cpp:120) only saves vkCreateImage. Measure, then remove it for the pooled classes.
+  The transient class replaces it (4.4).
+
+**4.4 Transient targets: description-keyed images, and when real aliasing is allowed.**
+- As in the Q14 answer: a free list of VkImages per key (width, height, format, mips, layers,
+  samples, usage). A new descriptor pointing into the transient range takes a free image of that
+  key and binds it as (guest address → image). It is released when another key claims an
+  overlapping guest range, or at the pool reset (the remap of the pool base seen in khat2). Steady
+  state then creates no images.
+- Real Vulkan memory aliasing (two VkImages on one allocation, `VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT`
+  + `vmaCreateAliasingImage2`) only under all three of these rules:
+  1. The game itself places the two at overlapping guest ranges, so they are never live together.
+  2. The incoming image is fully cleared or fully written before any read. Vulkan gives no defined
+     contents across aliased optimal-tiled images with different create info.
+  3. A barrier separates them. Source: the outgoing image's last stages and accesses. Destination:
+     the incoming image's first stage, with `oldLayout = UNDEFINED`. Plus, by 4.2, the clear.
+- Never alias the D32S8 / R32F pair at one address (docs/4K_PRO_MODE.md: ~130,000 recreations in
+  4 minutes). The game reads one as the other, and `DepthToColorCopy` (cb58e9d0) does that copy
+  explicitly. Keep that pair on `ParkAlias` / `ReviveParkedAlias`.
+- Pre-create at match load the keys seen in a full match (about ten keys, Q14 table), so the
+  opening frames make no transient images.
+
+**4.5 GC and budget.**
+- Feed the GC the memory actually in use: driver `heapUsage` minus the free bytes inside pool
+  blocks (`vmaCalculatePoolStatistics`: blockBytes - allocationBytes). This fixes H2.
+- Block release is VMA's: it keeps one empty block per pool and frees any second one, or any
+  empty block once over budget (vk_mem_alloc.h:11644-11653, C). With the grow-ahead thread that
+  is enough hysteresis. If the opening still frees and regrows, create the pools with
+  `minBlockCount` set from the last match's peak, read at load.
+- Keep the 2 GB VMA heap headroom (77f3ea42). Pool blocks count inside it like any VMA block.
+
+**4.6 Page faults and the buffer cache: streamed textures read once, not watched.**
+- eboot 0x704b920 is the only user of the "TextureStreamingPool" string (0x93511b1, lea at
+  0x704bac9, C). Q12 lists it with MeshStreamingPool as filled by streaming, not per draw (I).
+- Today a streamed texture costs: page protection on its guest range → guest writes fault
+  (OpenCode: 115k faults in 10 s at guest 0x809acb5e, a memcpy/memset) → invalidate → `RefreshImage`
+  reads guest memory (`CopySparseMemory` memcpy, the 161k faults on GpuBind) → protect again
+  (page-watcher Protect, 176 samples). For a texture the CPU fills once, every step after the fill
+  is overhead.
+- Native path: read the TextureStreamingPool base and size from its object (trace 0x704b920 for
+  the field, as done for the transient pool's +0xa8). Then for images in that range:
+  1. Do not install write watches.
+  2. Upload when the streamer finishes a texture or mip: the Stage 2 observer's onCreate for the
+     texture resource, or the streamer's completion callback (to find; nothing named yet).
+  3. Run the upload on the copy helpers. The bind thread records only the copy and the barrier.
+- Transient range: never protect, never read back (Q14 4.1). Its contents never come from the
+  CPU.
+- Net effect in the first 20 s (I): no dedicated allocations, no protect/fault cycle for
+  streamed pages, and the 3.5 MB/frame of refresh copies moves off the bind thread.
+
+### 5. Order and tests
+
+1. H1 test (zero-fill on the pool build, NaN fill on the current build). One CPU vs CPU match
+   each; screenshot at faceoff. This decides the rule in 4.2.
+2. Classes, pools and grow-ahead (4.1, 4.2, 4.5). A/B on the newest branch: opening 20 s
+   slow-frame count, `vma_image_create_ns`, dedicated count (`NHLPORT_IMAGE_ALLOCATION_STATS=1`),
+   VRAM peak, visual check at opening, faceoff and the first replay. The A/B switch is for the
+   test only and goes once it passes.
+3. Transient key pool and pre-create (4.4).
+4. Streamed textures without watches (4.6), after the pool base and the completion point are
+   traced.
+
+### Assumptions to check
+
+These go beyond, or differ from, what OpenCode stated:
+
+1. **The pool attempt's details.** Its code is not in the repo. I assumed one pool, one memory
+   type taken from the first image, and min = max = 4 blocks. If it fell back to the default
+   path when full, H3 drops out.
+2. **The black screen was a NaN or garbage image, not a stall.** "Game responsive" fits both.
+   A frame capture or one image dump at the black screen settles it (`dumpimage`).
+3. **NVIDIA dedicated allocations come back zeroed.** Windows usually zeroes new video memory, but
+   the driver does not promise it. The NaN-fill test in section 5 checks whether rendering depends
+   on it.
+4. **NVIDIA asks for dedicated memory because of the attachment usage bits.** Inferred from the
+   48 dedicated samples. Log `prefersDedicatedAllocation` per class to confirm.
+5. **Budget figures for H2.** The ~7.3 GB budget, and so pressure ~2.6 GB / critical ~5.1 GB, are
+   my arithmetic. Log the computed thresholds at start-up.
+6. **Recorder ordering (H4).** I read `DrainReason::Submit` as covering every recorded draw before
+   the tick advances. Not proven for the native path's stream.
+7. **TextureStreamingPool holds the textures that stream in the first 20 s.** Only the string
+   reference at 0x704b920 is read (C). The base, size and completion point are not traced yet.
+   The same goes for whether the 3.5 MB/frame refresh is all streamed textures (vs transient or
+   per-frame CPU writes).
+8. **The 115k guest-code faults at 0x809acb5e are writes into watched texture pages.** Your note
+   says guest memcpy/memset, but not which ranges. Bucket them by the TextureStreamingPool range
+   once it is known.
+9. **PS4 direct memory starts zeroed.** This is what "start defined at 0" in 4.2 matches. If the
+   game relies on other contents, the clear value changes, not the rule.
+10. **Block sizes (64/128 MiB) and the half-block cutoff for dedicated** are starting values, not
+    measured.
