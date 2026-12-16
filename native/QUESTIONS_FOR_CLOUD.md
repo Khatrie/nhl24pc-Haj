@@ -11,6 +11,35 @@ Q1-Q27 are answered; Q24 was closed by Khat (designed glow sticks).
 
 Q27 answered (7ebedbfe4); facts in native/NATIVE_DRAW_PATH_PLAN.md "Engine model". Runtime result for its check 1: every executed pipeline has no D or E records (NativeRegs stubs them; stubs=0 over 8.03M draws), so NHL 24 binds through A records only.
 
+### Q28. Where heavy and cinematic draws come from, and what can remove them without a visible change (2026-12-16)
+
+Context: on the native path every draw costs ~6.4-8.5 us on one bind thread; uncapped, 2000-3000
+draw gameplay frames run ~60 FPS and 3000+ draw cinematic frames 44-52 FPS (3,150-3,340 draws, ~63
+render passes vs ~20 in gameplay). Shipped already: depth prepass off + spotlight shadow cache on
+(eboot patch, RENDERER_ARCHITECTURE.md "Result (shipped)"). Khat allows changing game DATA at
+extraction or eboot settings as long as gameplay and the visible image do not change. Please
+answer from the eboot (and PRX where relevant), C / I as before:
+
+1. The WorldRender frame graph: the list of passes/views a gameplay frame and a cinematic (NIS)
+   frame submit, in order, with the code that adds each pass and the settings or conditions that
+   gate it (field + settings class + offset). In particular: velocity pass (what consumes it: TAA,
+   motion blur, other?), planar reflection / 768x432 view, local-light shadow views (how many per
+   frame, chosen how, per close-up light in NIS?), sun cascades (count, gated by what), hair /
+   strand passes (Hair_LocalLightShadows, Hair_DirectionalShadows, Hair_SunShadowMask), DOF
+   (NISDepthOfFieldTag), occluder-mesh prepass (0x220/0x237).
+2. Duplicated work: does the engine re-submit the same meshes for several views (each shadow
+   cascade, each local light, reflection, velocity) with per-view culling, or is there view
+   instancing / multi-view? For crowd: is the crowd drawn instanced (one draw per batch) or per
+   member, and what controls batch size?
+3. Anything drawn that never reaches the final image in our configuration (e.g. a pass whose
+   consumer is disabled, a debug/editor pass, a second eye/view, shadow views for lights culled
+   later, envmap updates every frame vs on change).
+4. Which of these can be set from data at boot (initfs startup settings, commandline.txt
+   `-Render.X` style, ebx WorldRenderSettings assets) vs only by patching code; give the setting
+   names exactly as the engine parses them.
+5. Draw merging the engine already supports but leaves off on PS4 (e.g. a mesh batching /
+   instancing / indirect-draw setting, merged shadow caster lists, GPU-driven culling paths).
+
 ## Where the answered questions went
 
 - Facts from Q1-Q26: native/NATIVE_DRAW_PATH_PLAN.md, "Game-side facts".

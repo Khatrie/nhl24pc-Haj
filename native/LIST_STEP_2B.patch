@@ -1,0 +1,1683 @@
+diff --git a/src/video_core/renderer_vulkan/native_ir/binding_map.h b/src/video_core/renderer_vulkan/native_ir/binding_map.h
+index d6d09126b..ca8e04a69 100644
+--- a/src/video_core/renderer_vulkan/native_ir/binding_map.h
++++ b/src/video_core/renderer_vulkan/native_ir/binding_map.h
+@@ -22,6 +22,7 @@
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/native_ir/ir_format.h"
+ #include "video_core/renderer_vulkan/native_ir/native_backend.h"
++#include "video_core/renderer_vulkan/native_ir/native_regs.h"
+ 
+ namespace Vulkan::NativeIr {
+ 
+@@ -33,6 +34,8 @@ struct BindingSource {
+         Literal,  ///< fixed words of the pipeline
+         Dynamic,  ///< the walker computes an offset at run time
+         Unmapped, ///< anything else: register state the program does not set, mixed sources
++        Vertex,   ///< at byte `offset` of the vertex table the translator builds (16 per entry)
++        Count,
+     };
+     /// Why a binding is Unmapped.
+     enum class Reason : u8 {
+@@ -69,12 +72,22 @@ struct StageBindingMap {
+ 
+ class StageBindingMapper {
+ public:
+-    StageBindingMapper(const Shader::Info& info_, const ResourceMetaProgram& meta_)
+-        : info{info_}, meta{meta_} {
++    static constexpr u32 NoVertexTable = ~0u;
++
++    /// `vertex_table_sgpr_` is the SGPR pair the pipeline's vertex table pointer is written to,
++    /// for the vertex stage.
++    StageBindingMapper(const Shader::Info& info_, const ResourceMetaProgram& meta_,
++                       u32 vertex_table_sgpr_ = NoVertexTable)
++        : info{info_}, meta{meta_}, vertex_table_sgpr{vertex_table_sgpr_} {
+         ReadTemplate();
+         ReadPatches();
+     }
+ 
++    /// The source of one flattened dword (a sampler post-op reads a T# dword).
++    BindingSource MapFlat(u32 flat) const {
++        return MapDword(flat);
++    }
++
+     StageBindingMap Map() const {
+         StageBindingMap map;
+         for (const auto& buffer : info.buffers) {
+@@ -122,6 +135,19 @@ public:
+         return out;
+     }
+ 
++    /// Each patched user SGPR pair's value for these root ranges.
++    std::string DescribeValues(const BindRanges& ranges) const {
++        std::string out = "A values:";
++        for (u32 i = 0; i < sgpr_dword.size(); ++i) {
++            const Patch* patch = Pointer(i);
++            if (patch && !patch->table_self) {
++                out += fmt::format(" s{}=r{}+{:#x}={:#x}", i, patch->range, patch->offset,
++                                   ShadowValue(ranges[patch->range]) + patch->offset);
++            }
++        }
++        return out;
++    }
++
+     /// What the program loads into the stage's user SGPRs, and its C records.
+     std::string DescribeProgram() const {
+         std::string out = "sgprs";
+@@ -160,8 +186,6 @@ private:
+     static constexpr u32 NotWritten = ~0u;
+     /// SPI_SHADER_USER_DATA_PS_0; the other hardware stages follow 0x40 registers apart.
+     static constexpr u32 UserDataPs = 0x2c0c;
+-    static constexpr u32 ShRegBase = 0x2c00;
+-    static constexpr u32 OpSetShReg = 0x76;
+ 
+     u32 Template(u32 dword) const {
+         return dword < meta.template_dwords ? RdGuest<u32>(meta.Template(), 4 * dword) : 0;
+@@ -169,29 +193,10 @@ private:
+ 
+     /// Which template dword each user SGPR of this stage is loaded from.
+     void ReadTemplate() {
+-        sgpr_dword.fill(NotWritten);
+-        const u32 first = UserDataPs + 0x40 * static_cast<u32>(info.hw_stage);
+-        for (u32 i = 0; i < meta.template_dwords;) {
+-            const u32 header = Template(i);
+-            if ((header >> 30) != 3) {
+-                ++i;
+-                continue;
+-            }
+-            const u32 count = ((header >> 16) & 0x3fff) + 1;
+-            const u32 body = i + 1;
+-            const u32 end = std::min(meta.template_dwords, body + count);
+-            i = body + count;
+-            if (((header >> 8) & 0xff) != OpSetShReg || body >= end) {
+-                continue;
+-            }
+-            const u32 reg = ShRegBase + (Template(body) & 0xffff);
+-            for (u32 k = body + 1; k < end; ++k) {
+-                const u32 sgpr = reg + (k - body - 1) - first;
+-                if (sgpr < sgpr_dword.size()) {
+-                    sgpr_dword[sgpr] = k;
+-                }
+-            }
+-        }
++        static_assert(NotWritten == ~0u && Shader::NUM_USER_DATA_REGS == 16);
++        sgpr_dword =
++            UserDataDwords({reinterpret_cast<const u32*>(meta.Template()), meta.template_dwords},
++                           UserDataPs + 0x40 * static_cast<u32>(info.hw_stage));
+     }
+ 
+     void ReadPatches() {
+@@ -245,6 +250,9 @@ private:
+             return {.kind = Kind::Dynamic, .flat = static_cast<u16>(flat)};
+         }
+         const Patch* root = Pointer(s.sgpr);
++        if (!root && s.sgpr == vertex_table_sgpr && s.depth == 0) {
++            return {.kind = Kind::Vertex, .flat = static_cast<u16>(flat), .offset = 4 * s.offset};
++        }
+         if (!root) {
+             if (s.sgpr + 1 >= sgpr_dword.size() || sgpr_dword[s.sgpr] == NotWritten ||
+                 sgpr_dword[s.sgpr + 1] == NotWritten) {
+@@ -341,15 +349,11 @@ private:
+ 
+     const Shader::Info& info;
+     const ResourceMetaProgram& meta;
++    const u32 vertex_table_sgpr;
+     std::array<u32, Shader::NUM_USER_DATA_REGS> sgpr_dword{};
+     tsl::robin_map<u32, Patch> patches;
+ };
+ 
+-/// Where the bindings of one stage of an RC2 pipeline come from.
+-inline StageBindingMap MapStageBindings(const Shader::Info& info, const ResourceMetaProgram& meta) {
+-    return StageBindingMapper{info, meta}.Map();
+-}
+-
+ /// Phase 2 coverage (NHLPORT_NATIVE_TABLE_MAP_LOG=1, or with the bind stats): one line for each
+ /// RC2 pipeline, with the totals so far.
+ class BindingMapLog {
+@@ -376,10 +380,11 @@ public:
+             if (!stage) {
+                 continue;
+             }
+-            const StageBindingMapper mapper{*stage, meta};
+-            const StageBindingMap map = mapper.Map();
+             const bool vertex = stage->hw_stage == Shader::HwStage::Vertex ||
+                                 stage->hw_stage == Shader::HwStage::Local;
++            const StageBindingMapper mapper{
++                *stage, meta, vertex ? vertex_table : StageBindingMapper::NoVertexTable};
++            const StageBindingMap map = mapper.Map();
+             const auto note = [&](u32 resource, size_t index, BindingSource source,
+                                   const auto& fetch, u32 dwords) {
+                 ++counts[static_cast<size_t>(source.kind)];
+@@ -431,9 +436,10 @@ public:
+         }
+         LOG_INFO(Render_Vulkan,
+                  "native table map: pipeline {:#x} range {} nested {} constant {} literal {} "
+-                 "dynamic {} unmapped {}; {} pipelines: {} {} {} {} {} {}",
++                 "dynamic {} unmapped {} vertex {}; {} pipelines: {} {} {} {} {} {} {}",
+                  pipeline, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5],
+-                 noted.size(), total[0], total[1], total[2], total[3], total[4], total[5]);
++                 counts[6], noted.size(), total[0], total[1], total[2], total[3], total[4],
++                 total[5], total[6]);
+         if (total[static_cast<size_t>(BindingSource::Kind::Unmapped)] == unmapped_before) {
+             return;
+         }
+@@ -451,7 +457,8 @@ public:
+     }
+ 
+ private:
+-    using Counts = std::array<u64, 6>; ///< by BindingSource::Kind
++    /// By BindingSource::Kind.
++    using Counts = std::array<u64, static_cast<size_t>(BindingSource::Kind::Count)>;
+ 
+     static constexpr size_t ReasonCount = static_cast<size_t>(BindingSource::Reason::Count);
+     static constexpr std::array<const char*, ReasonCount> ReasonNames{"none",
+diff --git a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+index f3074d6b2..c808715b9 100644
+--- a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ 
+ #include <xxhash.h>
+@@ -161,8 +162,22 @@ void ForkBackend::Execute(IrTranslator& translator, const ListSnapshot& snapshot
+     Scheduler& scheduler = rasterizer.GetScheduler();
+     rasterizer.FlushNativeBarriers(Stream());
+     SetEncoder(snapshot.encoder);
++    NativeListStep& step = rasterizer.ListStep();
++    const auto start = std::chrono::steady_clock::now();
++    if (step.Active()) {
++        translator.WalkSnapshot(snapshot, step);
++    }
++    const auto walked = std::chrono::steady_clock::now();
++    const u64 draws_before = translator.Stats().draws;
+     translator.TranslateSnapshot(snapshot);
+     translator.FinishSubmit();
++    const auto nanoseconds = [](auto duration) {
++        return static_cast<u64>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
++    };
++    step.AddListTimes(nanoseconds(walked - start),
++                      nanoseconds(std::chrono::steady_clock::now() - walked),
++                      translator.Stats().draws - draws_before);
+     if (Stream()) {
+         scheduler.PublishStream();
+     }
+@@ -547,6 +562,11 @@ void ForkPipelines::NoteDraw(const DrawIdentity& identity) {
+     }
+ }
+ 
++void ForkPipelines::NoteDrawRecord(const u8* record, u64 rc2_pipeline, const BindRanges& ranges,
++                                   const RangeOrigins& origins, const AmdGpu::Regs& regs) {
++    rasterizer.SelectListDraw(record, rc2_pipeline, ranges, origins, regs);
++}
++
+ void ForkPipelines::NotePipeline(u64 rc2_pipeline) {
+     if (bind_stats) {
+         bind_stats->Pipeline(rc2_pipeline);
+diff --git a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
+index 1abeae0cc..679d2c84b 100644
+--- a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
++++ b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.h
+@@ -52,6 +52,8 @@ public:
+     void Record(const GraphicsPipelineInfo& info) override;
+     void NoteDraw(const DrawIdentity& identity) override;
+     void NotePipeline(u64 rc2_pipeline) override;
++    void NoteDrawRecord(const u8* record, u64 rc2_pipeline, const BindRanges& ranges,
++                        const RangeOrigins& origins, const AmdGpu::Regs& regs) override;
+     /// Writes the bind stats of the frame that ended.
+     void EndFrame(u32 flip);
+ 
+diff --git a/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp b/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
+index 5b4681e53..c062ca80e 100644
+--- a/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/ir_translator.cpp
+@@ -235,10 +235,8 @@ void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
+         const u32 kind = (static_cast<u32>(op) - static_cast<u32>(Op::GraphicsLocalConstants)) % 3;
+         const u32 count = std::min<u32>(r[3], size > 5 ? (size - 5u) / 8u : 0u);
+         for (u32 k = 0; k < count; ++k) {
+-            if (Rc2BindStatsEnabled()) {
+-                snapshot.frozen_handles.push_back(
+-                    {static_cast<u32>(offset), static_cast<SlotKind>(kind), Rd<u64>(r, 5 + 8 * k)});
+-            }
++            snapshot.frozen_handles.push_back(
++                {static_cast<u32>(offset), static_cast<SlotKind>(kind), Rd<u64>(r, 5 + 8 * k)});
+             Wr<u64>(r, 5 + 8 * k, ResolveBindRange(kind, Rd<u64>(r, 5 + 8 * k), encoder));
+         }
+         r[0] = static_cast<u8>(static_cast<u32>(op) - kind);
+@@ -255,6 +253,8 @@ void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
+     note_draws = !planner && Rc2BindStatsEnabled();
+     current_snapshot = &snapshot;
+     ++identity.list_serial;
++    range_origins.fill({});
++    ranges_applied = 0;
+     for (const u32 run : snapshot.runs) {
+         TranslateRecords(snapshot.bytes.data() + run);
+     }
+@@ -265,6 +265,96 @@ void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
+     }
+ }
+ 
++void IrTranslator::WalkSnapshot(const ListSnapshot& snapshot, ListVisitor& visitor) const {
++    WalkState state;
++    state.snapshot = &snapshot;
++    state.pipeline = rc2_pipeline;
++    for (u32 i = 0; i < MaxBindRanges; ++i) {
++        state.ranges.shadow[i] = ShadowValue(ranges[i]);
++    }
++    for (const u32 run : snapshot.runs) {
++        WalkRecords(snapshot.bytes.data() + run, 0, state, visitor);
++    }
++}
++
++void IrTranslator::WalkRecords(const u8* rec, u32 depth, WalkState& state,
++                               ListVisitor& visitor) const {
++    for (u64 n = 0; n < MaxRecordsPerNode; ++n) {
++        if (rec[0] == static_cast<u8>(Op::End)) {
++            return;
++        }
++        const u16 size = RecSize(rec);
++        if (rec[0] >= NumOps || size < 3) {
++            return; // the translation reports and drops the list
++        }
++        switch (const Op op = RecOp(rec); op) {
++        case Op::Pipeline: {
++            const u64 p = DecodePipeline(rec);
++            const u8 type = p ? RdGuest<u8>(p, Rc2Pipeline::OffType) : 0;
++            if (type == 1 || type == 2) {
++                state.pipeline = p;
++            }
++            break;
++        }
++        case Op::GraphicsLocalConstants:
++        case Op::GraphicsLocalTables:
++        case Op::GraphicsPermTables: {
++            // As SetBindRanges and PrepareUserData, without the reads being noted.
++            const BindRangesRec b = DecodeBindRanges(rec);
++            const u32 count = std::min<u32>(b.count, size > 5 ? (size - 5u) / 8u : 0u);
++            const u32 kind = static_cast<u32>(op) - static_cast<u32>(Op::GraphicsLocalConstants);
++            for (u32 k = 0; k < count && b.first + k < MaxBindRanges; ++k) {
++                const u64 raw = Rd<u64>(b.values, 8 * k);
++                BindRange decoded{.op = static_cast<u8>(op), .raw = raw};
++                DecodeRange(kind, decoded);
++                // A frozen table record looks like a constants record holding the address.
++                const auto* frozen = kind == 0 ? FindFrozenHandle(state.snapshot, rec, k) : nullptr;
++                const u32 range_kind = frozen ? static_cast<u32>(frozen->kind) : kind;
++                const u64 handle = frozen ? frozen->raw : raw;
++                const u32 range = b.first + k;
++                state.ranges.shadow[range] = ShadowValue(decoded);
++                state.ranges.origin[range] = {.record = rec,
++                                              .raw = raw,
++                                              .sequence = state.applied++,
++                                              .depth = static_cast<u8>(depth),
++                                              .op = static_cast<u8>(op)};
++                state.ranges.op[range] =
++                    static_cast<u8>(static_cast<u32>(Op::GraphicsLocalConstants) + range_kind);
++                // The handle carries the table's slot count; 32 bytes each, 16 in heap 1.
++                state.ranges.heap_bytes[range] =
++                    range_kind == 1
++                        ? static_cast<u32>(((handle >> 25) & 0xffff) * ((handle & 1) ? 16 : 32))
++                        : 0;
++            }
++            break;
++        }
++        case Op::VertexBufferViews:
++        case Op::VertexBufferViewDescs:
++            state.vertex_record = rec;
++            break;
++        case Op::DrawInstanced:
++        case Op::DrawIndexedInstanced:
++            visitor.Draw(rec, state.pipeline, state.ranges, state.vertex_record);
++            break;
++        case Op::CallCommandList:
++            if (depth < MaxCallDepth) {
++                for (u64 node = DecodeCallCommandListHead(rec); node != 0;
++                     node = RdGuest<u64>(node, ChunkView::OffNext)) {
++                    const u64 records = RdGuest<u64>(node, ChunkView::OffBegin);
++                    if (records) {
++                        WalkRecords(reinterpret_cast<const u8*>(records), depth + 1, state,
++                                    visitor);
++                    }
++                }
++            }
++            break;
++        default:
++            break;
++        }
++        rec += size;
++    }
++}
++
+ void IrTranslator::PlanSnapshot(const ListSnapshot& snapshot, DrawPlan& plan) {
+     output_plan = &plan.draws;
+     TranslateSnapshot(snapshot);
+@@ -803,8 +893,7 @@ bool IrTranslator::PreparePipeline(const GraphicsKey& key) {
+ bool IrTranslator::PrepareUserData(DrawPlanEntry* entry) {
+     std::array<u64, MaxBindRanges> shadow{};
+     for (u32 i = 0; i < MaxBindRanges; ++i) {
+-        const BindRange& r = ranges[i];
+-        shadow[i] = r.op == static_cast<u8>(Op::GraphicsLocalConstants) ? r.raw : r.address;
++        shadow[i] = ShadowValue(ranges[i]);
+     }
+     if (!native_regs.SetUserData(shadow.data(), entry ? &entry->user_data : nullptr)) {
+         Stub(Op::Pipeline, "resource meta program with descriptor copies");
+@@ -900,6 +989,7 @@ void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
+         PlanDraw(rec, d, indexed);
+         return;
+     }
++    be.bindings->NoteDrawRecord(rec, rc2_pipeline, ranges, range_origins, native_regs.Get());
+     const auto* entry = NextPlanEntry(rec);
+     const bool eligible = pass.open && pass.desc.width && SetDrawPrimitive(d, indexed);
+     if (entry && entry->eligible != eligible) {
+@@ -1006,18 +1096,19 @@ void IrTranslator::NoteDrawIdentity() {
+ }
+ 
+ /// The handle FreezeRecord replaced in value `index` of the record, null when it replaced none.
+-const ListSnapshot::FrozenHandle* IrTranslator::FindFrozenHandle(const u8* rec, u32 index) const {
+-    if (!current_snapshot || current_snapshot->frozen_handles.empty()) {
++const ListSnapshot::FrozenHandle* IrTranslator::FindFrozenHandle(const ListSnapshot* snapshot,
++                                                                 const u8* rec, u32 index) {
++    if (!snapshot || snapshot->frozen_handles.empty()) {
+         return nullptr;
+     }
+-    const auto& bytes = current_snapshot->bytes;
++    const auto& bytes = snapshot->bytes;
+     const auto at = reinterpret_cast<uintptr_t>(rec);
+     const auto begin = reinterpret_cast<uintptr_t>(bytes.data());
+     if (at < begin || at >= begin + bytes.size()) {
+         return nullptr; // a called list, never frozen
+     }
+     const u32 offset = static_cast<u32>(at - begin);
+-    const auto& handles = current_snapshot->frozen_handles;
++    const auto& handles = snapshot->frozen_handles;
+     const auto it =
+         std::ranges::lower_bound(handles, offset, {}, &ListSnapshot::FrozenHandle::record);
+     if (handles.end() - it <= static_cast<std::ptrdiff_t>(index) || it[index].record != offset) {
+@@ -1096,6 +1187,26 @@ void IrTranslator::SetVertexBufferViews(const u8* rec, u16 size) {
+     }
+ }
+ 
++void IrTranslator::DecodeRange(u32 kind, BindRange& r) const {
++    switch (kind) {
++    case 0: // LocalConstants (STAGE3 2, 3A)
++        r.address = ConstantRangeAddress(r.raw);
++        r.size = ConstantRangeBytes(r.raw);
++        break;
++    case 1: { // LocalTables: heap bit 0, page bits 13-24, offset per heap
++        const u32 heap = static_cast<u32>(r.raw & 1);
++        const u32 page = static_cast<u32>((r.raw >> 13) & 0xfff);
++        const u64 offset = heap == 0 ? (r.raw >> 36) & 0xfffffe0ull : (r.raw >> 37) & 0x7fffff0ull;
++        const u64 base = be.resolver->DescriptorPageAddress(heap, page);
++        r.address = base ? base + offset : 0;
++        break;
++    }
++    default: // PermTables: object pointer, GPU address at +0x48
++        r.address = r.raw ? RdGuest<u64>(r.raw, 0x48) : 0;
++        break;
++    }
++}
++
+ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
+     const BindRangesRec b = DecodeBindRanges(rec);
+     const u32 by_size = size > 5 ? (size - 5u) / 8u : 0u;
+@@ -1110,30 +1221,20 @@ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
+             break;
+         }
+         BindRange r{.op = static_cast<u8>(op), .raw = Rd<u64>(b.values, 8 * k)};
+-        switch (kind) {
+-        case 0: // LocalConstants (STAGE3 2, 3A)
+-            r.address = ConstantRangeAddress(r.raw);
+-            r.size = ConstantRangeBytes(r.raw);
+-            break;
+-        case 1: { // LocalTables: heap bit 0, page bits 13-24, offset per heap
+-            const u32 heap = static_cast<u32>(r.raw & 1);
+-            const u32 page = static_cast<u32>((r.raw >> 13) & 0xfff);
+-            const u64 offset =
+-                heap == 0 ? (r.raw >> 36) & 0xfffffe0ull : (r.raw >> 37) & 0x7fffff0ull;
+-            const u64 base = be.resolver->DescriptorPageAddress(heap, page);
+-            r.address = base ? base + offset : 0;
+-            if (r.address) {
+-                be.resolver->NoteTableRead(r.address);
+-            }
+-            break;
+-        }
+-        default: // PermTables: object pointer, GPU address at +0x48
+-            r.address = r.raw ? RdGuest<u64>(r.raw, 0x48) : 0;
+-            break;
++        DecodeRange(kind, r);
++        if (kind == 1 && r.address) {
++            be.resolver->NoteTableRead(r.address);
+         }
+         dst[i] = r;
++        if (!compute) {
++            range_origins[i] = {.record = rec,
++                                .raw = r.raw,
++                                .sequence = ranges_applied++,
++                                .depth = static_cast<u8>(call_depth),
++                                .op = static_cast<u8>(op)};
++        }
+         if (note_draws && !compute) [[unlikely]] {
+-            const auto* frozen = kind == 0 ? FindFrozenHandle(rec, k) : nullptr;
++            const auto* frozen = kind == 0 ? FindFrozenHandle(current_snapshot, rec, k) : nullptr;
+             identity.kinds[i] = frozen ? frozen->kind : static_cast<SlotKind>(kind);
+             identity.values[i] = frozen ? frozen->raw : r.raw;
+             // A frozen record's value is the table address the handle resolved to.
+diff --git a/src/video_core/renderer_vulkan/native_ir/ir_translator.h b/src/video_core/renderer_vulkan/native_ir/ir_translator.h
+index 36fa2276d..0eff6ecff 100644
+--- a/src/video_core/renderer_vulkan/native_ir/ir_translator.h
++++ b/src/video_core/renderer_vulkan/native_ir/ir_translator.h
+@@ -72,8 +72,8 @@ struct ListSnapshot {
+     std::vector<u32> runs;    ///< start offset of each run in `bytes`
+     u64 encoder = 0;          ///< the RC2 encoder the list was executed on
+     std::deque<std::array<u8, 0x40>> blocks; ///< guest blocks the records point at, copied
+-    /// Bind stats only: the table handles FreezeRecord replaced with addresses, one entry per
+-    /// value, in record order.
++    /// The table handles FreezeRecord replaced with addresses, one entry per value, in record
++    /// order (the list walk and the bind stats read them).
+     struct FrozenHandle {
+         u32 record; ///< offset of the record in `bytes`
+         SlotKind kind;
+@@ -105,6 +105,9 @@ public:
+     /// Translates a list copied by SnapshotList.
+     void TranslateSnapshot(const ListSnapshot& snapshot);
+     void PlanSnapshot(const ListSnapshot& snapshot, DrawPlan& plan);
++    /// Walks the list's records as TranslateSnapshot will, from the current state, and reports
++    /// each draw. Records nothing and changes no state.
++    void WalkSnapshot(const ListSnapshot& snapshot, ListVisitor& visitor) const;
+     void SetDrawPlan(const DrawPlan* plan, bool enabled);
+     bool PlanStateValid() const {
+         return plan_state_valid;
+@@ -172,7 +175,11 @@ private:
+     // --- state records ----------------------------------------------------------------------
+     void SetVertexBufferViews(const u8* rec, u16 size);
+     void SetBindRanges(const u8* rec, u16 size, Op op);
+-    const ListSnapshot::FrozenHandle* FindFrozenHandle(const u8* rec, u32 index) const;
++    /// The address and size of a range from its op and value, for the translation and the list
++    /// walk alike.
++    void DecodeRange(u32 kind, BindRange& range) const;
++    static const ListSnapshot::FrozenHandle* FindFrozenHandle(const ListSnapshot* snapshot,
++                                                              const u8* rec, u32 index);
+     void NoteDrawIdentity();
+     void SetRasterizer(const u8* rec);
+     void SetDepthStencil(const u8* rec);
+@@ -187,6 +194,15 @@ private:
+     // --- calls ------------------------------------------------------------------------------
+     void CallCommandList(const u8* rec);
+ 
++    struct WalkState {
++        const ListSnapshot* snapshot = nullptr;
++        WalkRanges ranges{};
++        u64 pipeline = 0;
++        const u8* vertex_record = nullptr;
++        u32 applied = 0; ///< root range values applied so far
++    };
++    void WalkRecords(const u8* rec, u32 depth, WalkState& state, ListVisitor& visitor) const;
++
+     Backend be;
+     DrawPlanner* planner = nullptr;
+     std::vector<DrawPlanEntry>* output_plan = nullptr;
+@@ -248,6 +264,8 @@ private:
+     // Bindings (ops 35-37 graphics, 38-40 compute).
+     BindRanges ranges{};
+     BindRanges compute_ranges{};
++    RangeOrigins range_origins{}; ///< of the graphics ranges
++    u32 ranges_applied = 0;       ///< in the list now translating
+ 
+     // Bind stats (Rc2BindStatsEnabled): the graphics root slots and the list they come from.
+     bool note_draws = false;
+diff --git a/src/video_core/renderer_vulkan/native_ir/native_backend.h b/src/video_core/renderer_vulkan/native_ir/native_backend.h
+index d6b2a86c1..4e10ac36a 100644
+--- a/src/video_core/renderer_vulkan/native_ir/native_backend.h
++++ b/src/video_core/renderer_vulkan/native_ir/native_backend.h
+@@ -197,6 +197,39 @@ struct DrawIdentity {
+     u32 height = 0;
+ };
+ 
++/// What ApplyResourceMeta reads for a root range: the op 35 value as written, else the address.
++inline u64 ShadowValue(const BindRange& range) {
++    return range.op == 35 ? range.raw : range.address;
++}
++
++/// The record that last set a root range, for the list step's diagnostics.
++struct RangeOrigin {
++    const u8* record = nullptr; ///< null: set by an earlier list
++    u64 raw = 0;                ///< the record's value as read
++    u32 sequence = 0;           ///< root range values applied in this list before this one
++    u8 depth = 0;               ///< 0 the list itself, else in a called list
++    u8 op = 0;
++};
++using RangeOrigins = std::array<RangeOrigin, MaxBindRanges>;
++
++/// The root ranges as a list walk sees them at a draw.
++struct WalkRanges {
++    RangeOrigins origin{};
++    std::array<u64, MaxBindRanges> shadow{}; ///< what ApplyResourceMeta reads
++    /// Bytes of an op 36 table the list itself bound: its own copy in the descriptor heap,
++    /// written once when the list executes. 0 for anything else.
++    std::array<u32, MaxBindRanges> heap_bytes{};
++    std::array<u8, MaxBindRanges> op{}; ///< 35, 36 or 37; 0 bound by an earlier list
++};
++
++/// Sees each draw of a list before the list executes (IrTranslator::WalkSnapshot).
++class ListVisitor {
++public:
++    virtual ~ListVisitor() = default;
++    virtual void Draw(const u8* record, u64 rc2_pipeline, const WalkRanges& ranges,
++                      const u8* vertex_record) = 0;
++};
++
+ /// Resolves and records the draw's descriptors and vertex inputs from the native registers.
+ class BindingSink {
+ public:
+@@ -205,6 +238,9 @@ public:
+     /// Rc2BindStatsEnabled().
+     virtual void NoteDraw(const DrawIdentity&) {}
+     virtual void NotePipeline(u64 rc2_pipeline) {}
++    /// Called for each draw record the translator reaches, before it is prepared.
++    virtual void NoteDrawRecord(const u8* record, u64 rc2_pipeline, const BindRanges& ranges,
++                                const RangeOrigins& origins, const AmdGpu::Regs& regs) {}
+     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
+     /// must survive into the draw may be recorded here. False skips the draw.
+     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;
+diff --git a/src/video_core/renderer_vulkan/native_ir/native_regs.cpp b/src/video_core/renderer_vulkan/native_ir/native_regs.cpp
+index 208a56af7..c749f6b8b 100644
+--- a/src/video_core/renderer_vulkan/native_ir/native_regs.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/native_regs.cpp
+@@ -159,7 +159,7 @@ void ForEachRegWrite(std::span<const u32> pm4, F&& write) {
+         for (size_t k = body + 1; k < end; ++k) {
+             const u32 index = first + static_cast<u32>(k - body - 1);
+             if (index < AmdGpu::Regs::NumRegs) {
+-                write(index, pm4[k]);
++                write(index, pm4[k], static_cast<u32>(k));
+             }
+         }
+     }
+@@ -168,7 +168,18 @@ void ForEachRegWrite(std::span<const u32> pm4, F&& write) {
+ } // Anonymous namespace
+ 
+ void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs) {
+-    ForEachRegWrite(pm4, [&regs](u32 index, u32 value) { regs.reg_array[index] = value; });
++    ForEachRegWrite(pm4, [&regs](u32 index, u32 value, u32) { regs.reg_array[index] = value; });
++}
++
++std::array<u32, 16> UserDataDwords(std::span<const u32> pm4, u32 first_register) {
++    std::array<u32, 16> dwords;
++    dwords.fill(~0u);
++    ForEachRegWrite(pm4, [&](u32 index, u32, u32 dword) {
++        if (index - first_register < dwords.size()) {
++            dwords[index - first_register] = dword;
++        }
++    });
++    return dwords;
+ }
+ 
+ NativeRegs::NativeRegs() : regs{std::make_unique<AmdGpu::Regs>()}, owned(AmdGpu::Regs::NumRegs) {
+@@ -444,7 +455,7 @@ void NativeRegs::WriteVsPointer(u32 sgpr, u64 address) {
+ }
+ 
+ void NativeRegs::WritePackets(std::span<const u32> pm4) {
+-    ForEachRegWrite(pm4, [this](u32 index, u32 value) { Store(index, value); });
++    ForEachRegWrite(pm4, [this](u32 index, u32 value, u32) { Store(index, value); });
+ }
+ 
+ } // namespace Vulkan::NativeIr
+diff --git a/src/video_core/renderer_vulkan/native_ir/native_regs.h b/src/video_core/renderer_vulkan/native_ir/native_regs.h
+index 52ae664e0..4f430bad3 100644
+--- a/src/video_core/renderer_vulkan/native_ir/native_regs.h
++++ b/src/video_core/renderer_vulkan/native_ir/native_regs.h
+@@ -102,4 +102,9 @@ private:
+ /// Writes the SET_*_REG packets of a PM4 span into `regs`; other packets are skipped.
+ void WriteRegPackets(std::span<const u32> pm4, AmdGpu::Regs& regs);
+ 
++/// For each of the 16 registers from `first_register`, the dword of `pm4` its value comes from
++/// when the packets are written as above (the last write wins), or ~0u. The binding map reads a
++/// pipeline's user SGPRs with the same parser the translation writes them with.
++std::array<u32, 16> UserDataDwords(std::span<const u32> pm4, u32 first_register);
++
+ } // namespace Vulkan::NativeIr
+diff --git a/src/video_core/renderer_vulkan/vk_native_list.h b/src/video_core/renderer_vulkan/vk_native_list.h
+new file mode 100644
+index 000000000..8a796261f
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_native_list.h
+@@ -0,0 +1,679 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// nhlport (native table, 0b phase 2b): the list step's pre-walk. Before a list executes, every
++// draw of it is resolved to where its images and samplers are, from the root ranges and the
++// static binding map (native_ir/binding_map.h), so the draw neither decodes a sharp from the
++// flattened user data nor hashes the set of them.
++//
++// Only the list's own op 36 tables are read at the start: their copy in the descriptor heap is
++// written once, when the list executes. Anything else (op 37 permanent tables, ranges an earlier
++// list bound) can be written while the list translates, so the packet keeps the address and the
++// draw reads it. The pre-walk calls nothing in the texture cache: a slot is checked or translated
++// by the first draw that uses it, after the list's earlier passes and copies.
++//
++// A pipeline's map is learned from the first draw that binds it (the shader programs are not
++// known before), so that draw and the rest of its list take the per-draw path.
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <memory>
++#include <span>
++#include <string>
++#include <vector>
++#include <tsl/robin_map.h>
++
++#include "common/logging/log.h"
++#include "core/memory.h"
++#include "video_core/renderer_vulkan/native_ir/binding_map.h"
++#include "video_core/renderer_vulkan/vk_native_table.h"
++
++namespace Vulkan {
++
++class NativeListStep final : public NativeIr::ListVisitor {
++public:
++    static constexpr u32 MaxStages = Shader::MaxStageTypes;
++
++    struct ImageBind {
++        const Shader::ImageResource* desc;
++        u8 range;
++        u32 offset;
++    };
++    struct SamplerBind {
++        const Shader::SamplerResource* desc;
++        u8 range;
++        u32 offset;
++        bool has_extra; ///< the post-op also reads a T# dword
++        u8 extra_range;
++        u32 extra_offset;
++    };
++    /// One image of a packet.
++    struct ImageSource {
++        NativeImageSlot* slot; ///< found at list start; null: read `address` at the draw
++        u64 address;
++        u8 range;
++        u8 op; ///< WalkRanges::op
++    };
++    struct SamplerSource {
++        AmdGpu::Sampler sharp; ///< read at list start
++        const SamplerBind* bind;
++        u64 address;
++        u64 extra_address;
++        u8 range;
++        u8 op;
++        bool list_start; ///< `sharp` is valid, else read `address` at the draw
++    };
++    /// Where one (RC2 pipeline, shader programs) reads its sharps.
++    struct Maps {
++        std::array<const Shader::Info*, MaxStages> infos{};
++        std::array<u32, MaxStages> image_first{};
++        std::array<u32, MaxStages> sampler_first{};
++        std::array<u32, MaxStages> sampler_count{};
++        std::vector<ImageBind> images;
++        std::vector<SamplerBind> samplers;
++        std::vector<u8> constants; ///< root ranges of the constant buffer bindings
++        u32 used{};                ///< root ranges the images and samplers read
++        u32 flat_dwords{16};
++        bool usable{}; ///< every image and sampler is at a fixed place of a root range
++    };
++    struct Packet {
++        const u8* record;
++        u64 pipeline;
++        const Maps* maps; ///< null: the draw takes the per-draw path
++        const u8* vertex_record;
++        u32 first_image;
++        u32 first_sampler;
++        u32 first_constant;
++        /// The values of the ranges in `maps->used` that the sources were built from.
++        u32 first_range;
++    };
++    struct WalkedRange {
++        u64 value;
++        u32 heap_bytes;
++        u8 op;
++        NativeIr::RangeOrigin origin;
++    };
++
++    /// Draws that took the per-draw path, and why.
++    enum class Fallback : u8 { NoMap, OtherShaders, Unmapped, Diverged, Ranges, Count };
++
++    void Begin(NativeTable& table_, Core::MemoryManager* memory_) {
++        table = &table_;
++        memory = memory_;
++        active = true;
++        diverged = false;
++        cursor = 0;
++        packets.clear();
++        image_sources.clear();
++        sampler_sources.clear();
++        constant_ranges.clear();
++        walked_ranges.clear();
++        draw_memo.clear();
++        address_memo.clear();
++    }
++    void End() {
++        active = false;
++    }
++    [[nodiscard]] bool Active() const {
++        return active;
++    }
++
++    void Draw(const u8* record, u64 pipeline, const NativeIr::WalkRanges& ranges,
++              const u8* vertex_record) override {
++        Packet packet{.record = record, .pipeline = pipeline, .vertex_record = vertex_record};
++        const auto known = pipelines.find(pipeline);
++        const Maps* maps = known == pipelines.end() ? nullptr : known->second.current;
++        if (maps && maps->usable) {
++            u64 key = reinterpret_cast<u64>(maps);
++            const Shared here{.maps = maps,
++                              .first_image = static_cast<u32>(image_sources.size()),
++                              .first_sampler = static_cast<u32>(sampler_sources.size()),
++                              .first_range = static_cast<u32>(walked_ranges.size())};
++            for (u32 used = maps->used; used != 0; used &= used - 1) {
++                const u32 range = std::countr_zero(used);
++                walked_ranges.push_back({ranges.shadow[range], ranges.heap_bytes[range],
++                                         ranges.op[range], ranges.origin[range]});
++                key = NativeKeyHash::Mix(key, ranges.shadow[range]);
++                key =
++                    NativeKeyHash::Mix(key, u64{ranges.heap_bytes[range]} << 8 | ranges.op[range]);
++            }
++            // Draws with the same maps and tables share their sources. The key is only a hash,
++            // so the values are compared before anything is shared.
++            const auto [memo, inserted] = draw_memo.try_emplace(key, here);
++            const bool shared = !inserted && SameSources(memo->second, here);
++            if (!shared && !inserted) {
++                ++frame.collisions;
++                memo.value() = here;
++            }
++            const Shared& sources = shared ? memo->second : here;
++            packet.maps = maps;
++            packet.first_image = sources.first_image;
++            packet.first_sampler = sources.first_sampler;
++            packet.first_range = sources.first_range;
++            if (shared) {
++                walked_ranges.resize(here.first_range);
++            } else {
++                Resolve(*maps, ranges);
++            }
++            packet.first_constant = static_cast<u32>(constant_ranges.size());
++            for (const u8 range : maps->constants) {
++                constant_ranges.push_back(ranges.shadow[range]);
++            }
++        }
++        packets.push_back(packet);
++    }
++
++    /// The packet of the draw record now translating; null when the walk and the translation
++    /// disagree, for the rest of the list.
++    const Packet* Select(const u8* record, u64 pipeline) {
++        if (!active || diverged) {
++            return nullptr;
++        }
++        if (cursor >= packets.size() || packets[cursor].record != record ||
++            packets[cursor].pipeline != pipeline) {
++            diverged = true;
++            LOG_WARNING(Render_Vulkan, "native list step: draw {} of {} differs from the walk",
++                        cursor, packets.size());
++            return nullptr;
++        }
++        return &packets[cursor++];
++    }
++
++    /// The draw's packet if it was built for the shader programs now bound; otherwise notes why
++    /// not and learns their map for later lists.
++    ///
++    /// `ranges` and `origins` are the translator's at this draw: the packet is used only if the
++    /// walk read the same value for every range the maps use.
++    template <typename Stages>
++    const Packet* Use(const Packet* packet, u64 pipeline, const Stages& stages,
++                      const NativeIr::BindRanges& ranges, const NativeIr::RangeOrigins& origins) {
++        if (!packet) {
++            ++frame.fallbacks[static_cast<size_t>(Fallback::Diverged)];
++            return nullptr;
++        }
++        if (packet->maps && SameStages(*packet->maps, stages)) {
++            u32 walked = packet->first_range;
++            for (u32 used = packet->maps->used; used != 0; used &= used - 1) {
++                const u32 range = std::countr_zero(used);
++                const WalkedRange& walk = walked_ranges[walked++];
++                if (walk.value == NativeIr::ShadowValue(ranges[range])) {
++                    continue;
++                }
++                ++frame.fallbacks[static_cast<size_t>(Fallback::Ranges)];
++                if (++range_lines <= 32) {
++                    ReportRange(*packet, range, walk, ranges[range], origins[range]);
++                }
++                return nullptr;
++            }
++            return packet;
++        }
++        const Maps* maps = Learn(pipeline, stages);
++        const Fallback why = maps && !maps->usable ? Fallback::Unmapped
++                             : packet->maps        ? Fallback::OtherShaders
++                                                   : Fallback::NoMap;
++        ++frame.fallbacks[static_cast<size_t>(why)];
++        return nullptr;
++    }
++
++    /// The images of stage `stage`, in Shader::Info::images order.
++    const ImageSource* Images(const Packet& packet, u32 stage) const {
++        return image_sources.data() + packet.first_image + packet.maps->image_first[stage];
++    }
++    std::span<const SamplerSource> Samplers(const Packet& packet, u32 stage) const {
++        return {sampler_sources.data() + packet.first_sampler + packet.maps->sampler_first[stage],
++                packet.maps->sampler_count[stage]};
++    }
++
++    /// The slot of an image for the draw now binding.
++    NativeImageSlot& ImageSlot(const ImageSource& source, const Shader::ImageResource& desc) {
++        if (source.slot) {
++            ++frame.start_reads;
++            return *source.slot;
++        }
++        ++frame.draw_reads;
++        return table->Image(MakeNativeImageKey(ReadImage(source.address, desc), desc));
++    }
++    AmdGpu::Sampler SamplerSharp(const SamplerSource& source) {
++        if (source.list_start) {
++            ++frame.start_reads;
++            return source.sharp;
++        }
++        ++frame.draw_reads;
++        return ReadSampler(*source.bind, source.address, source.extra_address);
++    }
++
++    /// The sharp at a source now. In verify mode this tells a write after the list-start read
++    /// (now equals the walker's words) from a wrong address (now equals the list step's).
++    AmdGpu::Image ReadImage(u64 address, const Shader::ImageResource& desc) {
++        Load(desc.sharp_fetch, desc.is_r128 ? 4 : 8, address);
++        return desc.GetSharp(FlatView{flat});
++    }
++    AmdGpu::Sampler ReadSampler(const SamplerBind& bind, u64 address, u64 extra_address) {
++        Load(bind.desc->sharp_fetch, 4, address);
++        if (bind.has_extra) {
++            u32 word{};
++            Read(extra_address, &word, sizeof(word));
++            flat[bind.desc->post_op_tsharp_dw3_off] = word;
++        }
++        return bind.desc->GetSharp(FlatView{flat});
++    }
++    /// Verify mode, for an image that differs from the walker's: the map's entry and, for each
++    /// dword, where the walker's own root pointer (the stage's user SGPRs at this draw) says the
++    /// walker read it, against where the list step read it.
++    std::string DescribeImage(const Shader::Info& info, const Packet& packet, u32 binding,
++                              const ImageSource& source, const NativeIr::BindRanges& ranges,
++                              const AmdGpu::Regs& regs) {
++        u32 stage = 0;
++        while (stage + 1 < MaxStages && packet.maps->infos[stage] != &info) {
++            ++stage;
++        }
++        const ImageBind& bind = packet.maps->images[packet.maps->image_first[stage] + binding];
++        const Shader::ImageResource& desc = info.images[binding];
++        const auto& fetch = desc.sharp_fetch;
++        const u32 dwords = desc.is_r128 ? 4 : 8;
++        std::string out = fmt::format(
++            "pipeline {:#x} stage {} hw {} shader {:#x} image {} of {} (mip mode {}); map range "
++            "{} offset {:#x}, shadow {:#x}",
++            packet.pipeline, stage, static_cast<u32>(info.hw_stage), u64{info.pgm_hash}, binding,
++            info.images.size(), static_cast<u32>(desc.mip_fallback_mode), bind.range, bind.offset,
++            (source.address - bind.offset) & PointerMask);
++        NativeIr::ResourceMetaProgram meta{};
++        if (NativeIr::DecodeResourceMeta(packet.pipeline, meta)) {
++            const NativeIr::StageBindingMapper mapper{info, meta};
++            out += fmt::format("; {}; {}; {}", mapper.DescribeSharp(fetch, dwords),
++                               mapper.DescribeProgram(), mapper.DescribeValues(ranges));
++        }
++        // The walker reads through info.user_data: whose registers are those, and what did the
++        // translation's own hold for this stage?
++        if (const auto* program = regs.ProgramForStage(static_cast<u32>(info.hw_stage))) {
++            out += fmt::format("; translation's user data ({}):",
++                               info.user_data.data() == program->user_data.data()
++                                   ? "the shader reads these"
++                                   : "the shader's span points elsewhere");
++            for (u32 i = 0; i < 4; ++i) {
++                out += fmt::format(" s{}={:#x}/{:#x}", i, program->user_data[i],
++                                   i < info.user_data.size() ? info.user_data[i] : 0);
++            }
++        }
++        const auto user_pointer = [&info](u32 sgpr) -> u64 {
++            if (sgpr + 1 >= info.user_data.size()) {
++                return 0;
++            }
++            return (u64{info.user_data[sgpr]} | u64{info.user_data[sgpr + 1]} << 32) & PointerMask;
++        };
++        out += fmt::format("; flat size {} (walker's {})", info.flattened_ud_buf.size(),
++                           info.srt_info.flattened_bufsize_dw);
++        const bool single = fetch.summary == std::decay_t<decltype(fetch)>::Summary::SingleLoad;
++        for (u32 i = 0; i < dwords; ++i) {
++            if (!single && !(fetch.load_mask & (1u << i))) {
++                continue;
++            }
++            const u32 index = single ? fetch.offsets[0] + i : fetch.offsets[i];
++            const u32 walked =
++                index < info.flattened_ud_buf.size() ? info.flattened_ud_buf[index] : 0;
++            u32 mine{};
++            Read(source.address + 4 * i, &mine, sizeof(mine));
++            out += fmt::format("; dw{} f{} flat {:#x} list {:#x}", i, index, walked, mine);
++            const u32 walked_dword = index - Shader::NUM_USER_DATA_REGS;
++            if (index < Shader::NUM_USER_DATA_REGS ||
++                walked_dword >= info.srt_info.sources.size()) {
++                continue;
++            }
++            const Shader::SrtSource& s = info.srt_info.sources[walked_dword];
++            u64 base = user_pointer(s.sgpr);
++            if (s.depth) {
++                u64 pointer{};
++                Read(base + 4 * u64{s.pointer_offset}, &pointer, sizeof(pointer));
++                base = pointer & PointerMask;
++            }
++            u32 there{};
++            const u64 address = base + 4 * u64{s.offset};
++            Read(address, &there, sizeof(there));
++            out += fmt::format(" walker s{}={:#x} reads {:#x} now {:#x}", s.sgpr,
++                               user_pointer(s.sgpr), address, there);
++        }
++        return out;
++    }
++
++    /// Counts a verify mismatch by the op that bound the source; true for the first ones.
++    bool NoteMismatch(u8 op, bool list_start) {
++        ++mismatches[op >= 35 && op <= 37 ? op - 34 : 0][list_start];
++        return ++mismatch_lines <= 32;
++    }
++
++    // --- timers: the gate is that the list step alone stays well under 12 ms a frame ---------
++    void AddListTimes(u64 walk_ns, u64 translate_ns, u64 draws) {
++        frame.walk_ns += walk_ns;
++        frame.execute_ns += translate_ns;
++        frame.draws += draws;
++    }
++    /// Time spent checking or translating slots, part of the draw step.
++    void AddSlotTime(u64 ns) {
++        frame.slot_ns += ns;
++    }
++
++    void EndFrame() {
++        if (frame.draws != 0) {
++            ++window.frames;
++            Add(window.sum, frame);
++            window.max_walk_ns = std::max(window.max_walk_ns, frame.walk_ns);
++            window.max_execute_ns = std::max(window.max_execute_ns, frame.execute_ns);
++            if (frame.draws > window.heaviest.draws) {
++                window.heaviest = frame;
++            }
++        }
++        frame = {};
++        if (window.frames < ReportFrames) {
++            return;
++        }
++        const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
++        const auto average = [&](u64 ns) { return ms(ns) / static_cast<double>(window.frames); };
++        const Frame& heavy = window.heaviest;
++        LOG_INFO(Render_Vulkan,
++                 "native list step: {} frames, per frame walk {:.2f} ms (max {:.2f}), draw step "
++                 "{:.2f} ms (max {:.2f}) with slot checks {:.2f} ms; heaviest frame {} draws: walk "
++                 "{:.2f} ms, draw step {:.2f} ms, slot checks {:.2f} ms; draws {}, per-draw path: "
++                 "{} no map, {} other shaders, {} unmapped, {} diverged, {} ranges differ; slot "
++                 "reads {} at list start, {} at the draw; {} shared-key collisions",
++                 window.frames, average(window.sum.walk_ns), ms(window.max_walk_ns),
++                 average(window.sum.execute_ns), ms(window.max_execute_ns),
++                 average(window.sum.slot_ns), heavy.draws, ms(heavy.walk_ns), ms(heavy.execute_ns),
++                 ms(heavy.slot_ns), window.sum.draws, window.sum.fallbacks[0],
++                 window.sum.fallbacks[1], window.sum.fallbacks[2], window.sum.fallbacks[3],
++                 window.sum.fallbacks[4], window.sum.start_reads, window.sum.draw_reads,
++                 window.sum.collisions);
++        if (mismatch_lines != 0) {
++            LOG_WARNING(Render_Vulkan,
++                        "native list step mismatches since start (read at the draw/at list "
++                        "start): earlier list {}/{}, op 35 {}/{}, op 36 {}/{}, op 37 {}/{}",
++                        mismatches[0][0], mismatches[0][1], mismatches[1][0], mismatches[1][1],
++                        mismatches[2][0], mismatches[2][1], mismatches[3][0], mismatches[3][1]);
++        }
++        window = {};
++    }
++
++private:
++    static constexpr u64 ReportFrames = 600;
++    static constexpr u64 PointerMask = 0xFFFFFFFFFFFFULL; ///< as the SRT walker masks
++    static constexpr size_t MaxVariants = 4;
++    static constexpr u64 MaxGpuAddress = 0x10000000000ULL;
++
++    /// What draws with equal maps and range values share.
++    struct Shared {
++        const Maps* maps;
++        u32 first_image;
++        u32 first_sampler;
++        u32 first_range;
++    };
++    struct Frame {
++        u64 walk_ns{};
++        u64 execute_ns{};
++        u64 slot_ns{};
++        u64 draws{};
++        u64 start_reads{};
++        u64 draw_reads{};
++        u64 collisions{}; ///< equal keys of different range values
++        std::array<u64, static_cast<size_t>(Fallback::Count)> fallbacks{};
++    };
++    struct Window {
++        u64 frames{};
++        Frame sum;
++        Frame heaviest;
++        u64 max_walk_ns{};
++        u64 max_execute_ns{};
++    };
++    struct Pipeline {
++        std::vector<std::unique_ptr<Maps>> variants; ///< never destroyed: packets point at them
++        const Maps* current{};
++    };
++    struct Address {
++        u64 address;
++        const Shader::ImageResource* desc;
++        bool operator==(const Address&) const = default;
++    };
++    struct AddressHash {
++        size_t operator()(const Address& a) const noexcept {
++            return NativeKeyHash::Mix(a.address, reinterpret_cast<u64>(a.desc));
++        }
++    };
++    /// What Resource::GetSharp reads, filled from the heap instead of by the walker.
++    struct FlatView {
++        const std::vector<u32>& flattened_ud_buf;
++    };
++
++    /// A root range the walk and the translation disagree about, with the record each applied.
++    void ReportRange(const Packet& packet, u32 range, const WalkedRange& walk,
++                     const NativeIr::BindRange& now, const NativeIr::RangeOrigin& origin) const {
++        const auto describe = [](const NativeIr::RangeOrigin& o) {
++            if (!o.record) {
++                return std::string{"an earlier list"};
++            }
++            return fmt::format("op {} record {} depth {} raw {:#x}, value {} of the list",
++                               static_cast<u32>(o.op), fmt::ptr(o.record),
++                               static_cast<u32>(o.depth), o.raw, o.sequence);
++        };
++        LOG_WARNING(Render_Vulkan,
++                    "native list step range mismatch: pipeline {:#x} range {} draw {} of {} "
++                    "(record {}); walk has {:#x} from {}; translation has {:#x} from {}",
++                    packet.pipeline, range, cursor, packets.size(), fmt::ptr(packet.record),
++                    walk.value, describe(walk.origin), NativeIr::ShadowValue(now),
++                    describe(origin));
++    }
++
++    static void Add(Frame& sum, const Frame& f) {
++        sum.walk_ns += f.walk_ns;
++        sum.execute_ns += f.execute_ns;
++        sum.slot_ns += f.slot_ns;
++        sum.draws += f.draws;
++        sum.start_reads += f.start_reads;
++        sum.draw_reads += f.draw_reads;
++        sum.collisions += f.collisions;
++        for (size_t i = 0; i < sum.fallbacks.size(); ++i) {
++            sum.fallbacks[i] += f.fallbacks[i];
++        }
++    }
++
++    template <typename Stages>
++    static bool SameStages(const Maps& maps, const Stages& stages) {
++        u32 index = 0;
++        for (const Shader::Info* stage : stages) {
++            if (maps.infos[index++] != stage) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    template <typename Stages>
++    const Maps* Learn(u64 pipeline, const Stages& stages) {
++        if (!pipeline) {
++            return nullptr;
++        }
++        Pipeline& entry = pipelines[pipeline];
++        for (const auto& maps : entry.variants) {
++            if (SameStages(*maps, stages)) {
++                entry.current = maps.get();
++                return entry.current;
++            }
++        }
++        if (entry.variants.size() >= MaxVariants) {
++            return nullptr;
++        }
++        auto maps = std::make_unique<Maps>();
++        Build(*maps, pipeline, stages);
++        entry.current = maps.get();
++        entry.variants.push_back(std::move(maps));
++        return entry.current;
++    }
++
++    template <typename Stages>
++    static void Build(Maps& maps, u64 pipeline, const Stages& stages) {
++        using Kind = NativeIr::BindingSource::Kind;
++        NativeIr::ResourceMetaProgram meta{};
++        maps.usable = NativeIr::DecodeResourceMeta(pipeline, meta);
++        const u32 vertex_table =
++            NativeIr::RdGuest<u8>(pipeline, NativeIr::Rc2Pipeline::OffVertexTableSgpr);
++        const auto in_range = [&maps](const NativeIr::BindingSource& source) {
++            if (source.kind != Kind::Range || source.range >= NativeIr::MaxBindRanges) {
++                maps.usable = false;
++                return false;
++            }
++            maps.used |= 1u << source.range;
++            return true;
++        };
++        u32 index = 0;
++        for (const Shader::Info* stage : stages) {
++            const u32 s = index++;
++            maps.infos[s] = stage;
++            maps.image_first[s] = static_cast<u32>(maps.images.size());
++            maps.sampler_first[s] = static_cast<u32>(maps.samplers.size());
++            if (!stage || !maps.usable) {
++                continue;
++            }
++            const bool vertex = stage->hw_stage == Shader::HwStage::Vertex ||
++                                stage->hw_stage == Shader::HwStage::Local;
++            const NativeIr::StageBindingMapper mapper{
++                *stage, meta, vertex ? vertex_table : NativeIr::StageBindingMapper::NoVertexTable};
++            const auto map = mapper.Map();
++            maps.flat_dwords = std::max(maps.flat_dwords, stage->srt_info.flattened_bufsize_dw);
++            for (size_t i = 0; i < map.images.size(); ++i) {
++                if (in_range(map.images[i])) {
++                    maps.images.push_back(
++                        {&stage->images[i], map.images[i].range, map.images[i].offset});
++                }
++            }
++            for (size_t i = 0; i < map.samplers.size(); ++i) {
++                const auto& desc = stage->samplers[i];
++                if (!in_range(map.samplers[i])) {
++                    continue;
++                }
++                SamplerBind bind{.desc = &desc,
++                                 .range = map.samplers[i].range,
++                                 .offset = map.samplers[i].offset};
++                if (desc.post_op == Shader::SharpFetchPostOp::DisableAnisoIfSingleLod) {
++                    const auto extra = mapper.MapFlat(desc.post_op_tsharp_dw3_off);
++                    if (!in_range(extra)) {
++                        continue;
++                    }
++                    bind.has_extra = true;
++                    bind.extra_range = extra.range;
++                    bind.extra_offset = extra.offset;
++                }
++                maps.samplers.push_back(bind);
++            }
++            maps.sampler_count[s] = static_cast<u32>(maps.samplers.size()) - maps.sampler_first[s];
++            for (size_t i = 0; i < map.buffers.size(); ++i) {
++                if (map.buffers[i].kind == Kind::Constant &&
++                    map.buffers[i].range < NativeIr::MaxBindRanges) {
++                    maps.constants.push_back(map.buffers[i].range);
++                }
++            }
++        }
++    }
++
++    bool SameSources(const Shared& a, const Shared& b) const {
++        if (a.maps != b.maps) {
++            return false;
++        }
++        const u32 count = std::popcount(a.maps->used);
++        return std::equal(
++            walked_ranges.begin() + a.first_range, walked_ranges.begin() + a.first_range + count,
++            walked_ranges.begin() + b.first_range, [](const WalkedRange& x, const WalkedRange& y) {
++                return x.value == y.value && x.heap_bytes == y.heap_bytes && x.op == y.op;
++            });
++    }
++
++    /// Zeros for an address outside the GPU's range: the page table does not bounds check.
++    void Read(u64 address, void* out, u32 bytes) {
++        if (address + bytes <= MaxGpuAddress) {
++            memory->CopySparseMemory(address, static_cast<u8*>(out), bytes);
++        }
++    }
++
++    /// Reads the loaded dwords of a sharp at `address` into their flattened places.
++    template <typename Fetch>
++    void Load(const Fetch& fetch, u32 dwords, u64 address) {
++        std::array<u32, 8> words{};
++        Read(address, words.data(), 4 * dwords);
++        const bool single = fetch.summary == Fetch::Summary::SingleLoad;
++        for (u32 i = 0; i < dwords; ++i) {
++            if (single) {
++                flat[fetch.offsets[0] + i] = words[i];
++            } else if (fetch.load_mask & (1u << i)) {
++                flat[fetch.offsets[i]] = words[i];
++            }
++        }
++    }
++
++    void Resolve(const Maps& maps, const NativeIr::WalkRanges& ranges) {
++        const auto at = [&ranges](u8 range, u32 offset) {
++            return (ranges.shadow[range] + offset) & PointerMask;
++        };
++        // Whether the bytes are inside the list's own table, so they cannot change any more.
++        const auto fixed = [&ranges](u8 range, u32 offset, u32 bytes) {
++            return u64{offset} + bytes <= ranges.heap_bytes[range];
++        };
++        if (flat.size() < maps.flat_dwords) {
++            flat.resize(maps.flat_dwords);
++        }
++        for (const ImageBind& bind : maps.images) {
++            ImageSource source{.slot = nullptr,
++                               .address = at(bind.range, bind.offset),
++                               .range = bind.range,
++                               .op = ranges.op[bind.range]};
++            if (fixed(bind.range, bind.offset, bind.desc->is_r128 ? 16 : 32)) {
++                const auto [it, inserted] =
++                    address_memo.try_emplace({source.address, bind.desc}, nullptr);
++                if (inserted) {
++                    const auto tsharp = ReadImage(source.address, *bind.desc);
++                    it.value() = &table->Image(MakeNativeImageKey(tsharp, *bind.desc));
++                }
++                source.slot = it->second;
++            }
++            image_sources.push_back(source);
++        }
++        for (const SamplerBind& bind : maps.samplers) {
++            SamplerSource source{.sharp = {},
++                                 .bind = &bind,
++                                 .address = at(bind.range, bind.offset),
++                                 .extra_address = 0,
++                                 .range = bind.range,
++                                 .op = ranges.op[bind.range],
++                                 .list_start = fixed(bind.range, bind.offset, 16)};
++            if (bind.has_extra) {
++                source.extra_address = at(bind.extra_range, bind.extra_offset);
++                source.list_start &= fixed(bind.extra_range, bind.extra_offset, 4);
++            }
++            if (source.list_start) {
++                source.sharp = ReadSampler(bind, source.address, source.extra_address);
++            }
++            sampler_sources.push_back(source);
++        }
++    }
++
++    NativeTable* table{};
++    Core::MemoryManager* memory{};
++    bool active{};
++    bool diverged{};
++    size_t cursor{};
++    std::vector<Packet> packets;
++    std::vector<ImageSource> image_sources;
++    std::vector<SamplerSource> sampler_sources;
++    std::vector<u64> constant_ranges; ///< op 35 values, for the buffer phase
++    std::vector<WalkedRange> walked_ranges;
++    u64 range_lines{};
++    std::vector<u32> flat;
++    tsl::robin_map<u64, Shared> draw_memo;
++    tsl::robin_map<Address, NativeImageSlot*, AddressHash> address_memo;
++    tsl::robin_map<u64, Pipeline> pipelines;
++    Frame frame;
++    Window window;
++    /// Verify mode: [earlier list, op 35, 36, 37][read at the draw, at list start].
++    std::array<std::array<u64, 2>, 4> mismatches{};
++    u64 mismatch_lines{};
++};
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_native_table.h b/src/video_core/renderer_vulkan/vk_native_table.h
+index 09662258a..721a7f0a3 100644
+--- a/src/video_core/renderer_vulkan/vk_native_table.h
++++ b/src/video_core/renderer_vulkan/vk_native_table.h
+@@ -10,11 +10,13 @@
+ 
+ #include <array>
+ #include <bit>
++#include <cstring>
+ #include <deque>
+ #include <boost/container/small_vector.hpp>
+ #include <tsl/robin_map.h>
+ 
+ #include "common/types.h"
++#include "shader_recompiler/resource.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+ #include "video_core/texture_cache/texture_cache.h"
+ 
+@@ -59,7 +61,22 @@ struct NativeImage {
+     VideoCore::SubresourceRange range;
+ };
+ 
++/// The key of a T# as `image_desc` declares it.
++inline NativeImageKey MakeNativeImageKey(const AmdGpu::Image& tsharp,
++                                         const Shader::ImageResource& image_desc) {
++    NativeImageKey key;
++    static_assert(sizeof(key.tsharp) == sizeof(tsharp));
++    std::memcpy(key.tsharp.data(), &tsharp, sizeof(tsharp));
++    key.declaration = u64{image_desc.is_depth} | u64{image_desc.is_atomic} << 1 |
++                      u64{image_desc.is_array} << 2 | u64{image_desc.is_written} << 3 |
++                      u64{image_desc.is_r128} << 4 |
++                      static_cast<u64>(image_desc.mip_fallback_mode) << 8 |
++                      u64{image_desc.constant_mip_index} << 32;
++    return key;
++}
++
+ struct NativeImageSlot {
++    NativeImageKey key;
+     u64 epoch{};      ///< trusted without a full check while this is the current one
+     u64 generation{}; ///< image set generation the images were last checked at
+     bool reusable{};  ///< may be checked and kept in a later epoch
+@@ -112,7 +129,7 @@ public:
+         const auto [it, inserted] =
+             image_index.try_emplace(key, static_cast<u32>(image_slots.size()));
+         if (inserted) {
+-            image_slots.emplace_back();
++            image_slots.emplace_back().key = key;
+         }
+         return image_slots[it->second];
+     }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index f55390613..fa9f304fd 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -224,6 +224,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
+     // The draw log needs the full bind path.
+     const char* log_bind = std::getenv("NHLPORT_LOG_BIND");
+     native_table_enabled = !(log_bind && *log_bind && *log_bind != '0');
++    prewalk_mode = Diag::ReadSwitch("NHLPORT_NATIVE_TABLE_PREWALK", Diag::SwitchMode::On);
+     native_table_verify = Diag::ReadSwitch("NHLPORT_NATIVE_TABLE_VERIFY") == Diag::SwitchMode::On;
+ 
+     // nhlport: exact command-thread optimizations, on by default; =0 restores the old path.
+@@ -1061,7 +1062,12 @@ void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGp
+     bind_res = &resource_packet;
+     BeginNativeResourceBind();
+     const bool table = native_table_active;
+-    ResolveResources(pipeline, resource_packet, regs, binding_native && !table, table);
++    const NativeListStep::Packet* packet = nullptr;
++    if (table && list_step.Active()) {
++        packet = list_step.Use(list_packet, list_pipeline, pipeline->GetStages(), *list_ranges,
++                               *list_origins);
++    }
++    ResolveResources(pipeline, resource_packet, regs, binding_native && !table, table, packet);
+     native_packet.pipeline = pipeline;
+     native_packet.is_indexed = false;
+     ResolveVertexInputs(pipeline, regs, native_packet);
+@@ -1175,11 +1181,19 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
+         native_table_active = native_table_enabled && texture_cache.TexMemoEnabled();
+         if (native_table_active) {
+             native_table.BeginList();
++            // The bind stats read every T# of every draw, and planned draws bind their own.
++            if ((prewalk_mode == Diag::SwitchMode::On ||
++                 (prewalk_mode == Diag::SwitchMode::Ab && Diag::AbArmOn())) &&
++                !plan_enabled && !NativeIr::Rc2BindStatsEnabled()) {
++                list_step.Begin(native_table, memory);
++            }
+         }
+         if (!native_ir->Execute(*list, seed, plan ? &plan->entries : nullptr, plan_enabled)) {
+             native_plan_valid.store(false, std::memory_order_release);
+         }
+         native_table_active = false;
++        list_step.End();
++        list_packet = nullptr;
+         const_table = nullptr;
+         native_draw_plan = nullptr;
+         if (const_ring) {
+@@ -1342,7 +1356,8 @@ void Rasterizer::EndNativeDraw() {
+ }
+ 
+ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
+-                                  const AmdGpu::Regs& regs, bool native, bool table) {
++                                  const AmdGpu::Regs& regs, bool native, bool table,
++                                  const NativeListStep::Packet* list_draw) {
+     packet.push_data = MakeUserData(regs);
+     packet.clip_planes_enabled = regs.clipper_control.user_clip_plane_enable != 0;
+     if (packet.clip_planes_enabled) {
+@@ -1376,8 +1391,12 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
+         }
+         out.tex_bind = nullptr;
+         out.native_table = table;
+-        for (const auto& desc : stage->images) {
+-            out.images.push_back(desc.GetSharp(*stage));
++        out.packet_images = list_draw ? list_step.Images(*list_draw, index - 1) : nullptr;
++        // With the list step's slots only the verify mode reads the T#s here, to compare.
++        if (!list_draw || native_table_verify) {
++            for (const auto& desc : stage->images) {
++                out.images.push_back(desc.GetSharp(*stage));
++            }
+         }
+         if (native) {
+             out.tex_bind = FindTexBind(*stage, out);
+@@ -1387,8 +1406,35 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
+         } else if (!table) {
+             ResolveStageImageDescs(*stage, out);
+         }
+-        for (const auto& desc : stage->samplers) {
+-            out.samplers.push_back(desc.GetSharp(*stage));
++        if (!list_draw) {
++            for (const auto& desc : stage->samplers) {
++                out.samplers.push_back(desc.GetSharp(*stage));
++            }
++            continue;
++        }
++        const auto samplers = list_step.Samplers(*list_draw, index - 1);
++        for (const auto& source : samplers) {
++            out.samplers.push_back(list_step.SamplerSharp(source));
++        }
++        if (native_table_verify) {
++            for (size_t i = 0; i < stage->samplers.size(); ++i) {
++                const auto& source = samplers[i];
++                const auto walked = stage->samplers[i].GetSharp(*stage);
++                const bool same = walked == out.samplers[i];
++                NoteNativeVerify(same, "list step S#", source.address);
++                if (!same && list_step.NoteMismatch(source.op, source.list_start)) {
++                    const auto now =
++                        list_step.ReadSampler(*source.bind, source.address, source.extra_address);
++                    LOG_WARNING(Render_Vulkan,
++                                "native list step S# mismatch: op {} range {} source {:#x} read "
++                                "{}; the source now holds {}",
++                                source.op, source.range, source.address,
++                                source.list_start ? "at list start" : "at the draw",
++                                now == walked            ? "the walker's words (written since)"
++                                : now == out.samplers[i] ? "the list step's words (wrong source)"
++                                                         : "neither");
++                }
++            }
+         }
+     }
+ }
+@@ -2408,6 +2454,7 @@ void Rasterizer::OnSubmit() {
+     }
+     // nhlport (T1-03): sampler GC below destroys samplers immediately; queued packets may use them.
+     scheduler.DrainCommandStream();
++    list_step.EndFrame();
+     if (std::this_thread::get_id() != bind_thread_id.load(std::memory_order_relaxed)) {
+         pipeline_cache.TickDriverCacheSave();
+     }
+@@ -3775,15 +3822,12 @@ bool Rasterizer::RevalidateNativeImage(NativeImageSlot& slot) {
+ 
+ const NativeImageSlot& Rasterizer::TranslateNativeImage(const AmdGpu::Image& tsharp,
+                                                         const Shader::ImageResource& image_desc) {
+-    NativeImageKey key;
+-    static_assert(sizeof(key.tsharp) == sizeof(tsharp));
+-    std::memcpy(key.tsharp.data(), &tsharp, sizeof(tsharp));
+-    key.declaration = u64{image_desc.is_depth} | u64{image_desc.is_atomic} << 1 |
+-                      u64{image_desc.is_array} << 2 | u64{image_desc.is_written} << 3 |
+-                      u64{image_desc.is_r128} << 4 |
+-                      static_cast<u64>(image_desc.mip_fallback_mode) << 8 |
+-                      u64{image_desc.constant_mip_index} << 32;
++    return ResolveNativeSlot(native_table.Image(MakeNativeImageKey(tsharp, image_desc)),
++                             image_desc);
++}
+ 
++const NativeImageSlot& Rasterizer::ResolveNativeSlot(NativeImageSlot& slot,
++                                                     const Shader::ImageResource& image_desc) {
+     auto& stats = native_table.stats;
+     if ((++stats.lookups & 0xFFFFF) == 0) {
+         LOG_INFO(Render_Vulkan,
+@@ -3792,7 +3836,6 @@ const NativeImageSlot& Rasterizer::TranslateNativeImage(const AmdGpu::Image& tsh
+                  stats.lookups, stats.hits, stats.revalidated, stats.misses, stats.sampler_lookups,
+                  stats.sampler_misses);
+     }
+-    auto& slot = native_table.Image(key);
+     const u64 epoch =
+         native_table.Epoch(scheduler.CurrentTick(), texture_cache.ImageSetGeneration());
+     if (slot.epoch == epoch) {
+@@ -3806,6 +3849,15 @@ const NativeImageSlot& Rasterizer::TranslateNativeImage(const AmdGpu::Image& tsh
+             return slot;
+         }
+     }
++    struct SlotTimer {
++        NativeListStep& step;
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++        ~SlotTimer() {
++            step.AddSlotTime(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                 std::chrono::steady_clock::now() - start)
++                                 .count());
++        }
++    } const timer{list_step};
+     if (slot.reusable && RevalidateNativeImage(slot)) {
+         ++stats.revalidated;
+         slot.epoch = epoch;
+@@ -3813,6 +3865,7 @@ const NativeImageSlot& Rasterizer::TranslateNativeImage(const AmdGpu::Image& tsh
+     }
+ 
+     ++stats.misses;
++    const auto tsharp = std::bit_cast<AmdGpu::Image>(slot.key.tsharp);
+     native_scratch.image_bindings.clear();
+     native_scratch.image_descs.clear();
+     ResolveImageDescs(tsharp, image_desc, native_scratch);
+@@ -3873,7 +3926,8 @@ vk::Sampler Rasterizer::TranslateNativeSampler(const AmdGpu::Sampler& ssharp, bo
+ void Rasterizer::NoteNativeVerify(bool same, const char* what, u64 address) {
+     ++native_table_verified;
+     if (!same && ++native_table_mismatches <= 16) {
+-        LOG_WARNING(Render_Vulkan, "native table mismatch #{}: {} (T# address {:#x})",
++        // A T# or S# word mismatch gives the source address, the others the texture's.
++        LOG_WARNING(Render_Vulkan, "native table mismatch #{}: {} (address {:#x})",
+                     native_table_mismatches, what, address);
+     }
+     if ((native_table_verified & 0xFFFFF) == 0) {
+@@ -3919,9 +3973,39 @@ void Rasterizer::BindNativeTextures(const Shader::Info& stage, const StageResour
+     boost::container::small_vector<u32, 8> array_sizes;
+ 
+     std::optional<Diag::BindPhaseTimer> lookup_timer{std::in_place, Diag::BindPhase::TextureLookup};
++    boost::container::static_vector<AmdGpu::Image, Shader::NUM_IMAGES> tsharps;
+     for (const auto& image_desc : stage.images) {
++        const size_t s = &image_desc - stage.images.data();
+         const auto& slot =
+-            TranslateNativeImage(sharps.images[&image_desc - stage.images.data()], image_desc);
++            sharps.packet_images
++                ? ResolveNativeSlot(list_step.ImageSlot(sharps.packet_images[s], image_desc),
++                                    image_desc)
++                : TranslateNativeImage(sharps.images[s], image_desc);
++        tsharps.push_back(std::bit_cast<AmdGpu::Image>(slot.key.tsharp));
++        if (sharps.packet_images && native_table_verify) {
++            const auto& source = sharps.packet_images[s];
++            const auto same_words = [](const AmdGpu::Image& a, const AmdGpu::Image& b) {
++                return std::memcmp(&a, &b, sizeof(AmdGpu::Image)) == 0;
++            };
++            const bool same = same_words(tsharps.back(), sharps.images[s]);
++            NoteNativeVerify(same, "list step T#", source.address);
++            if (!same && list_step.NoteMismatch(source.op, source.slot != nullptr)) {
++                const auto now = list_step.ReadImage(source.address, image_desc);
++                LOG_WARNING(Render_Vulkan,
++                            "native list step T# mismatch: op {} range {} source {:#x} read {}; "
++                            "texture {:#x}, walker's {:#x}; the source now holds {}",
++                            source.op, source.range, source.address,
++                            source.slot ? "at list start" : "at the draw", tsharps.back().Address(),
++                            sharps.images[s].Address(),
++                            same_words(now, sharps.images[s]) ? "the walker's words (written since)"
++                            : same_words(now, tsharps.back())
++                                ? "the list step's words (wrong source)"
++                                : "neither");
++                LOG_WARNING(Render_Vulkan, "native list step T# mismatch detail: {}",
++                            list_step.DescribeImage(stage, *list_packet, static_cast<u32>(s),
++                                                    source, *list_ranges, *list_regs));
++            }
++        }
+         if (slot.images.empty()) {
+             images.emplace_back();
+             array_sizes.push_back(1);
+@@ -3958,7 +4042,7 @@ void Rasterizer::BindNativeTextures(const Shader::Info& stage, const StageResour
+             if (auto& old_image = texture_cache.PeekImage(id); old_image.binding.needs_rebind) {
+                 old_image.binding = {};
+                 u32 count{};
+-                auto desc = DecodeNativeSlot(sharps.images[slot], image_desc, index, count);
++                auto desc = DecodeNativeSlot(tsharps[slot], image_desc, index, count);
+                 id = texture_cache.FindImage(desc);
+                 view = *texture_cache.FindTexture(id, desc).image_view;
+                 range = desc.view_info.range;
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.h b/src/video_core/renderer_vulkan/vk_rasterizer.h
+index 0589635f5..2166666c6 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -21,6 +21,7 @@
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/page_manager.h"
+ #include "video_core/renderer_vulkan/vk_bind_queue.h"
++#include "video_core/renderer_vulkan/vk_native_list.h"
+ #include "video_core/renderer_vulkan/vk_native_table.h"
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+@@ -127,6 +128,19 @@ public:
+     /// translator filled, with no PM4. Under LockPipelineLookup, with the lookup that gave
+     /// `pipeline`.
+     void ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
++    /// nhlport (native table, 0b phase 2b): the list step of the list now executing.
++    NativeListStep& ListStep() {
++        return list_step;
++    }
++    /// The draw record the translator is at, before ResolveNativeDraw.
++    void SelectListDraw(const u8* record, u64 rc2_pipeline, const NativeIr::BindRanges& ranges,
++                        const NativeIr::RangeOrigins& origins, const AmdGpu::Regs& regs) {
++        list_regs = &regs;
++        list_pipeline = rc2_pipeline;
++        list_ranges = &ranges;
++        list_origins = &origins;
++        list_packet = list_step.Active() ? list_step.Select(record, rc2_pipeline) : nullptr;
++    }
+     /// Binds what ResolveNativeDraw resolved and the vertex inputs, and queues the buffer and
+     /// texture uploads. Records nothing. False when the draw must be skipped.
+     bool BindNativeDraw();
+@@ -388,6 +402,9 @@ private:
+         /// nhlport (native table): the T#s are bound through native_table, so image_bindings
+         /// and image_descs are left empty.
+         bool native_table{};
++        /// nhlport (native table): where the list step found the images, in
++        /// Shader::Info::images order; null when the draw decodes its T#s itself.
++        const NativeListStep::ImageSource* packet_images{};
+     };
+     struct ResourcePacket {
+         std::array<StageResources, Shader::MaxStageTypes> stages;
+@@ -487,7 +504,8 @@ private:
+ 
+     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet);
+     void ResolveResources(const Pipeline* pipeline, ResourcePacket& packet,
+-                          const AmdGpu::Regs& regs, bool native = false, bool table = false);
++                          const AmdGpu::Regs& regs, bool native = false, bool table = false,
++                          const NativeListStep::Packet* list_draw = nullptr);
+     void ResolveImageDescs(const AmdGpu::Image& tsharp, const Shader::ImageResource& image_desc,
+                            StageResources& out);
+     bool SameResources(const Pipeline* pipeline, const ResourcePacket& a,
+@@ -559,6 +577,9 @@ private:
+                             Shader::Backend::Bindings& binding);
+     const NativeImageSlot& TranslateNativeImage(const AmdGpu::Image& tsharp,
+                                                 const Shader::ImageResource& image_desc);
++    /// Checks or translates a slot of native_table for this draw.
++    const NativeImageSlot& ResolveNativeSlot(NativeImageSlot& slot,
++                                             const Shader::ImageResource& image_desc);
+     bool RevalidateNativeImage(NativeImageSlot& slot);
+     vk::Sampler TranslateNativeSampler(const AmdGpu::Sampler& ssharp, bool is_depth);
+     VideoCore::TextureCache::ImageDesc DecodeNativeSlot(const AmdGpu::Image& tsharp,
+@@ -575,6 +596,15 @@ private:
+     u64 native_table_mismatches{};
+     NativeTable native_table;
+     StageResources native_scratch;
++    /// NHLPORT_NATIVE_TABLE_PREWALK=0/1/ab, temporary A/B switch, on unless 0.
++    Diag::SwitchMode prewalk_mode{};
++    NativeListStep list_step;
++    const NativeListStep::Packet* list_packet{}; ///< of the draw record now translating
++    u64 list_pipeline{};
++    /// The translator's root ranges and what set them, as of the draw record now translating.
++    const NativeIr::BindRanges* list_ranges{};
++    const NativeIr::RangeOrigins* list_origins{};
++    const AmdGpu::Regs* list_regs{}; ///< the translator's registers
+ 
+     bool BindResources(const Pipeline* pipeline);
+ 
