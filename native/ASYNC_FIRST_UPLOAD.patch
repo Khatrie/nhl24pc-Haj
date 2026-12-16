@@ -1,0 +1,361 @@
+diff --git b/src/common/diag_log.cpp a/src/common/diag_log.cpp
+index cfe28387e..cf4f1a3a7 100644
+--- b/src/common/diag_log.cpp
++++ a/src/common/diag_log.cpp
+@@ -543,7 +543,7 @@ constexpr const char* FramesHeader =
+     "copy_cyc_ms,bind_cyc_ms,pkt_resolve_ms,pkt_draw_ms,bind_ops,bind_drains,bind_drains_blocked,"
+     "bind_outside,bind_guest_writes,bt_items,bt_busy_ms,bt_drains,bt_drain_ms,bt_full_ms,"
+     "bt_hazards,bt_drain_wait,bt_drain_submit,bt_drain_read,bt_fwd,bt_fwd_pending,bt_fwd_bad,"
+-    "bt_ib_bad,refresh_image_ms";
++    "bt_ib_bad,async_uploads,async_upload_kb,async_wait_ms,refresh_image_ms";
+ 
+ #ifdef _WIN32
+ u64 FileTimeTo100ns(const FILETIME& ft) {
+@@ -3339,7 +3339,10 @@ void OnFramePresented(double dt_ms, u32 vo_width, u32 vo_height, u32 flip_pendin
+                        C::bt_fwd_pending.exchange(0, std::memory_order_relaxed),
+                        C::bt_fwd_bad.exchange(0, std::memory_order_relaxed),
+                        C::bt_ib_bad.exchange(0, std::memory_order_relaxed));
+-        fmt::format_to(std::back_inserter(row), ",{:.3f}",
++        fmt::format_to(std::back_inserter(row), ",{},{},{:.3f},{:.3f}",
++                       C::async_uploads.exchange(0, std::memory_order_relaxed),
++                       C::async_upload_bytes.exchange(0, std::memory_order_relaxed) >> 10,
++                       double(C::async_upload_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
+                        double(C::refresh_image_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
+         if (s.gpu_exec_column) {
+             fmt::format_to(std::back_inserter(row), ",{:.3f}",
+diff --git b/src/common/diag_log.h a/src/common/diag_log.h
+index 23744a77a..9982cd4c9 100644
+--- b/src/common/diag_log.h
++++ a/src/common/diag_log.h
+@@ -122,7 +122,10 @@ inline std::atomic<u64> staging_retained_bytes{0};
+ inline std::atomic<u64> tc_refresh_buffer_ns{0};
+ inline std::atomic<u64> tc_refresh_detile_ns{0};
+ inline std::atomic<u64> tc_refresh_upload_ns{0};
+-inline std::atomic<u64> refresh_image_ns{0}; ///< time in TextureCache::RefreshImage
++inline std::atomic<u64> async_uploads{0}; ///< first uploads copied by the helpers
++inline std::atomic<u64> async_upload_bytes{0};
++inline std::atomic<u64> async_upload_wait_ns{0}; ///< submit waiting for those copies
++inline std::atomic<u64> refresh_image_ns{0};     ///< time in TextureCache::RefreshImage
+ struct ImageBufferCounters {
+     std::atomic<u64> staging_ns{0};
+     std::atomic<u64> guest_copy_ns{0};
+diff --git b/src/video_core/buffer_cache/buffer_cache.cpp a/src/video_core/buffer_cache/buffer_cache.cpp
+index ce0a71e38..87d25c163 100644
+--- b/src/video_core/buffer_cache/buffer_cache.cpp
++++ a/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -133,7 +133,6 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+                 const char* batch_env = std::getenv("NHLPORT_OPT_COPY_BATCH");
+                 const bool batch = !(batch_env && batch_env[0] == '0');
+                 copy_worker = std::make_unique<GuestCopyWorker>(memory, verify, batch);
+-                memory->SetGuestWriteHook(&GuestCopyWorker::GuestWriteHook, copy_worker.get());
+                 const char* uploads_env = std::getenv("NHLPORT_GUEST_COPY_UPLOADS");
+                 copy_worker_uploads = uploads_env && uploads_env[0] == '1';
+                 LOG_INFO(Render, "CP60-07 copy worker enabled (verify {}, uploads {}, batch {})",
+@@ -142,6 +141,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+             }
+         }
+     }
++    async_first_upload = Diag::ReadSwitch("NHLPORT_ASYNC_FIRST_UPLOAD", Diag::SwitchMode::On);
++    memory->SetGuestWriteHook(&BufferCache::GuestWriteHook, this);
+     // nhlport (CP60-09a): memo of the cached ObtainBuffer branch, on unless
+     // NHLPORT_OPT_OBTAIN_MEMO=0; NHLPORT_OPT_OBTAIN_MEMO_VERIFY=1 runs the full path on every hit
+     // and compares. NHLPORT_OPT_OBTAIN_MEMO=ab follows the in-run A/B arm (CP60-10 M1).
+@@ -250,13 +251,35 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+ }
+ 
++void BufferCache::GuestWriteHook(void* context, VAddr address, u64 size) {
++    auto* cache = static_cast<BufferCache*>(context);
++    if (cache->copy_worker) {
++        cache->copy_worker->BeforeGuestWrite(address, size);
++    }
++    cache->parallel_copy.BeforeGuestWrite(address, size);
++}
++
++void BufferCache::DrainImageCopies() {
++    if (!Diag::Enabled()) {
++        parallel_copy.Drain();
++        return;
++    }
++    const auto start = std::chrono::steady_clock::now();
++    parallel_copy.Drain();
++    Diag::C::async_upload_wait_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                                std::chrono::steady_clock::now() - start)
++                                                .count(),
++                                            std::memory_order_relaxed);
++}
++
+ BufferCache::~BufferCache() {
++    memory->SetGuestWriteHook(nullptr, nullptr);
++    parallel_copy.Drain();
+     if (readback_thread.joinable()) {
+         readback_thread.request_stop();
+         readback_thread.join();
+     }
+     if (copy_worker) {
+-        memory->SetGuestWriteHook(nullptr, nullptr);
+         copy_worker.reset();
+     }
+     for (auto& slot : readback_slots) {
+@@ -1108,8 +1131,9 @@ void BufferCache::CountStreamCopy(VAddr device_addr, u32 size) {
+ }
+ 
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size,
+-                                                               ImageBufferTiming* timing,
+-                                                               u32 copy_offset, u32 copy_size) {
++                                                                ImageBufferTiming* timing,
++                                                                u32 copy_offset, u32 copy_size,
++                                                                bool first_upload) {
+     if (IsRegionGpuModified(device_addr, size)) {
+         return ObtainBuffer(device_addr, size, false, false, timing);
+     }
+@@ -1122,7 +1146,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
+         copy_offset = 0;
+         copy_size = size;
+     }
+-    parallel_copy.Copy(device_addr + copy_offset, staging.mapped + copy_offset, copy_size);
++    // Small copies cost less than the hand-off to a helper.
++    constexpr u32 MinAsyncCopy = 64_KB;
++    const bool async = first_upload && copy_size >= MinAsyncCopy && staging.mapped &&
++                       staging.buffer->is_coherent &&
++                       (async_first_upload == Diag::SwitchMode::On ||
++                        (async_first_upload == Diag::SwitchMode::Ab && Diag::AbArmOn()));
++    if (async) {
++        parallel_copy.CopyAsync(device_addr + copy_offset, staging.mapped + copy_offset, copy_size);
++        Diag::C::async_uploads.fetch_add(1, std::memory_order_relaxed);
++        Diag::C::async_upload_bytes.fetch_add(copy_size, std::memory_order_relaxed);
++    } else {
++        parallel_copy.Copy(device_addr + copy_offset, staging.mapped + copy_offset, copy_size);
++    }
+     const auto flush_start = timing ? Clock::now() : Clock::time_point{};
+     staging.Flush();
+     if (timing) {
+diff --git b/src/video_core/buffer_cache/buffer_cache.h a/src/video_core/buffer_cache/buffer_cache.h
+index 3512febaf..41961b6e3 100644
+--- b/src/video_core/buffer_cache/buffer_cache.h
++++ a/src/video_core/buffer_cache/buffer_cache.h
+@@ -15,6 +15,7 @@
+ #include <boost/container/small_vector.hpp>
+ 
+ #include <absl/container/flat_hash_map.h>
++#include "common/diag_log.h"
+ #include "common/interval_set.h"
+ #include "common/types.h"
+ #include "core/native_rc2.h"
+@@ -123,11 +124,13 @@ public:
+                                                              bool is_written,
+                                                              bool is_texel_buffer = false);
+ 
+-    /// Attempts to obtain a buffer without modifying the cache contents.
++    /// Attempts to obtain a buffer without modifying the cache contents. With first_upload set the
++    /// guest bytes may still be copying on return; they land before the next submit.
+     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size,
+                                                                      ImageBufferTiming* timing,
+                                                                      u32 copy_offset = 0,
+-                                                                     u32 copy_size = 0);
++                                                                     u32 copy_size = 0,
++                                                                     bool first_upload = false);
+ 
+     /// Return true when a region is modified from the CPU
+     [[nodiscard]] bool IsRegionCpuModified(VAddr addr, size_t size);
+@@ -146,11 +149,13 @@ public:
+     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
+     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
+ 
+-    /// Waits for the guest copy worker (CP60-07). Must be called before every scheduler submit.
++    /// Waits for the guest copy worker (CP60-07) and queued image copies. Must be called before
++    /// every scheduler submit.
+     void DrainGuestCopies() {
+         if (copy_worker) [[unlikely]] {
+             copy_worker->Drain();
+         }
++        DrainImageCopies();
+     }
+ 
+     /// nhlport (CP60-09b): stream copies of one draw's resource binding are published together.
+@@ -171,6 +176,9 @@ private:
+                                                              bool is_written, bool is_texel_buffer,
+                                                              ImageBufferTiming* timing);
+ 
++    void DrainImageCopies();
++    static void GuestWriteHook(void* context, VAddr address, u64 size);
++
+     struct ArenaBinds {
+         const Buffer* arena;
+         boost::container::small_vector<vk::SparseMemoryBind, 32> binds;
+@@ -289,6 +297,8 @@ private:
+     std::jthread readback_thread;
+     std::unique_ptr<GuestCopyWorker> copy_worker;
+     bool copy_worker_uploads{};
++    /// NHLPORT_ASYNC_FIRST_UPLOAD (on unless =0, "ab" follows the arm).
++    Diag::SwitchMode async_first_upload{};
+ 
+     const Buffer* shared_vector_arena{};
+     u64 shared_vector_uploads{};
+diff --git b/src/video_core/buffer_cache/guest_copy_worker.cpp a/src/video_core/buffer_cache/guest_copy_worker.cpp
+index 94ca30bc1..7ffebbf0f 100644
+--- b/src/video_core/buffer_cache/guest_copy_worker.cpp
++++ a/src/video_core/buffer_cache/guest_copy_worker.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstring>
+ 
+@@ -341,13 +342,65 @@ void ParallelGuestCopy::Work(std::unique_lock<std::mutex>& lk) {
+     }
+ }
+ 
++void ParallelGuestCopy::CopyAsync(VAddr addr, u8* dest, u64 size) {
++    {
++        std::scoped_lock lk{mutex};
++        for (u64 offset = 0; offset < size; offset += PartSize) {
++            queue.push_back({addr + offset, dest + offset, std::min(PartSize, size - offset)});
++            pending.fetch_add(1, std::memory_order_seq_cst);
++        }
++    }
++    work_cv.notify_all();
++}
++
++void ParallelGuestCopy::CopyQueued(std::unique_lock<std::mutex>& lk) {
++    const Part part = queue.front();
++    queue.pop_front();
++    in_flight.push_back(part);
++    lk.unlock();
++    memory->CopySparseMemory(part.addr, part.dest, part.size);
++    lk.lock();
++    std::erase_if(in_flight, [&](const Part& other) { return other.dest == part.dest; });
++    pending.fetch_sub(1, std::memory_order_seq_cst);
++    done_cv.notify_all();
++}
++
++void ParallelGuestCopy::Drain() {
++    if (pending.load(std::memory_order_seq_cst) == 0) {
++        return;
++    }
++    std::unique_lock lk{mutex};
++    while (!queue.empty()) {
++        CopyQueued(lk);
++    }
++    done_cv.wait(lk, [this] { return in_flight.empty() && queue.empty(); });
++}
++
++void ParallelGuestCopy::BeforeGuestWrite(VAddr addr, u64 size) {
++    if (pending.load(std::memory_order_seq_cst) == 0) {
++        return;
++    }
++    const auto overlaps = [&](const Part& part) {
++        return part.addr < addr + size && addr < part.addr + part.size;
++    };
++    std::unique_lock lk{mutex};
++    done_cv.wait(lk, [&] {
++        return std::ranges::none_of(queue, overlaps) && std::ranges::none_of(in_flight, overlaps);
++    });
++}
++
+ void ParallelGuestCopy::Run(std::stop_token stop) {
+     Common::SetCurrentThreadName("shadPS4:GpuCopyHelper");
+     u64 seen = 0;
+     std::unique_lock lk{mutex};
+-    while (work_cv.wait(lk, stop, [&] { return generation != seen; })) {
+-        seen = generation;
+-        Work(lk);
++    while (work_cv.wait(lk, stop, [&] { return generation != seen || !queue.empty(); })) {
++        if (generation != seen) {
++            seen = generation;
++            Work(lk);
++        }
++        if (!queue.empty()) {
++            CopyQueued(lk);
++        }
+     }
+ }
+ 
+diff --git b/src/video_core/buffer_cache/guest_copy_worker.h a/src/video_core/buffer_cache/guest_copy_worker.h
+index fa3ae01d6..d45604316 100644
+--- b/src/video_core/buffer_cache/guest_copy_worker.h
++++ a/src/video_core/buffer_cache/guest_copy_worker.h
+@@ -6,6 +6,7 @@
+ #include <array>
+ #include <atomic>
+ #include <condition_variable>
++#include <deque>
+ #include <mutex>
+ #include <thread>
+ #include <vector>
+@@ -103,6 +104,8 @@ private:
+ };
+ 
+ // Splits one large guest-to-host copy across helper threads; Copy returns once all of it landed.
++// nhlport: CopyAsync only queues the copy for the same helpers; Drain waits for queued copies, and
++// BeforeGuestWrite for those overlapping a range the emulator or guest is about to write.
+ class ParallelGuestCopy {
+ public:
+     explicit ParallelGuestCopy(Core::MemoryManager* memory);
+@@ -112,12 +115,27 @@ public:
+ 
+     void Copy(VAddr addr, u8* dest, u64 size);
+ 
++    void CopyAsync(VAddr addr, u8* dest, u64 size);
++
++    /// Waits until every queued copy has landed, copying queued parts itself. Any thread.
++    void Drain();
++
++    /// Waits for pending queued copies overlapping [addr, addr + size). Any thread.
++    void BeforeGuestWrite(VAddr addr, u64 size);
++
+ private:
++    struct Part {
++        VAddr addr;
++        u8* dest;
++        u64 size;
++    };
++
+     static constexpr u64 PartSize = 1ULL << 20;
+     static constexpr u32 NumHelpers = 3;
+ 
+     void Run(std::stop_token stop);
+     void Work(std::unique_lock<std::mutex>& lk);
++    void CopyQueued(std::unique_lock<std::mutex>& lk);
+ 
+     Core::MemoryManager* memory;
+     std::mutex caller_mutex;
+@@ -131,6 +149,10 @@ private:
+     u64 next_part{};
+     u64 done_parts{};
+     u64 generation{};
++    std::deque<Part> queue;
++    std::vector<Part> in_flight;
++    /// Queued plus in-flight parts; lets Drain and BeforeGuestWrite return without the mutex.
++    std::atomic<u64> pending{};
+     std::array<std::jthread, NumHelpers> helpers;
+ };
+ 
+diff --git b/src/video_core/texture_cache/image.h a/src/video_core/texture_cache/image.h
+index e07751b82..54e1fce35 100644
+--- b/src/video_core/texture_cache/image.h
++++ a/src/video_core/texture_cache/image.h
+@@ -192,6 +192,7 @@ public:
+     bool cp_written{};              ///< filled by WRITE_DATA inside the command stream
+     bool streamed{};
+     u64 streamed_refresh_frame{~u64{0}};
++    bool uploaded{}; ///< refreshed from guest memory at least once
+ 
+     struct {
+         u32 texture : 1;
+diff --git b/src/video_core/texture_cache/texture_cache.cpp a/src/video_core/texture_cache/texture_cache.cpp
+index 9e84d7475..ac0d558b7 100644
+--- b/src/video_core/texture_cache/texture_cache.cpp
++++ a/src/video_core/texture_cache/texture_cache.cpp
+@@ -2095,7 +2095,8 @@ void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
+     const u32 upload_bytes = partial ? copy_end - copy_begin : image.info.guest_size;
+     const auto [in_buffer, in_offset] = buffer_cache.ObtainBufferForImage(
+         image.info.guest_address, image.info.guest_size, measure ? &source_timing : nullptr,
+-        partial ? copy_begin : 0, partial ? upload_bytes : 0);
++        partial ? copy_begin : 0, partial ? upload_bytes : 0, !image.uploaded);
++    image.uploaded = true;
+     const auto detile_start = measure ? Clock::now() : Clock::time_point{};
+     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
+     const u64 detile_ns = measure ? ElapsedNanoseconds(detile_start) : 0;

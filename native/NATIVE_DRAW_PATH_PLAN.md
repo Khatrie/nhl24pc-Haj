@@ -148,6 +148,13 @@ All runs below are in-run A/Bs unless marked otherwise.
   2026-12-16):** slow allocations 48 -> 2 per match and no black screen in 4 matches, but no FPS
   or first-20 s gain in the stall ABBA (pooled with the drain skip below). Removed; the image memory
   plan (pools by class with defined initial contents, task queue A) replaces it.
+- **Async first uploads (A7, NHLPORT_ASYNC_FIRST_UPLOAD, 2026-12-16, patch
+  native/ASYNC_FIRST_UPLOAD.patch):** guest->staging copies of first uploads >= 64 KiB on the
+  ParallelGuestCopy helpers, one wait at submit. Burst-frame guest copy 2.18 -> 0.16 ms, but
+  burst frames still bound ~38 ms (RefreshImage only 4.5 ms of it). Uncapped 6-leg ABBA
+  (exe-combined1 C000F4C99CF7, 3/3): 2000-3000 draws, every leg worse with it on: p99 31.6 vs
+  27.1 ms, >20 ms 66.8 vs 44.7 per 1k, bt_full 3.90 vs 3.61, GPU 9.57 vs 9.24; bind busy
+  inconclusive. Reverted.
 - **Per-list precopy of RC2 op 35/38 constants on the command thread (NHLPORT_CONST_PRECOPY,
   2026-12-16):** 99.6% of ring-backed constant binds hit (5.2-6.3M per match), 1.3-1.6 GB copied in
   0.46-0.53 s per match on the command thread. Clean ABBA exe-precopy1 D60E3A84072A (BUF at ARI,

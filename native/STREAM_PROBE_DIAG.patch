@@ -1,0 +1,626 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30aac8f4e..7e1d7340e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1002,6 +1002,8 @@ set(CORE src/core/aerolib/stubs.cpp
+          src/core/native_rc2_observer.cpp
+          src/core/native_rc2_resources.cpp
+          src/core/native_rc2_resources.h
++         src/core/native_stream_probe.cpp
++         src/core/native_stream_probe.h
+          src/core/vtable_tracer.cpp
+          src/core/vtable_tracer.h
+          src/core/linker.h
+diff --git a/src/core/native_rc2.cpp b/src/core/native_rc2.cpp
+index c7cc0bb61..dba5ae0db 100644
+--- a/src/core/native_rc2.cpp
++++ b/src/core/native_rc2.cpp
+@@ -28,6 +28,7 @@
+ #include "core/memory.h"
+ #include "core/module.h"
+ #include "core/native_rc2.h"
++#include "core/native_stream_probe.h"
+ #include "video_core/amdgpu/pm4_cmds.h"
+ #include "video_core/renderer_vulkan/native_ir/ir_translator.h"
+ 
+@@ -856,6 +857,7 @@ void InstallSharedVectorProbe(const Module& module) {
+     if (module.name != "eboot.bin") {
+         return;
+     }
++    StreamProbe::Install(module);
+     if (G4Rings::enabled) {
+         G4Rings::eboot_base.store(module.GetBaseAddress(), std::memory_order_relaxed);
+         Diag::SetFaultClassifier("G4 rings", &G4Rings::InRingPage);
+diff --git a/src/core/native_stream_probe.cpp b/src/core/native_stream_probe.cpp
+new file mode 100644
+index 000000000..5552826d7
+--- /dev/null
++++ b/src/core/native_stream_probe.cpp
+@@ -0,0 +1,533 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++#include <fmt/ranges.h>
++
++#ifdef _WIN32
++#include <intrin.h>
++#include <windows.h>
++#endif
++
++#include "common/logging/log.h"
++#include "core/memory.h"
++#include "core/module.h"
++#include "core/native_stream_probe.h"
++
++namespace Core::StreamProbe {
++
++const bool Enabled = [] {
++    const char* value = std::getenv("NHLPORT_STREAM_PROBE");
++    return value && std::string_view{value} == "1";
++}();
++
++#ifdef _WIN32
++namespace {
++
++constexpr std::array<u64, 2> TextureVtables = {0xa4b11e8, 0xa4b1478};
++constexpr u64 SwapInFunction = 0x5c1d440;
++constexpr u64 RelocateFunction = 0x5c1d5a0;
++constexpr u64 ManagerGlobal = 0xbbdaed8;
++constexpr u64 UploadInfo = 0x1c0;
++constexpr u32 ObjectScan = 0x200;
++constexpr u32 InfoScan = 0x80;
++constexpr u64 RecentNs = 100'000'000;
++
++using SlotFunction = u64 PS4_SYSV_ABI (*)(u64, u64, u64, u64, u64, u64);
++
++struct Candidate {
++    u64 time;
++    u32 slot;
++    u32 field; // object offset, or 0x1000 + upload info offset; 0x2000 set when decoded as V#/T#
++};
++
++struct Range {
++    u64 begin;
++    u64 end;
++};
++
++struct Totals {
++    u64 count;
++    u64 bytes;
++
++    void Add(u64 size) {
++        ++count;
++        bytes += size;
++    }
++};
++
++struct Interval {
++    Totals all, in_pool, out_pool, no_pool_known, first_upload, first_in_pool;
++    Totals recent, earlier, overlap_recent, overlap_earlier, unmatched;
++    Totals in_pool_recent, in_pool_matched;
++    std::map<u64, u64> out_buckets;
++    std::map<u32, u64> matched_fields;
++};
++
++struct Slot {
++    SlotFunction original{};
++    u64 calls{};
++    u64 reported_calls{};
++    u64 with_candidates{};
++    u64 first_ns{};
++    u64 last_ns{};
++    std::map<u64, u64> callers;
++};
++
++std::mutex mutex;
++u64 eboot_base{};
++u64 eboot_size{};
++u64 start_ns{};
++std::array<Slot, 2> slots; // 0: swap-in (vtable slot 12), 1: relocate (slot 14)
++std::map<u64, Candidate> candidates;
++std::vector<Range> ranges;
++std::unordered_set<u64> uploaded;
++Interval interval;
++Interval total;
++
++u64 Now() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++double Seconds(u64 ns) {
++    return ns ? double(ns - start_ns) * 1e-9 : -1.0;
++}
++
++bool Readable(u64 addr, u64 size) {
++    return addr >= 0x10000 && addr < 0x800000000000ULL &&
++           Core::Memory::Instance()->IsValidMapping(addr, size);
++}
++
++template <typename T>
++bool Read(u64 addr, T& out) {
++    if (!Readable(addr, sizeof(T))) {
++        return false;
++    }
++    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
++    return true;
++}
++
++std::string Hex(u64 addr, u32 size) {
++    std::string out;
++    for (u32 offset = 0; offset < size; offset += 8) {
++        u64 value{};
++        out += Read(addr + offset, value) ? fmt::format(" +{:x}={:#x}", offset, value)
++                                          : fmt::format(" +{:x}=?", offset);
++    }
++    return out;
++}
++
++using Found = std::vector<std::pair<u64, u32>>;
++
++/// Every qword that could name GPU data: a mapped 256-byte aligned pointer, or the 256-byte
++/// address field of a V#/T# descriptor.
++void Scan(u64 base, u32 size, u32 tag, Found& out) {
++    for (u32 offset = 0; offset < size; offset += 8) {
++        u64 value{};
++        if (!Read(base + offset, value) || value == 0) {
++            continue;
++        }
++        if ((value & 0xff) == 0 && value >= 0x100000000ULL && Readable(value, 0x100)) {
++            out.emplace_back(value, tag + offset);
++        } else if (value >> 40) {
++            const u64 decoded = (value & 0x3fffffffffULL) << 8;
++            if (decoded >= 0x100000000ULL && Readable(decoded, 0x100)) {
++                out.emplace_back(decoded, 0x2000 + tag + offset);
++            }
++        }
++    }
++}
++
++void ScanObject(u64 object, Found& out) {
++    Scan(object, ObjectScan, 0, out);
++    u64 info{};
++    if (Read(object + UploadInfo, info) && Readable(info, 8)) {
++        Scan(info, InfoScan, 0x1000, out);
++    }
++}
++
++u64 Intercept(u32 index, u64 return_address, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
++    Slot& slot = slots[index];
++    const u32 vtable_slot = index == 0 ? 12 : 14;
++    u64 n;
++    {
++        std::scoped_lock lock{mutex};
++        n = ++slot.calls;
++        ++slot.callers[return_address];
++        slot.last_ns = Now();
++        if (!slot.first_ns) {
++            slot.first_ns = slot.last_ns;
++        }
++    }
++
++    Found found;
++    ScanObject(a0, found);
++    u64 info{};
++    const bool have_info = Read(a0 + UploadInfo, info);
++    if (n <= 20) {
++        LOG_INFO(Loader,
++                 "stream probe: slot {} call {} at t+{:.1f} from {:#x} (eboot+{:#x}) rdi {:#x} "
++                 "args {:#x} {:#x} {:#x} {:#x} {:#x} info {:#x}",
++                 vtable_slot, n, Seconds(Now()), return_address, return_address - eboot_base, a0,
++                 a1, a2, a3, a4, a5, have_info ? info : 0);
++        LOG_INFO(Loader, "stream probe: slot {} call {} info before:{}", vtable_slot, n,
++                 have_info && Readable(info, 8) ? Hex(info, 0x40) : " unreadable");
++        LOG_INFO(Loader, "stream probe: slot {} call {} object:{}", vtable_slot, n, Hex(a0, 0x200));
++    }
++
++    const u64 result = slot.original(a0, a1, a2, a3, a4, a5);
++
++    ScanObject(a0, found);
++    if (n <= 20) {
++        u64 after{};
++        Read(a0 + UploadInfo, after);
++        LOG_INFO(Loader, "stream probe: slot {} call {} returned {:#x}, info after {:#x}:{}",
++                 vtable_slot, n, result, after,
++                 Readable(after, 8) ? Hex(after, 0x40) : " unreadable");
++    }
++    const u64 now = Now();
++    std::scoped_lock lock{mutex};
++    slot.with_candidates += !found.empty();
++    for (const auto& [address, field] : found) {
++        candidates[address] = Candidate{now, vtable_slot, field};
++    }
++    return result;
++}
++
++u64 PS4_SYSV_ABI SwapInThunk(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
++    return Intercept(0, reinterpret_cast<u64>(_ReturnAddress()), a0, a1, a2, a3, a4, a5);
++}
++
++u64 PS4_SYSV_ABI RelocateThunk(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
++    return Intercept(1, reinterpret_cast<u64>(_ReturnAddress()), a0, a1, a2, a3, a4, a5);
++}
++
++bool PlausibleRange(u64 begin, u64 size) {
++    return begin >= 0x100000000ULL && size >= 0x10000 && size <= 0x200000000ULL &&
++           Readable(begin, 1);
++}
++
++void ReadContiguous(u64 object, const char* kind, std::vector<Range>& out, bool log) {
++    u64 begin{}, size{};
++    const bool ok = Read(object + 0x48, begin) && Read(object + 0x10, size);
++    if (log) {
++        LOG_INFO(Loader, "stream probe:   contiguous ({}) obj {:#x} +48={:#x} +10={:#x}:{}", kind,
++                 object, begin, size, Hex(object, 0x60));
++    }
++    if (ok && PlausibleRange(begin, size)) {
++        out.push_back({begin, begin + size});
++        if (log) {
++            LOG_INFO(Loader, "stream probe:   -> range [{:#x}, {:#x}) {} MiB ({})", begin,
++                     begin + size, size >> 20, kind);
++        }
++    }
++}
++
++void ReadSweepable(u64 object, const char* kind, std::vector<Range>& out, bool log) {
++    u64 begin{}, end{};
++    if (!Read(object + 0xb8, begin) || !Read(object + 0xc0, end) || end <= begin ||
++        (end - begin) % 0x48 != 0 || (end - begin) / 0x48 > 0x10000 || !Readable(begin, 0x48)) {
++        if (log) {
++            LOG_INFO(Loader,
++                     "stream probe:   sweepable ({}) obj {:#x} +b8={:#x} +c0={:#x}: no pages", kind,
++                     object, begin, end);
++        }
++        return;
++    }
++    std::vector<u64> addresses;
++    for (u64 entry = begin; entry < end; entry += 0x48) {
++        u64 address{};
++        if (Read(entry + 0x20, address) && address >= 0x100000000ULL && Readable(address, 1)) {
++            addresses.push_back(address);
++        }
++    }
++    std::ranges::sort(addresses);
++    u64 page = 0;
++    for (size_t i = 1; i < addresses.size(); ++i) {
++        const u64 delta = addresses[i] - addresses[i - 1];
++        if (delta && (!page || delta < page)) {
++            page = delta;
++        }
++    }
++    if (!page || page > 0x4000000) {
++        page = 0x10000;
++    }
++    if (log) {
++        LOG_INFO(Loader,
++                 "stream probe:   sweepable ({}) obj {:#x}: {} entries, {} with address, page size "
++                 "{:#x}, lowest {:#x}, highest {:#x}",
++                 kind, object, (end - begin) / 0x48, addresses.size(), page,
++                 addresses.empty() ? 0 : addresses.front(),
++                 addresses.empty() ? 0 : addresses.back());
++        for (u64 entry = begin; entry < std::min(end, begin + 4 * 0x48); entry += 0x48) {
++            LOG_INFO(Loader, "stream probe:     page entry {:#x}:{}", entry, Hex(entry, 0x48));
++        }
++    }
++    if (!addresses.empty()) {
++        static std::map<u64, u64> lowest; // report thread only
++        u64& base = lowest.try_emplace(object, addresses.front()).first->second;
++        base = std::min(base, addresses.front());
++        out.push_back({base, base + (end - begin) / 0x48 * page});
++    }
++}
++
++void ReadPools(bool log) {
++    std::vector<Range> found;
++    u64 manager{}, settings{}, begin{}, end{};
++    Read(eboot_base + ManagerGlobal, manager);
++    Read(manager + 0xfcf68, settings);
++    Read(manager + 0xfcf78, begin);
++    Read(manager + 0xfcf80, end);
++    if (log) {
++        u64 pool_kib{};
++        u8 sweepable{}, virtual_pool{};
++        Read(settings + 0x48, pool_kib);
++        Read(settings + 0xb0, sweepable);
++        Read(settings + 0xb2, virtual_pool);
++        LOG_INFO(Loader,
++                 "stream probe: pools t+{:.1f} mgr {:#x} settings {:#x} PoolSize raw {:#x} ({} KiB "
++                 "as u32) UseSweepablePool {} SweepableUseVirtualPool {} entries [{:#x}, {:#x})",
++                 Seconds(Now()), manager, settings, pool_kib, static_cast<u32>(pool_kib), sweepable,
++                 virtual_pool, begin, end);
++        if (settings) {
++            LOG_INFO(Loader, "stream probe: settings raw:{}", Hex(settings + 0x40, 0x80));
++        }
++    }
++    if (begin && end > begin && end - begin <= 0x50 * 64) {
++        for (u64 entry = begin; entry < end; entry += 0x50) {
++            u64 pool{};
++            if (!Read(entry + 8, pool) || !Readable(pool, 8)) {
++                continue;
++            }
++            if (log) {
++                LOG_INFO(Loader, "stream probe: entry {:#x}:{}", entry, Hex(entry, 0x50));
++                LOG_INFO(Loader, "stream probe:  pool {:#x} +10870:{}", pool,
++                         Hex(pool + 0x10870, 0x80));
++            }
++            ReadContiguous(pool + 0x10888, "embedded", found, log);
++            ReadSweepable(pool + 0x10870, "embedded", found, log);
++            u64 object{};
++            if (Read(pool + 0x10888, object) && Readable(object, 0x60)) {
++                ReadContiguous(object, "pointer", found, log);
++            }
++            if (Read(pool + 0x10870, object) && Readable(object, 0xc8)) {
++                ReadSweepable(object, "pointer", found, log);
++            }
++        }
++    }
++    std::ranges::sort(found, {}, &Range::begin);
++    std::vector<Range> merged;
++    for (const Range& range : found) {
++        if (!merged.empty() && range.begin <= merged.back().end) {
++            merged.back().end = std::max(merged.back().end, range.end);
++        } else {
++            merged.push_back(range);
++        }
++    }
++    std::scoped_lock lock{mutex};
++    const bool first = ranges.empty() && !merged.empty();
++    ranges = std::move(merged);
++    if (log || first) {
++        std::string text;
++        u64 bytes = 0;
++        for (size_t i = 0; i < ranges.size(); ++i) {
++            bytes += ranges[i].end - ranges[i].begin;
++            if (i < 16) {
++                text += fmt::format(" [{:#x}, {:#x})", ranges[i].begin, ranges[i].end);
++            }
++        }
++        LOG_INFO(Loader, "stream probe: t+{:.1f} derived {} range(s), {} MiB:{}", Seconds(Now()),
++                 ranges.size(), bytes >> 20, text);
++    }
++}
++
++template <typename Map>
++std::string Top(const Map& map, size_t count, u64 subtract, int shift) {
++    std::vector<std::pair<u64, u64>> sorted(map.begin(), map.end());
++    std::ranges::sort(sorted, std::greater<>{}, &std::pair<u64, u64>::second);
++    std::string text;
++    for (size_t i = 0; i < std::min(count, sorted.size()); ++i) {
++        text += fmt::format(" {:#x}:{}", (sorted[i].first - subtract) << shift, sorted[i].second);
++    }
++    return text;
++}
++
++std::string Mb(const Totals& totals) {
++    return fmt::format("{}/{:.1f}MB", totals.count, double(totals.bytes) / 1e6);
++}
++
++void LogSummary(const char* label, const Interval& data) {
++    LOG_INFO(Loader,
++             "stream probe: {} t+{:.1f} refresh {} (first upload {}, of it in-pool {}); in-pool {} "
++             "out-of-pool {} no-pool-yet {}",
++             label, Seconds(Now()), Mb(data.all), Mb(data.first_upload), Mb(data.first_in_pool),
++             Mb(data.in_pool), Mb(data.out_pool), Mb(data.no_pool_known));
++    LOG_INFO(
++        Loader,
++        "stream probe: {} swap match: exact<=100ms {} exact older {} overlap<=100ms {} overlap "
++        "older {} none {}; in-pool matched<=100ms {} in-pool matched any {}",
++        label, Mb(data.recent), Mb(data.earlier), Mb(data.overlap_recent), Mb(data.overlap_earlier),
++        Mb(data.unmatched), Mb(data.in_pool_recent), Mb(data.in_pool_matched));
++    LOG_INFO(Loader, "stream probe: {} matched field:count{}", label,
++             Top(data.matched_fields, 8, 0, 0));
++    LOG_INFO(Loader, "stream probe: {} out-of-pool 16MiB bucket:bytes{}", label,
++             Top(data.out_buckets, 8, 0, 24));
++}
++
++void Report() {
++    for (u32 tick = 1;; ++tick) {
++        std::this_thread::sleep_for(std::chrono::seconds{2});
++        ReadPools(tick % 15 == 0);
++        if (tick % 5 != 0) {
++            continue;
++        }
++        std::scoped_lock lock{mutex};
++        for (u32 i = 0; i < slots.size(); ++i) {
++            Slot& slot = slots[i];
++            LOG_INFO(Loader,
++                     "stream probe: slot {} calls {} (+{}), with addresses {}, first t+{:.1f} last "
++                     "t+{:.1f}, callers eboot+off:count{}",
++                     i == 0 ? 12 : 14, slot.calls, slot.calls - slot.reported_calls,
++                     slot.with_candidates, Seconds(slot.first_ns), Seconds(slot.last_ns),
++                     Top(slot.callers, 5, eboot_base, 0));
++            slot.reported_calls = slot.calls;
++        }
++        LogSummary("10s", interval);
++        LogSummary("total", total);
++        interval = {};
++    }
++}
++
++void Apply(Interval& data, u64 address, u64 bytes, bool first, int pool, int match, bool exact,
++           u32 field) {
++    data.all.Add(bytes);
++    if (first) {
++        data.first_upload.Add(bytes);
++    }
++    if (pool < 0) {
++        data.no_pool_known.Add(bytes);
++    } else if (pool) {
++        data.in_pool.Add(bytes);
++        if (first) {
++            data.first_in_pool.Add(bytes);
++        }
++        if (match) {
++            data.in_pool_matched.Add(bytes);
++        }
++        if (match == 2) {
++            data.in_pool_recent.Add(bytes);
++        }
++    } else {
++        data.out_pool.Add(bytes);
++        data.out_buckets[address >> 24] += bytes;
++    }
++    if (!match) {
++        data.unmatched.Add(bytes);
++        return;
++    }
++    ++data.matched_fields[field];
++    Totals& totals = exact ? (match == 2 ? data.recent : data.earlier)
++                           : (match == 2 ? data.overlap_recent : data.overlap_earlier);
++    totals.Add(bytes);
++}
++
++} // Anonymous namespace
++
++void Install(const Module& module) {
++    if (!Enabled) {
++        return;
++    }
++    eboot_base = module.GetBaseAddress();
++    eboot_size = module.aligned_base_size;
++    start_ns = Now();
++
++    for (const u64 offset : TextureVtables) {
++        const u64 table = eboot_base + offset;
++        u64 swap_in{}, relocate{};
++        if (!Read(table + 12 * 8, swap_in) || !Read(table + 14 * 8, relocate) ||
++            swap_in != eboot_base + SwapInFunction || relocate != eboot_base + RelocateFunction) {
++            LOG_WARNING(Loader,
++                        "stream probe: vtable eboot+{:#x} does not match (slot 12 {:#x}, slot 14 "
++                        "{:#x}), not hooked",
++                        offset, swap_in, relocate);
++            continue;
++        }
++        auto* entries = reinterpret_cast<u64*>(table);
++        DWORD previous{};
++        if (!VirtualProtect(entries + 12, 3 * sizeof(u64), PAGE_READWRITE, &previous)) {
++            LOG_ERROR(Loader, "stream probe: VirtualProtect on the vtable failed ({})",
++                      GetLastError());
++            continue;
++        }
++        slots[0].original = reinterpret_cast<SlotFunction>(swap_in);
++        slots[1].original = reinterpret_cast<SlotFunction>(relocate);
++        entries[12] = reinterpret_cast<u64>(&SwapInThunk);
++        entries[14] = reinterpret_cast<u64>(&RelocateThunk);
++        DWORD unused{};
++        VirtualProtect(entries + 12, 3 * sizeof(u64), previous, &unused);
++        LOG_INFO(Loader, "stream probe: hooked slots 12 and 14 of vtable eboot+{:#x}", offset);
++    }
++    std::thread{Report}.detach();
++}
++
++void NoteRefresh(u64 address, u64 size, u64 upload_bytes) {
++    const u64 now = Now();
++    std::scoped_lock lock{mutex};
++    if (!start_ns) {
++        return;
++    }
++    const bool first = uploaded.insert(address).second;
++
++    int pool = -1;
++    if (!ranges.empty()) {
++        auto it = std::ranges::upper_bound(ranges, address, {}, &Range::begin);
++        pool = it != ranges.begin() && address < std::prev(it)->end;
++    }
++
++    // 0: no swap call named this memory, 1: one did earlier, 2: within the last 100 ms.
++    int match = 0;
++    bool exact = false;
++    u32 field = 0;
++    const auto consider = [&](const Candidate& candidate) {
++        const int value = now - candidate.time <= RecentNs ? 2 : 1;
++        if (value > match) {
++            match = value;
++            field = candidate.field;
++        }
++    };
++    if (const auto it = candidates.find(address); it != candidates.end()) {
++        exact = true;
++        consider(it->second);
++    } else {
++        for (auto next = candidates.lower_bound(address);
++             next != candidates.end() && next->first < address + size; ++next) {
++            consider(next->second);
++        }
++    }
++
++    Apply(interval, address, upload_bytes, first, pool, match, exact, field);
++    Apply(total, address, upload_bytes, first, pool, match, exact, field);
++}
++
++#else
++
++void Install(const Module&) {}
++
++void NoteRefresh(u64, u64, u64) {}
++
++#endif
++
++} // namespace Core::StreamProbe
+diff --git a/src/core/native_stream_probe.h b/src/core/native_stream_probe.h
+new file mode 100644
+index 000000000..374348298
+--- /dev/null
++++ b/src/core/native_stream_probe.h
+@@ -0,0 +1,25 @@
++// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "common/types.h"
++
++namespace Core {
++class Module;
++}
++
++/// Diagnostic only (NHLPORT_STREAM_PROBE=1): correlates texture refreshes with the game's
++/// TextureStreamingPool and the Rc2Ps4Texture swap-in / relocate calls.
++namespace Core::StreamProbe {
++
++extern const bool Enabled;
++
++/// Hooks the Rc2Ps4Texture vtable and starts the reporting thread. Eboot module only, after
++/// relocation.
++void Install(const Module& module);
++
++/// Classifies one texture cache upload. Call only when Enabled.
++void NoteRefresh(u64 address, u64 size, u64 upload_bytes);
++
++} // namespace Core::StreamProbe
+diff --git a/src/video_core/texture_cache/texture_cache.cpp b/src/video_core/texture_cache/texture_cache.cpp
+index f17f10a9a..76ca0d210 100644
+--- a/src/video_core/texture_cache/texture_cache.cpp
++++ b/src/video_core/texture_cache/texture_cache.cpp
+@@ -23,6 +23,7 @@
+ #include "common/hash.h"
+ #include "core/emulator_settings.h"
+ #include "core/memory.h"
++#include "core/native_stream_probe.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+ #include "video_core/page_manager.h"
+ #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+@@ -3217,6 +3218,10 @@ void TextureCache::RefreshImage(Image& image, bool expanding, u32 first_level) {
+ 
+     Diag::C::tc_refresh.fetch_add(1, std::memory_order_relaxed);
+     Diag::C::tc_refresh_bytes.fetch_add(upload_bytes, std::memory_order_relaxed);
++    if (Core::StreamProbe::Enabled) {
++        Core::StreamProbe::NoteRefresh(image.info.guest_address, image.info.guest_size,
++                                       upload_bytes);
++    }
+     const auto upload_start = measure ? Clock::now() : Clock::time_point{};
+     runtime.UploadImage(&image, buffer, image_copies);
+     if (measure) {

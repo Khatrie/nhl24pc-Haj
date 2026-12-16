@@ -11,6 +11,16 @@ starting anything; don't repeat a rejected experiment without new evidence. Test
 newest branch, 60 Hz CPU vs CPU, in-run A/B or ABBA, and every A/B switch is deleted once its
 test passes (Khat: plan for full native, no on/off switches except for testing).
 
+Baseline switch (Khat, 2026-12-16): from the ua7-* runs on, A/Bs run uncapped (game vblank 240 Hz,
+present Mailbox: runner -Vblank 240 -PresentMode Mailbox) and are compared only with other uncapped
+legs. All earlier numbers in this queue and the findings file are capped (60 Hz vblank, Fifo) and
+are history, not a reference. New reference: the off arm of the ua7 run (exe-combined1
+C000F4C99CF7, BUF at ARI, 3 legs, decide.py): <1500 draws 114.5 FPS, bind busy 7.85 ms, 8.65
+us/draw, p99 14.6, 3.1 frames >20 ms per 1k; 1500-2000: 72.3 FPS, 12.25 ms, 6.67 us, p99 26.3;
+2000-3000: 60.4 FPS, 15.33 ms, 6.65 us, p99 27.1, 44.7/1k; 3000+: 49.3 FPS, 18.85 ms, 6.01 us, p99
+34.6, 330/1k. Simulation does not follow the flips: the game clock ran 102-212 s per 32 s wall
+uncapped vs ~111 s per 15 s capped (stoppages make it noisy), so uncapped legs leave the match
+timing alone.
 Measurement rules (cloud review 2026-12-16, findings "Cloud review of the approach"): decide A/Bs on
 bind-thread busy ms per frame (`bt_busy_ms`), `bt_full_ms`, us/draw, slow-frame counts and p99 per
 draw bucket (< 1500, 1500-2000, 2000+, cinematic 3000+), not on capped FPS: the after-20 s rows sit
