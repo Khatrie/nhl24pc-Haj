@@ -130,6 +130,23 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    4,409 (22%), so the list step waits until the unmapped bindings are explained (claude
    developer, breakdown by kind and reason). Test-root warm cache (_frozen_user\cache) re-seeded
    from map-warm1 (version 11, no v10 copy kept, per Khat): builds before 2a start cold in roots.
+   2a committed 983e05e95 (unmapped were all vertex-table buffers: map is complete). 2b (list-step
+   pre-walk) verify FAILED: exe-walk1 50BCF7741DB1, 268.4M checks, 2,636 mismatches: T# bytes at
+   the source address changed between list start and the draw, at 0x11603fea00 (TextureStreamingPool
+   sweepable region) and 0x10d30xxxxx (probably op 37 tables). Only op 36 heap pages are frozen per
+   list; fix in progress: list-start reads only from the list's own op 36 heap, other sources read
+   at the draw, mismatch log names the op.
+   Correction: the mismatches were the pre-walk sharing sources between draws by a 64-bit hash of
+   (map, range values) without comparing the values; exact comparison + a guard on the values the
+   sources were built from fixed it: exe-walk6 9785FEF6FD5C verify 245.4M checks, 0 mismatches.
+   Uncapped ABBA 3/3 (PREWALK on vs off, same exe): pre-walk clearly worse in every bucket
+   (2000-3000 draws 8.46 vs 7.55 us/draw, bind busy 19.78 vs 17.94 ms, p99 43.5 vs 36.3; <1500
+   11.29 vs 10.56 us/draw). 2b is NOT committed (uncommitted in the working tree). Open, before any
+   2b work is kept: the OFF arm is itself much slower than phase 1's numbers (2000-3000 draws 7.55
+   us/draw vs 6.41-6.65 on exe-table1 / exe-combined1), so the 2b build adds cost even with the
+   pre-walk off (always-on list-step timers and logging, FreezeRecord saving handles always) or the
+   v11 warm-cache re-seed changed conditions. Next: same-day uncapped A/B of committed HEAD
+   (983e05e95) vs the 2b build with PREWALK=0 to separate the two, then decide 2b's shape.
    draw step const-only. Gate: list-step ms vs draw-step ms in cinematic frames; if the list step
    alone is > ~12 ms, workers will not help. Phase 3: secondary command buffers on one thread
    (identical output). Phase 4: 2 then 3 recording workers.
