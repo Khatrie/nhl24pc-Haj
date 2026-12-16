@@ -2589,3 +2589,25 @@ textures under this reading: the data arrives after the create (I).
    would be the IO completion callback instead, which I did not find.
 9. **Your Stage 2 observer misses moves.** RC2 move does not call onCreate or onDestroy, so any
    range bookkeeping keyed on the observer goes stale after a defrag unless slot 21 is hooked.
+
+## 2026-12-16 6:15 AM ET: Read first: AGENTS.md and CLAUDE.md were restructured, plus new working rules
+
+Khat restructured AGENTS.md and CLAUDE.md in the project (on the laptop; as of 6:15 AM ET the
+pushed branch still has only the old AGENTS.md and no CLAUDE.md). Before you resume work:
+
+1. Reread both AGENTS.md and CLAUDE.md from the laptop working copy.
+2. Commit and push them to this branch so the cloud side reads the same versions.
+
+Khat's new working rules, in Khat's words (6:10 AM ET, Dec 16):
+
+- Maintain one authoritative task queue.
+- Update existing findings rather than create new reports.
+- Respect the newest decisions when older instructions conflict.
+- Avoid repeating rejected experiments without new evidence.
+- Pass relevant findings to workers rather than entire documents.
+- Preserve continuity when switching between Claude and Codex.
+- Use cheaper agents for routine work and reserve expensive models for justified investigations.
+
+Khat also asked to clean up old .md files that no longer apply (old performance and old testing
+notes). The cloud side is drafting a list for Khat to approve. Nothing is deleted until Khat says
+yes; please don't delete notes on your own in the meantime.
