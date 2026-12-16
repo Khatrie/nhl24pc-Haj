@@ -36,6 +36,7 @@ bool PredictDepthTarget(u64 db_block, AttachmentRef& out);
 u64 ResolveDescriptorPage(u64 encoder, u32 heap, u32 page);
 
 class BindStats;
+class BindingMapLog;
 
 /// Stage 3 on the fork: pipelines from the fork's PipelineCache and bindings through the
 /// Rasterizer's resource resolve, both fed from the translator's native register state.
@@ -57,6 +58,7 @@ public:
 private:
     Rasterizer& rasterizer;
     std::unique_ptr<BindStats> bind_stats;
+    std::unique_ptr<BindingMapLog> map_log;
     std::unordered_map<const void*, GraphicsPipelineInfo> infos;
     std::unique_lock<std::mutex> lookup_lock;
 };

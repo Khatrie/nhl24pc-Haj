@@ -15,7 +15,7 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 10u; // nhlport: PS4 Pro 16-bit semantics
+static constexpr u32 ShaderBinaryVersion = 11u; // nhlport: SRT source paths
 static constexpr u32 ShaderMetaVersion = 8u; // nhlport: drop caches with broken preloads
 static constexpr u32 PipelineKeyVersion = 3u;
 static constexpr u32 NativePipelineKeyVersion = 4u;
@@ -588,7 +588,9 @@ bool Gcn::FetchShaderData::Deserialize(Serialization::Archive& ar) {
 void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer srt{ar};
 
-    srt.Write(this, sizeof(*this));
+    srt.Write(walker_func_size);
+    srt.Write(flattened_bufsize_dw);
+    srt.Write(sources);
     if (walker_func_size) {
         srt.Write(reinterpret_cast<void*>(walker_func), walker_func_size);
     }
@@ -597,8 +599,12 @@ void PersistentSrtInfo::Serialize(Serialization::Archive& ar) const {
 bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     Serialization::Reader srt{ar};
 
-    srt.Read(this, sizeof(*this));
+    srt.Read(walker_func_size);
+    srt.Read(flattened_bufsize_dw);
+    sources.clear();
+    srt.Read(sources);
 
+    walker_func = nullptr;
     if (walker_func_size) {
         walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
         ar.Advance(walker_func_size);

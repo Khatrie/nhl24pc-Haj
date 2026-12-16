@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <optional>
 #include <unordered_map>
 #include <boost/container/flat_map.hpp>
 #include <queue>
@@ -169,6 +171,27 @@ struct PassInfo {
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
+
+    // nhlport: the dword offsets of the pointers being walked, from the root's SGPR on; empty
+    // for one computed at run time. One SrtSource is recorded per emitted dword.
+    boost::container::small_vector<std::optional<u32>, 4> pointer_path;
+    std::vector<Shader::SrtSource>* sources{};
+
+    void NoteSource(const IR::Value& src_off_dw) {
+        Shader::SrtSource source{};
+        const bool known =
+            src_off_dw.IsImmediate() && pointer_path.size() <= 2 &&
+            std::ranges::all_of(pointer_path, [](const auto& step) { return step.has_value(); });
+        if (known) {
+            source.sgpr = static_cast<u8>(*pointer_path[0]);
+            source.depth = static_cast<u8>(pointer_path.size() - 1);
+            source.pointer_offset = source.depth ? *pointer_path[1] : 0;
+            source.offset = src_off_dw.U32();
+        } else {
+            source.dynamic = 1;
+        }
+        sources->push_back(source);
+    }
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -599,6 +622,8 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
     PassInfo::PtrUserList* use_list = pass_info.GetUsesAsPointer(subtree);
     ASSERT(use_list);
+    pass_info.pointer_path.push_back(off_dw.IsImmediate() ? std::optional<u32>{off_dw.U32()}
+                                                          : std::nullopt);
 
     // First copy all the src data from this tree level
     // That way, all data that was contiguous in the guest SRT is also contiguous in the
@@ -618,6 +643,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
             c.mov(r10d, dword[rdi + r10]);
         }
         c.mov(ptr[rsi + (pass_info.dst_off_dw << 2)], r10d);
+        pass_info.NoteSource(src_off_dw);
 
         SetFlatbufOffset(use, pass_info.dst_off_dw);
         pass_info.dst_off_dw++;
@@ -631,6 +657,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
 
     PopPtr(c);
+    pass_info.pointer_path.pop_back();
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
@@ -652,6 +679,8 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     info.srt_info.walker_func = c.getCurr<PFN_SrtWalker>();
     pass_info.dst_off_dw = NUM_USER_DATA_REGS;
     ASSERT(pass_info.dst_off_dw == info.srt_info.flattened_bufsize_dw);
+    info.srt_info.sources.clear();
+    pass_info.sources = &info.srt_info.sources;
 
     for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
         VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, c);

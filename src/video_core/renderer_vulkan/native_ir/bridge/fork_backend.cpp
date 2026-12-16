@@ -19,6 +19,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/perf_counters.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/native_ir/binding_map.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/bind_stats.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -531,6 +532,9 @@ ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} 
     if (Rc2BindStatsEnabled()) {
         bind_stats = std::make_unique<BindStats>();
     }
+    if (BindingMapLog::Enabled()) {
+        map_log = std::make_unique<BindingMapLog>();
+    }
 }
 
 ForkPipelines::~ForkPipelines() = default;
@@ -577,6 +581,9 @@ const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey& key,
     if (!pipeline || !pipeline->Handle()) {
         lookup_lock.unlock();
         return nullptr;
+    }
+    if (map_log) [[unlikely]] {
+        map_log->Note(key.pipeline, pipeline->GetStages());
     }
     const auto [it, is_new] = infos.try_emplace(pipeline);
     if (is_new) {

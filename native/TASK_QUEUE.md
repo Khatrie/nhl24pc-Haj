@@ -124,8 +124,12 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    Phase 1 done (exe-table1 3DDA3DF6B5EE): verify 141.6M checks 0 mismatches; image lookups 84.1%
    hits, 15.8% revalidated, 0.14% translated. Uncapped ABBA 3/3: 2000-3000 draws bind busy 15.10
    vs 15.75 ms and 6.41 vs 6.75 us/draw (both clear, -5%); <1500 and 1500-2000 us/draw level.
-   Default, A/B switch removed (NHLPORT_NATIVE_TABLE_VERIFY stays). Phase 2a (static source map,
-   ShaderBinaryVersion 11) written, unbuilt, in a stash until phase 1 is committed.
+   Default, A/B switch removed (NHLPORT_NATIVE_TABLE_VERIFY stays), f7e7193fd. Phase 2a (static
+   source map, ShaderBinaryVersion 11, uncommitted) built as exe-map1 A5EDDD766570; map-warm1
+   coverage over 940 pipelines: range 11,580, constant 3,968, nested/literal/dynamic 0, unmapped
+   4,409 (22%), so the list step waits until the unmapped bindings are explained (claude
+   developer, breakdown by kind and reason). Test-root warm cache (_frozen_user\cache) re-seeded
+   from map-warm1 (version 11, no v10 copy kept, per Khat): builds before 2a start cold in roots.
    draw step const-only. Gate: list-step ms vs draw-step ms in cinematic frames; if the list step
    alone is > ~12 ms, workers will not help. Phase 3: secondary command buffers on one thread
    (identical output). Phase 4: 2 then 3 recording workers.
