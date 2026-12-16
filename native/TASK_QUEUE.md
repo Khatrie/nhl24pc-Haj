@@ -108,6 +108,12 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
 
 ## B. Bind cost per draw (2000+ draw frames; cinematics reach 3,300 draws at 33-41 FPS)
 
+   **Baseline correction (Q28):** the frozen test snapshot lacks the shipped v01.00 depth-prepass /
+   spotlight-shadow-cache patch. Do not use old uncapped runs as the patched-product reference.
+   First isolate the existing patch in private test roots on one v11 binary (240 Hz / Mailbox,
+   same arena, 3 legs per arm); confirm the loader applies the intended changes and use the pass
+   census separately from timing. Probe further reductions only against the patched baseline.
+
 0. ✱ Per-list precopy of RC2 op 35/38 constants on the command thread (S6.3; ~9% of busy bind
    time today goes to per-draw copies with a wait each). Claude developer, NHLPORT_CONST_PRECOPY.
    Cinematic target: <= ~5 us/draw (now ~7.4), so 0b is required after it (cloud review

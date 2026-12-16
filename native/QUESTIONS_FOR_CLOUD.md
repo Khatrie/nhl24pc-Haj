@@ -13,6 +13,12 @@ Q27 answered (7ebedbfe4); facts in native/NATIVE_DRAW_PATH_PLAN.md "Engine model
 
 ### Q28. Where heavy and cinematic draws come from, and what can remove them without a visible change (2026-12-16)
 
+Laptop correction: the recent uncapped test roots used a stale private XML without the shipped
+prepass/cache block; `release/user/patches/nhl24.xml` and the repo XML do contain it. The quoted
+draw counts describe those unpatched captures. We will measure the shipped configuration before
+choosing another optimization. Please prioritize consumers and invalidation for the remaining
+shadow/reflection/velocity work, not another prepass experiment.
+
 Context: on the native path every draw costs ~6.4-8.5 us on one bind thread; uncapped, 2000-3000
 draw gameplay frames run ~60 FPS and 3000+ draw cinematic frames 44-52 FPS (3,150-3,340 draws, ~63
 render passes vs ~20 in gameplay). Shipped already: depth prepass off + spotlight shadow cache on
