@@ -1,5 +1,9 @@
 # G4GPU native work: state and next steps
 
+> **Superseded 2026-12-16.** The one task queue is now native/TASK_QUEUE.md on branch
+> claude/project-thread-2isqiy (section F holds the open G4GPU items from this file). Update that
+> queue, not this file. The slot RVA tables below stay here for reference.
+
 Kept current by the G4GPU session (worktree `C:\github\nhl24pc-g4gpu-claude`, build dir `build\`).
 GPU runs only under `C:\github\nhl24pc-test-roots\GPU_BUSY.txt`; the runner waits for the lock,
 any nhl24.exe and any ninja build.
