@@ -167,3 +167,27 @@ One question per line. Answers can go under each line or in a reply file.
   long thin white streaks are designed or a sign of bad pose matrices.
 - Q24 resolved by Khat: the blue/white sticks in the Vegas pregame crowd are the intro's designed
   party glow sticks (an animation), not a bug. No need to chase the transition pose block for it.
+- Q25 (results + native IR planner, laptop 2026-12-16): (a) Range-scoped invalidation
+  is in: image register/unregister and buffer readbacks now only invalidate cached
+  lookups over their own (256 KiB page) ranges instead of a global generation. Same
+  binary, same arena (ARI home), 2,000+ draw frames 53.24 vs 43.98 FPS, bind 16.60 vs
+  21.14 ms/frame, p99 35.2 vs 50.0; all three verifiers 0 mismatches. (b) Plain VMA
+  suballocation (non-dedicated, no pool) showed no FPS win and did NOT go black in 4
+  matches; reverted in favour of your 4.1-4.6 plan. (c) We split native IR execution:
+  the command thread now plans each draw (pipeline lookup + resource resolve, attachment
+  formats predicted from the CB/DB blocks) and the bind thread only binds/records.
+  100% of 7.1M draws planned, 0 key mismatches, bind CPU per draw -20..35%, but it is
+  2x slower because the planner must drain the bind queue before each list while any
+  queued write of unknown content is outstanding (~16 extra drains/frame). Queued
+  writes come from: deferred ResolvePendingReadbacks (readback destinations), DMA
+  CopyBuffer/CopyData, FillBuffer, CE DumpConstRam, query results. QUESTION: between an
+  RC2 command list being encoded and the GPU executing it, can any of these write into
+  memory the list's SRT walk reads (RC2 upload pages, descriptor heap pages, the
+  resource objects' T#/V#/S# words, shader headers)? In particular: does the game ever
+  DMA or GPU-write descriptors / constant tables that a later draw in the same frame
+  reads through user data? If none can, the planner only needs to drain when a queued
+  write overlaps the upload-page set or descriptor heap ranges.
+- Q26 (for your plan 4.6): TextureStreamingPool object (eboot 0x704b920): field offsets
+  for base and size, how to find the instance at run time, and the streamer's per
+  texture/mip completion point (function + register holding the resource) so we can
+  upload once instead of page-watching streamed textures.
