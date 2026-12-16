@@ -41,9 +41,13 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
 
 ## B. Bind cost per draw (2000+ draw frames)
 
-1. ○ Native IR planner split: make the planner drain only when a queued write overlaps RC2 upload
-   pages, descriptor heap pages or shader code ranges; count overlap hits per frame (Q25 rule).
-   Drop CE from the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
+1. ◐ Native IR planner split (`NHLPORT_NATIVE_IR_PLAN`, off by default, b645dc945): the command
+   thread plans each draw (pipeline + resources, attachment formats predicted from CB/DB), the bind
+   thread binds. 100% of 7.1M draws planned, 0 key mismatches, bind CPU per draw -20..35%, but 2x
+   slower overall while it drained before every list with any queued write (drain sites: InlineData
+   94%, CopyBuffer 5%). Now it drains only when a queued write overlaps an RC2 upload page, or a
+   16 KiB window at a descriptor table the planner reads (Q25 rule); counters log list and table
+   drains. Next: same-arena ABBA plan on/off. Drop CE from the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
    resource slot 21 (texture 0x3e920, buffer 0x44ae0) if resolved descriptors are kept across lists.
 2. ○ Profile the per-draw slow path into user-data walk, flatbuf build and guest buffer resolve on
    2000+ draw frames; cache only the part that dominates (Q19 part 6 order: per-frame guest
