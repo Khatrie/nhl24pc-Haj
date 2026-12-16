@@ -148,6 +148,15 @@ All runs below are in-run A/Bs unless marked otherwise.
   2026-12-16):** slow allocations 48 -> 2 per match and no black screen in 4 matches, but no FPS
   or first-20 s gain in the stall ABBA (pooled with the drain skip below). Removed; the image memory
   plan (pools by class with defined initial contents, task queue A) replaces it.
+- **Per-list precopy of RC2 op 35/38 constants on the command thread (NHLPORT_CONST_PRECOPY,
+  2026-12-16):** 99.6% of ring-backed constant binds hit (5.2-6.3M per match), 1.3-1.6 GB copied in
+  0.46-0.53 s per match on the command thread. Clean ABBA exe-precopy1 D60E3A84072A (BUF at ARI,
+  off2/on2/on3/off3): 2000+ draws 55.96 vs 57.31 FPS, bind 15.17 vs 14.38 ms, no gain (pc-on1/off1
+  ran during a worker's compile and are excluded). Profile pcprof1: Enqueue gone, but
+  GuestCopyWorker::EndBatch 3.4% + atomic wait 2.1% remain: they are Wake() notify syscalls for
+  ObtainBuffer -> SynchronizeMemory guest syncs of non-upload-page buffers, not constant copies
+  (the earlier 9% attribution was wrong). Kept off by default as the op 35 ring for native table
+  binding (dynamic offsets); lazy wake and a spinning worker stay rejected (see below).
 - **Skip the bind drain on an unforwardable guest wait when no queued write touches the dword
   (2026-12-16):** wait drains 7.4 -> 3.6 per frame, bind-thread busy time unchanged (17.06 vs
   17.03 ms in 2000+ frames), FPS no better. The drains are a symptom of a busy bind thread.
@@ -548,6 +557,44 @@ points at; op 35 goes in dynamic offsets. Native design: translate each list's t
 shader binding statically to (range, byte offset) per pipeline, and per draw only compute slot
 addresses and index the translated slots. Correction: an earlier note here said desc_copies = 0
 "in every program seen" from the 64/64 parse; the runtime stub count is the actual evidence.
+B4 measurement (bindprof3 folded, heavy seconds, 21,502 busy samples, innermost matching frame):
+per-draw translate/bind 38.9%, descriptor/command writes 12.4% (together ~51%, movable to parallel
+recorders once inputs are precomputed); copy worker/guest memory 14.4%, texture cache 6.8%,
+buffer cache 6.5%, page watches 3.3%, RC2 resource tables 3.3%, layout/barrier tracking 4.1%
+(~38%, shared state that 0b's per-list step must concentrate and mostly remove); pipeline cache
+10.3% (shared, read-mostly). Script: claude scratchpad b4.py. Conclusion: build 0b with a per-list
+step (all cache work) separate from a per-draw step that reads only translated slots and writes its
+own command buffer, so 2-3 recorders can share the ~51%.
+0b design (claude analyst, 2026-12-16, against the code):
+- Sharps today: the generated SRT walker (flatten_extended_userdata_pass.cpp PushPtr 569,
+  VisitPointer 588, GenerateSrtProgram 636) runs per draw through Info::RefreshFlatBuf
+  (info.h:174) from vk_pipeline_cache.cpp:952 (reuse) / :1764 (full); bindings read flat indices
+  (resource_patching_pass.cpp:166-205). A binding's source is static (user SGPR k + immediate
+  offset chain) unless the walker uses ComputeOffset; the paths are not recorded today (needs a
+  PersistentSrtInfo serialization change + ShaderBinaryVersion bump, vk_pipeline_serialization.cpp).
+- Translated slot key: image = 32-byte T# + binding is_depth/is_written/is_array/is_r128/mip mode;
+  sampler = S# after post-op + is_depth + border base. Value: ImageId, uid, backing, view, depth
+  redirect, generation, guest range, spec word. Validation as FindTexBind, once per epoch (list,
+  scheduler tick, image-set generation; the tick keeps tick_accessed_last current).
+- Per draw still: UpdateImage if dirty/streamed, feedback-loop flags, Transit unless layout+access
+  match, bound_images, descriptor write (identical-push skip stays rejected, M02).
+- Pipeline key without the walk: (RC2 pipeline, state digest, attachment formats, fetch V# bits,
+  ordered slot spec words; specialization.h:192), plus mip counts for dynamic-mip images; exclude
+  tessellated pipelines; needs the static map first.
+- Two steps: a list step (one thread, all shared caches: slot translation incl. UpdateImage /
+  uploads / ObtainBuffer and stream copies / page watches / vertex+index ranges, and a segment plan
+  that cuts at pass changes, transitions, copies and storage-writing draws with each segment's
+  barriers and layouts) and a draw step that reads only records, a per-chunk state snapshot,
+  translated slots and the pipeline map, and writes descriptors and commands. Ordered state:
+  layouts and buffer access (list step, per segment), render passes spanning lists (serial owner),
+  guest writes and page watches between lists (list step, current pending_writes rules),
+  DescriptorHeap (one per worker), stream buffer (list step or per-worker ring), CommandStream
+  (single producer; workers record their own command buffers), command pools (per worker),
+  pipeline cache (concurrent read on the phase 2 key, misses go serial).
+- Parallel form: secondary command buffers with dynamic-rendering inheritance per chunk; primary
+  records barriers, BeginRendering(secondary contents), ExecuteCommands in order.
+- Bound: ~24 ms of cinematic work at 3,300 draws -> serial ~9-12 ms + two workers ~6 ms each,
+  if they overlap (estimate, not measured).
 For gameplay alone, at ~6.1 us/draw, 2800 draws in 16.7 ms needs ~10% off: first the per-list constant precopy on the
 command thread (S6.3, ~9%), then the texture bind (15.4) and pipeline reuse (12.5) through native
 objects.

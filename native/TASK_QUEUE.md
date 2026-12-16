@@ -103,8 +103,18 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    Cinematic target: <= ~5 us/draw (now ~7.4), so 0b is required after it (cloud review
    2026-12-16: after this ABBA, B4's measurement, then 0b; B3 folds into 0b).
    pc-on1: 99.6% of ring-backed constant binds hit (5.22M hits, 18,945 misses), 1,311 MB copied
-   in 459 ms over the match on the command thread. ABBA in progress (exe-precopy1 D60E3A84072A).
-0b. ○ Native table binding (Q27, findings "Engine model"): per list, translate each heap slot once
+   in 459 ms over the match on the command thread. Clean ABBA: no gain (55.96 vs 57.31 FPS in
+   2000+ frames); the per-draw EndBatch/wake cost is ObtainBuffer guest syncs, not constants.
+   Off by default; reused by 0b. (findings, "Tried and rejected")
+0b. ○ Native table binding, two-step (design 2026-12-16 in findings "0b design"; phases 1-4 below
+   replace the sketch that follows). Phase 1: translated T#/S# slots, single thread, behind the
+   list-step / draw-step interface, NHLPORT_NATIVE_TABLE + _VERIFY (0 mismatches over a match),
+   est. 7-10% of busy bind. Phase 2: static (range, offset) map, per-list pre-walk, segment plan
+   (barriers/layouts per segment), buffers + vertex/index in the list step, slot-based pipeline key;
+   draw step const-only. Gate: list-step ms vs draw-step ms in cinematic frames; if the list step
+   alone is > ~12 ms, workers will not help. Phase 3: secondary command buffers on one thread
+   (identical output). Phase 4: 2 then 3 recording workers.
+   Earlier sketch (Q27, findings "Engine model"): per list, translate each heap slot once
    (32-byte wrapper descriptor -> view/sampler/buffer, cache by content across lists); per
    pipeline, map each shader binding to (range, byte offset) from its A records and the shader's
    SRT reads; per draw, slot address = shadow[range] + offset -> translated slot, no flattened
