@@ -75,13 +75,27 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    1f4c274ad, override parts of f9bbb2101 / a3e4807c3 / df718b0b7), Coyotes crest hiding, the
    texture dumper (DumpImageToDisk, NHLPORT_DUMP_*), and the Be a Pro portrait override (2cf4f4495,
    a8373c1f8; does not work, redo after full native). Keep anisotropic/LOD bias, alt_tile, depth
-   alias and barrier fixes. Visual check: stock Arizona branding.
+   alias and barrier fixes. Done in the working copy (texture_cache.cpp 3,734 -> 2,591 lines).
+   Kept: controller prompt packs (Khat's launcher prompt_layout, used by the tests); their hash
+   readback no longer calls scheduler.Finish() (download, hash in a DeferOperation callback,
+   override uploaded a frame or two later).
+2. ○ Native prompt packs: replace prompt textures at RC2 resource creation (observer onCreate
+   name/identity, S6.1) instead of hashing uploads. Needs the prompt textures' RC2 names.
 
 ## B. Bind cost per draw (2000+ draw frames; cinematics reach 3,300 draws at 33-41 FPS)
 
 0. ✱ Per-list precopy of RC2 op 35/38 constants on the command thread (S6.3; ~9% of busy bind
    time today goes to per-draw copies with a wait each). Claude developer, NHLPORT_CONST_PRECOPY.
    Cinematic target: <= ~5 us/draw (now ~7.4), so B3 is required after it.
+   pc-on1: 99.6% of ring-backed constant binds hit (5.22M hits, 18,945 misses), 1,311 MB copied
+   in 459 ms over the match on the command thread. ABBA in progress (exe-precopy1 D60E3A84072A).
+0b. ○ Native table binding (Q27, findings "Engine model"): per list, translate each heap slot once
+   (32-byte wrapper descriptor -> view/sampler/buffer, cache by content across lists); per
+   pipeline, map each shader binding to (range, byte offset) from its A records and the shader's
+   SRT reads; per draw, slot address = shadow[range] + offset -> translated slot, no flattened
+   user data walk, T# hashing or texture-cache lookup. Verify mode against the current path.
+   Cloud checks still open: draws per pass name cinematic vs gameplay (NHLPORT_RC2_BIND_STATS
+   per-pass breakdown); +0x148 rewrites mid-frame with a positive control; op 38 = op 35.
 
 1. ◐ Native IR planner split (`NHLPORT_NATIVE_IR_PLAN`, off by default, b645dc945): the command
    thread plans each draw (pipeline + resources, attachment formats predicted from CB/DB), the bind

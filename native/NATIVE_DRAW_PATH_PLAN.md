@@ -454,6 +454,25 @@ at 3,150-3,340 draws and ~63 render passes (gameplay ~1,000 and ~20), bind 22-24
 GPU ~11 ms, guest jobs 73-79 ms/frame; 135-138 s the same at 2,670-3,160 draws. Each window opens
 with a streaming burst (13-16 MB refresh, 7-8 new images). Bind-limited, not a 30 FPS cadence.
 60 FPS there needs bind <= ~5 us/draw, i.e. >= 30% off, so the native object work (B3) is required.
+Engine model that the native bind should follow (Q27 answer 7ebedbfe4 + runtime, 2026-12-16):
+the RC2 pipeline's ApplyResourceMeta program (pipeline+0x60, built once in createPipeline 0x15f60,
+never rewritten, C) makes each draw's flat table from a template plus records A (pointer
+`shadow[range] + offset` into a bound op 36/37 table), B (table self-pointer), C (V# from an op 35
+value), D (per-draw copy of 16/32 bytes from a bound table) and E (per-pipeline fixed V#).
+Runtime: NativeRegs::SetUserData stubs any pipeline with D or E records, and defaults runs report
+stubs=0 skipped=0 over 8.03M native draws, so in NHL 24 every executed pipeline uses only A/B/C:
+no descriptor is copied per draw; shaders read T#/S#/V# through pointers into the list's heap
+pages. Those pages are filled once per list at execute (0x39d10) from the chain at list+0x98,
+whose pointers are eboot wrapper descriptors `obj+0x148` (not RC2 view objects); writers of
++0x148: view build 0x5c1c340, slot 12 swap-in 0x5c1d440, vf34 alias 0x5c1d7a0, 0x5c1e360 and four
+unclassified (Q27 table). Op 36 handles are per-list running offsets (`k<<41|count<<25|page|heap`),
+not identities; the shadow persists across pipeline changes. The PRX replays lists in order and
+does not batch draws (C). So: exact key = pipeline + the 32-byte slot contents each read range
+points at; op 35 goes in dynamic offsets. Native design: translate each list's table slots once
+(32-byte content -> image view / sampler / buffer, cached across lists by content), map each
+shader binding statically to (range, byte offset) per pipeline, and per draw only compute slot
+addresses and index the translated slots. Correction: an earlier note here said desc_copies = 0
+"in every program seen" from the 64/64 parse; the runtime stub count is the actual evidence.
 For gameplay alone, at ~6.1 us/draw, 2800 draws in 16.7 ms needs ~10% off: first the per-list constant precopy on the
 command thread (S6.3, ~9%), then the texture bind (15.4) and pipeline reuse (12.5) through native
 objects.
