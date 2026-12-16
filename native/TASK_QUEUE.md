@@ -46,7 +46,15 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    Never alias the D32S8 / R32F pair.
 6. ◐ Streamed textures without page watches (plan 4.6). bindprof3: the remaining slow frames are
    bursts of ~26 first uploads (58 MB) per frame 8-18 s after the faceoff (findings, "What is left
-   after pools"). Probe in progress (claude developer, NHLPORT_STREAM_PROBE). First, at run time: read settings +0xb0 /
+   after pools"). Probe `NHLPORT_STREAM_PROBE` (src/core/native_stream_probe.*, uncommitted in
+   the laptop working copy). stream-probe1: vtable 0xa4b11e8 matched eboot-relative (base 0x5600000)
+   but slots 12/14 got 0 calls; a second vtable at eboot+0xa4b1478 holds the same two functions
+   (probably the one used). Pool read: PoolSize 1050 MiB, sweepable on; sweepable object is a
+   pointer at pool+0x10870, 537 pages of 2 MiB, ~[0x1160000000, 0x11a3200000); small pool 64 x 64 KiB
+   at 0x1140000000; pool+0x10888 contiguous reading is wrong. First uploads in the burst window are
+   only partly in-pool (counted pages with addresses only); large ones also near 0x1218000000, and
+   steady re-uploads at 0x1100000000 ~1.7 GB / 10 s. Next: run stream-probe2 on
+   exe-stream2 (2A090598C0FB, hooks both vtables, counts the whole region). First, at run time: read settings +0xb0 /
    +0xb2 for the backing, and log calls to Rc2Ps4Texture slot 12 0x5c1d440 and slot 14 0x5c1d5a0
    with return addresses during a match to confirm the completion point (Q26, ~60% sure).
 7. ○ Texture refresh copies off the bind thread (bind-prof2 targets).
