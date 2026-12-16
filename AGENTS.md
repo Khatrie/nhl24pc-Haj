@@ -7,7 +7,7 @@
 - Measure verified progress per token, not agent count or elapsed time.
 
 ## Startup and shared ownership
-- Inspect git status, branch and relevant commits; read AGENT_HANDOFF.md and relevant sections of PROJECT_STATUS.md, PERFORMANCE_TASKS.md, PERFORMANCE_FINDINGS.md and PERFORMANCE_ROADMAP.md. Do not read all historical material by default.
+- Inspect git status, branch and relevant commits; read native/TASK_QUEUE.md (the one task queue) and the relevant sections of native/NATIVE_DRAW_PATH_PLAN.md (findings, including "Tried and rejected"). Do not read all historical material by default.
 - Record provider, assignment, file ownership and benchmark ownership before substantial work. Coordinate overlapping changes through separate worktrees or branches. Never overwrite or commit another agent's unfinished changes.
 - Treat both providers' evidence equally. Resume existing investigations instead of repeating them; independently verify only when needed.
 
