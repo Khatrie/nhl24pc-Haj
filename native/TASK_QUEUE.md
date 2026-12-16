@@ -28,14 +28,19 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    class and memory type, zeroed on first GetBarriers via the upload command buffer. ABBA
    (exe-pools1 4E19694EBD4B, BUF at ARI, 2 legs each): first 20 s 58.83 vs 57.50 FPS, p99 22.8 vs
    29.0; 2000+ draws 57.47 vs 57.48; allocations over 4 ms 0 vs 3-8; visuals clean (anthem,
-   faceoffs, replay). Open before default: grow-ahead falls behind in bursts (243 / 661 images
-   without room in a match) and 500-800 MiB of block slack (1.2 GiB blocks, 450 MiB used in menus).
-2. ◐ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
+   faceoffs, replay). Then fullest-block-first placement and a quarter-block size cap: images
+   without room 243-661 -> 2, dedicated 196-459 -> 1. ABBA exe-pools2 A63BBE7D4452, BUF at ARI,
+   3 on / 2 off: first 20 s 57.92 vs 57.01 FPS, p99 26.1 vs 30.0; 2000+ draws 58.00 vs 57.39, p99
+   23.4 vs 27.0; after 20 s 59.81 vs 59.56; GPU busy unchanged. Default now, switch removed.
+   Open: ~0.8-1 GiB free inside blocks (2.4 GiB blocks, 1.4-1.8 GiB used); one leg in five hit
+   the 8 GiB card's heap budget (1639 refused growths, 68 fallbacks to dedicated). Next: smaller
+   blocks or retiring sparse blocks by moving their few images (GC already frees them).
+2. ✓ Every pooled image starts defined: clear colour/storage/MSAA to 0, depth 0.0 / stencil 0, new
    SetBackingSamples backings and skipped mips too (plan 4.2). Before building, the cheap check:
    one match with the pool build zero-filled, one with the current build NaN-filled (plan 5.1).
    Note: plain VMA suballocation without a pool did not go black in 4 matches (2026-12-16).
-3. ○ GC counts free pool bytes as free (`vmaCalculatePoolStatistics`) (plan 4.5).
-4. ○ A/B on the newest branch: opening 20 s slow-frame count, vma_image_create_ns, dedicated count
+3. ✓ GC counts free pool bytes as free (`vmaCalculatePoolStatistics`) (plan 4.5).
+4. ✓ A/B on the newest branch: opening 20 s slow-frame count, vma_image_create_ns, dedicated count
    (`NHLPORT_IMAGE_ALLOCATION_STATS=1`), VRAM peak, visual check at opening, faceoff and first replay.
 5. ○ Transient key pool for Ps4TransientTexturePool images, pre-created at match load (plan 4.4).
    Never alias the D32S8 / R32F pair.
@@ -57,7 +62,11 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    drains. ABBA plan3 (EFB323B2F1C2, BUF at ARI): 0 list and 0 table drains in 140k lists, yet
    plan on 37.85 vs 57.25 FPS in 2000+ frames, first 20 s 41.48 vs 57.67. The command thread goes
    3 -> 16-17.6 ms per heavy frame while bind stays 15.7-18.1 ms: the work is duplicated, not moved.
-   Next: bind-thread profile with plan on to find what the bind side still redoes. Drop CE from
+   Code reading: the planner moves only pipeline lookup and V#/T# decode (ResolveResources); the
+   bind thread still runs FindTexBind per stage and the full BindNativeDraw (texture cache, buffer
+   obtain, descriptor writes), and still walks the IR. Planning runs synchronously on the command
+   thread before DeferOp, so a big list is planned (~13 ms) then bound (~15 ms) in series. The split
+   moves the wrong work; parked until B2 shows which bind part dominates and is movable. Drop CE from
    the writer list and add a counter or assert at liverpool.cpp DumpConstRam. Hook RC2
    resource slot 21 (texture 0x3e920, buffer 0x44ae0) if resolved descriptors are kept across lists.
 2. ○ Profile the per-draw slow path into user-data walk, flatbuf build and guest buffer resolve on

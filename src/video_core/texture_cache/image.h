@@ -63,7 +63,7 @@ struct UniqueImage {
         return *this;
     }
 
-    /// With allow_pool the image may be placed in a shared block (NHLPORT_IMAGE_POOLS) and then
+    /// With allow_pool the image may be placed in a shared block and then
     /// has undefined contents until the owner initializes it, see pooled.
     void Create(const vk::ImageCreateInfo& image_ci, bool allow_pool = false);
 

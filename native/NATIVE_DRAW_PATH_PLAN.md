@@ -692,6 +692,20 @@ confirm" list: `git show 13e45b96:native/CLOUD_ANSWERS.md`, search for the quest
   final on return, upload `[rdi+0x1c0]` once); slot 14 0x5c1d5a0 = relocate (a move, not a new
   upload). The RC2 create is not a safe upload point for streamed textures.
 
+#### Image pools as built (4.1, 4.2, 4.5; 2026-12-16, default)
+
+- One-block VMA pools per (class, memory type): attachment 128 MiB, other 64 MiB, images up to a
+  quarter block; VMA locks a pool while it grows, so a thread creates whole one-block pools and
+  keeps one empty per bucket (none over the heap budget). Fullest block first. Larger images and
+  requiresDedicatedAllocation images keep vmaCreateImage.
+- Pooled images and SetBackingSamples backings are zeroed at their first GetBarriers in the upload
+  command buffer (submitted ahead of the main buffers); block-compressed ones by copy from a zero
+  buffer; full-image colour uploads skip it. No black screen in 9 matches.
+- GC subtracts free pool bytes from heap usage.
+- Results: image allocations over 4 ms 3-8 -> 0 per match; first 20 s p99 30.0 -> 26.1, 2000+
+  draw p99 27.0 -> 23.4 (TASK_QUEUE A1). Half-block cap with first-fit left 243-661 images per
+  match without room and went over budget sooner; do not return to it.
+
 #### Image memory plan (cloud, 2026-12-16 2:45 AM, current; numbering kept: 4.x, 5)
 
 **4.1 Pools by class (C for the VMA behaviour, I for the sizes).**

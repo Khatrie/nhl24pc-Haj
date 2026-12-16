@@ -123,11 +123,6 @@ struct RecycledImage {
     bool pooled;
 };
 
-bool PoolsRequested() {
-    static const auto mode = Diag::ReadSwitch("NHLPORT_IMAGE_POOLS", Diag::SwitchMode::Off);
-    return mode == Diag::SwitchMode::On || (mode == Diag::SwitchMode::Ab && Diag::AbArmOn());
-}
-
 std::atomic<u64> dedicated_allocations{};
 std::atomic<u64> slow_image_allocations{};
 
@@ -158,7 +153,7 @@ public:
                                                 vk::ImageUsageFlagBits::eDepthStencilAttachment));
         const u64 block_size = is_target ? TargetBlockSize : UniqueImage::TexturePoolBlockSize;
         const u64 size = requirements.get<vk::MemoryRequirements2>().memoryRequirements.size;
-        if (size > block_size / 2) {
+        if (size > block_size / 4) {
             return false;
         }
 
@@ -190,7 +185,18 @@ public:
         if (image_result != vk::Result::eSuccess) {
             return false;
         }
+        // Fullest block first, so lightly used blocks drain and the thread can retire them.
+        by_use.clear();
         for (const VmaPool pool : bucket->blocks) {
+            VmaStatistics stats{};
+            vmaGetPoolStatistics(allocator, pool, &stats);
+            by_use.emplace_back(stats.blockBytes - stats.allocationBytes, pool);
+        }
+        std::ranges::sort(by_use);
+        for (const auto& [free_bytes, pool] : by_use) {
+            if (free_bytes < size) {
+                continue;
+            }
             const VmaAllocationCreateInfo alloc_ci = {
                 .flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT,
                 .pool = pool,
@@ -337,8 +343,11 @@ private:
             retired.push_back({pool, block_size, Clock::now()});
             return true;
         });
-        if (empty >= wanted || usage + block_size > budget ||
-            Clock::now() < buckets[index].retry_after) {
+        if (empty >= wanted || Clock::now() < buckets[index].retry_after) {
+            return;
+        }
+        if (usage + block_size > budget) {
+            ++over_budget;
             return;
         }
         lk.unlock();
@@ -380,10 +389,11 @@ private:
         }
         LOG_INFO(Render,
                  "Image pools: {} pooled images, {} blocks, {} MiB in blocks, {} MiB used, {} "
-                 "dedicated allocations, {} allocations over 4 ms, {} without room",
+                 "dedicated allocations, {} allocations over 4 ms, {} without room, {} growths "
+                 "over budget",
                  images, blocks, block_bytes >> 20, used_bytes >> 20,
                  dedicated_allocations.load(std::memory_order_relaxed),
-                 slow_image_allocations.load(std::memory_order_relaxed), misses);
+                 slow_image_allocations.load(std::memory_order_relaxed), misses, over_budget);
     }
 
     std::mutex mutex;
@@ -398,6 +408,8 @@ private:
         u32>
         memory_types;
     u64 misses{};
+    u64 over_budget{};
+    std::vector<std::pair<u64, VmaPool>> by_use;
     std::jthread thread;
 };
 
@@ -522,7 +534,7 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci, bool allow_pool) {
     VkImage unsafe_image{};
     VmaAllocationInfo alloc_info{};
     using Clock = std::chrono::steady_clock;
-    const bool use_pools = allow_pool && PoolsRequested();
+    const bool use_pools = allow_pool;
     const bool measure = Diag::Enabled() || allocation_stats || use_pools;
     const auto start = measure ? Clock::now() : Clock::time_point{};
     pooled = use_pools && ImagePools::Get().Allocate(device, allocator, image_ci, unsafe_image,
