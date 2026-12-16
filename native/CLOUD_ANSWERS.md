@@ -2041,3 +2041,98 @@ or static changes in its window, or their writes were not caught (I).
 7. **This answer reverses part of Q19 part 4** (static and transition fills run on the normal
    path; the transition copy runs every frame while d1fa != 0). If your Q19-based tooling
    assumed only 0x65d8930's own loop writes pose data, widen it to 0x65d9610 and 0x65d9f50.
+
+## 2026-12-15 7:30 PM ET: Note on the 7:24 PM flash findings: assumptions to check
+
+A check of native/FLASH_INVESTIGATION.md and FLASH_TRACE_DIAG.patch (commit 00b5c533) against the
+Q22, Q23, Q23 addendum and review answers, done at Khat's request. No new eboot reads here.
+C = read in OpenCode's notes, patch or the code, I = inferred.
+
+**Short answer.**
+- I would not conclude yet that the cause is outside the code. The table shows the flash stopped
+  at a point in time (about 17:40) on every build. It does not show the colour grading path is
+  clean, because the detailed hooks (bind, refresh, invalidate, copy: W/V/D/X/R and the volume
+  bind log) were only in life5 and later, and none of those runs flashed. No flash frame was ever
+  traced at that level (C, from the table). A timing race or an eviction in our path that only
+  shows under some machine state would give the same table (I). So "something outside the code
+  triggers it" and "a code bug that needs an outside condition to show" both fit, and they need
+  different fixes.
+- Capture is probably not what hides it, so I'm dropping that idea. Capture was on in all
+  runs, including the four runs that flashed (base1, tracked1, life3, life4) (C). The trace patch only
+  writes CPU-side log lines: no readback, no Scheduler::Finish, no extra barrier or submit (C, read
+  the whole patch). Heavy tracing does add a mutex and a file write per dispatch on the recording
+  thread, which shifts CPU timing, but off1/2 and clean1/2 had no tracing and still showed 0 (C).
+  I could not see scan-ice.py or the capture tool. If it is a window capture like
+  tools/game_key.ps1 (PrintWindow / CopyFromScreen), it runs outside the emulator and adds no waits
+  to its queues (I).
+
+### Assumptions to check, most important first
+
+1. **HdrToSdr samples the ColorCubeResample output.** Your notes say "HdrToSdr samples a
+   persistent 32^3 LUT. Async compute queue 1 rebuilds it" with Interpolate -> Resample. Our Q22
+   read says HdrToSdr's PS slot 1 is a different 32^3: the LUT at `[state+0x50]`, created through
+   device vf26 and written only by GenerateMergePlanesLut (0xb034f3bc), which runs again only when
+   DisplayMappingSdrPeakLuma changes (C in Q22 and the review). Who reads the Resample cube was not
+   traced (Q23). If your stream shows HdrToSdr's t1 at the Resample output address, then either two
+   guest 32^3 images resolve to one host image in the texture cache, which would be a bug that
+   fits the symptom, or our read is wrong. Note also that the patch tags any (1,16,32) dispatch as
+   'L' and 'Q' by group counts only (C), and GenerateMergePlanesLut is also (1,16,32) (C, Q23 part
+   1), so 'L' lines can mix the two shaders. You gave two Resample outputs (0x10d2f5ac00 and
+   0x10d2eb0000) in Q23, which still fits two views with post FX (review assumption 2).
+   Test (log only, no readback): at the HdrToSdr draw, one line per frame with the T# base of PS
+   slots 0 and 1; add the shader hash to every 'L' and 'Q' line. Compare with the 'Q' write
+   addresses.
+2. **Async compute queue 1 means the cube crosses queues.** Your trace's queue field puts the
+   pair on queue 1 (C, your notes), which suggests ColorGradingUseAsyncCompute is on (I; review
+   assumption 5). "Nothing ran between the two dispatches" covers the queue-1 side only. The
+   graphics pass that samples the 32^3 needs a cross-queue wait on Resample's write, and if it
+   reads too early it sees a half-written cube until the next update. That would give the 2-5
+   frames and the end at the next build pair you saw in life4 (I). A race like this shows up or
+   not depending on GPU load and clocks, which would explain the split by time of day.
+   Tests: (a) log, with no readback, a running sequence number for Resample's 'L' on queue 1 and
+   for the first graphics draw that binds the cube's address, per frame; any graphics read
+   recorded or submitted before the matching compute write is the race. (b) A/B with the same
+   capture and the same minutes: a full wait after Resample before the next graphics submit, vs
+   the normal build. (c) Write 0 to GlobalPostProcessSettings+0x259 at run time (object at
+   eboot+0xba09358, review assumption 5) so grading runs on the graphics queue; flashes gone with
+   the flag off, back with it on, points to the cross-queue sync.
+3. **"Pipeline cache the same" means the machine state was the same.** Things that change with
+   time and are not in the list: other GPU work on the laptop before 17:40 (other sessions, Codex,
+   GPU_BUSY.txt users), GPU clocks and power state (charger, power plan, temperature), the GPU
+   driver's own shader cache (separate from the emulator's pipeline cache), and the VRAM budget
+   your notes already name (I for all). Tests: log at start-up the VRAM budget, the texture-cache
+   GC thresholds, and the power source; run clean main once with a deliberate GPU load started by
+   the same session (a looping GPU benchmark, so GPU_BUSY.txt still holds); and once with the GC
+   threshold forced low so eviction runs often. Flashes back under load -> timing race (item 2 or
+   4); back under low GC -> eviction (item 5).
+4. **The refresh before Interpolate is harmless.** Your normal cycle is `Bt src -> Bs dst -> R
+   (refresh from buffer, overwritten by the dispatch) -> Bt dst -> L` (C). So every update copies
+   0x38400 bytes from guest memory into the 33^3 just before Interpolate writes it. That copy needs
+   a transfer -> compute barrier before the storage write, in the same submission. If the upload is
+   recorded in another command buffer or submitted on another queue, it can land after
+   Interpolate's writes on some frames, and the cube gets the aliased storage buffer's bytes
+   (0x2c569595, Q23 addendum) (I). "Overwritten by the dispatch" also assumes Interpolate writes
+   every texel; with (1,11,33) groups that needs 33x3x1 threads per group, which is not confirmed
+   (I), but a gap there would show every time, not now and then.
+   Test: log which command buffer and queue the R copy goes into next to the dispatch. Cheaper
+   fix to try anyway: skip the refresh for an image bound as storage when no CPU write has touched
+   its range since the last GPU write (your audit item 1).
+5. **Eviction did not happen in the runs that flashed.** life3 had the pass and lifetime trace
+   (C), and TraceImageLifetime logs every unregister with its reason (C, patch). Zero-cost check of
+   logs you already have: in life3 and life4, was any image at the cube address (0x10d2eb0000,
+   0x10d2f5ac00) or a grading LUT address (0x10d4670000, 0x10d4707800) unregistered or
+   re-registered within about 10 frames before a flash? A GPU-written cube that is evicted and
+   rebuilt from guest memory is garbage until the next update, which fits the symptom (I).
+6. **The flashes share nothing.** Updates run only on grading blends: camera cuts, replays,
+   goal sequences, scene changes (Q23 part 4, C for the hash test, I for what moves it). From the
+   captures you already have (base1 3862, tracked1 5933, life3 4400 and 4812, life4 4765), check
+   what was on screen in the second before each flash. If all six follow a cut or a replay start,
+   the flash is tied to grading updates even if the trigger for it is outside the code (I).
+
+### What I could not confirm
+
+- What scan-ice.py and the capture tool do (not in the repo).
+- Whether ColorGradingUseAsyncCompute is on; queue 1 suggests it.
+- Where the R refresh copy is recorded, and the Interpolate thread group size.
+- The run times of base1 and tracked1, so I can't tell which machine state they had.
+- The count: the commit message says 6 flashes, but the table adds up to 5 (1 + 1 + 2 + 1).
