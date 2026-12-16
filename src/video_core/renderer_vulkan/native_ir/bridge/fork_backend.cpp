@@ -80,6 +80,21 @@ vk::SampleCountFlagBits ToSamples(u32 n) {
     return static_cast<vk::SampleCountFlagBits>(std::max(n, 1u));
 }
 
+VideoCore::TextureCache::ImageDesc DescribeColor(u64 block, const AmdGpu::ColorBuffer& cb) {
+    return {cb, AmdGpu::CbDbExtent{.raw = RdGuest<u32>(block, CbOffExtent)}};
+}
+
+VideoCore::TextureCache::ImageDesc DescribeDepth(u64 block, const AmdGpu::DepthBuffer& db) {
+    const auto view = RdGuest<AmdGpu::DepthView>(block, DbOffDepthView);
+    const VAddr htile = VAddr{RdGuest<u32>(block, DbOffHtileBase)} << 8;
+    const AmdGpu::CbDbExtent hint{.raw = RdGuest<u32>(block, DbOffExtent)};
+    AmdGpu::DepthControl ctl{};
+    ctl.depth_enable = 1;
+    ctl.depth_write_enable = 1;
+    ctl.stencil_enable = db.StencilValid() ? 1 : 0;
+    return {db, view, ctl, htile, hint};
+}
+
 bool ConsumeAttachmentClear(VideoCore::TextureCache& cache, VAddr address, u32 slice) {
     if (!address || slice >= 32 || !cache.IsMetaCleared(address, slice)) {
         return false;
@@ -89,6 +104,32 @@ bool ConsumeAttachmentClear(VideoCore::TextureCache& cache, VAddr address, u32 s
 }
 
 } // Anonymous namespace
+
+bool PredictColorTarget(u64 cb_block, AttachmentRef& out) {
+    const auto cb = RdGuest<AmdGpu::ColorBuffer>(cb_block, 0);
+    if (!cb) {
+        return false;
+    }
+    const auto desc = DescribeColor(cb_block, cb);
+    out.format = desc.view_info.format;
+    out.samples = ToSamples(cb.NumSamples());
+    out.width = std::max(desc.info.size.width >> desc.view_info.range.base.level, 1u);
+    return true;
+}
+
+bool PredictDepthTarget(u64 db_block, AttachmentRef& out) {
+    const auto db = RdGuest<AmdGpu::DepthBuffer>(db_block, 0);
+    if (!db.DepthValid() && !db.StencilValid()) {
+        return false;
+    }
+    const auto desc = DescribeDepth(db_block, db);
+    out.format = desc.view_info.format;
+    out.samples = ToSamples(desc.info.num_samples);
+    out.width = desc.info.size.width;
+    out.has_depth = db.DepthValid();
+    out.has_stencil = desc.info.props.has_stencil != 0;
+    return true;
+}
 
 ForkBackend::ForkBackend(const Instance& instance_, Rasterizer& rasterizer_,
                          PipelineProvider& pipelines_, BindingSink& bindings_)
@@ -227,8 +268,7 @@ void ForkBackend::FlushPendingBarriers() {
 // --- ResourceResolver ------------------------------------------------------------------------
 
 bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
-    AmdGpu::ColorBuffer cb;
-    std::memcpy(&cb, reinterpret_cast<const void*>(cb_block), sizeof(cb));
+    const auto cb = RdGuest<AmdGpu::ColorBuffer>(cb_block, 0);
     if (ReplayTarget(cb_block, CbBlockSize, false, out)) {
         out.pending_clear =
             ConsumeAttachmentClear(rasterizer.GetTextureCache(), cb.CmaskAddress(),
@@ -241,11 +281,8 @@ bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
     if (!cb) {
         return false;
     }
-    AmdGpu::CbDbExtent hint{};
-    hint.raw = RdGuest<u32>(cb_block, CbOffExtent);
-
     auto& tc = rasterizer.GetTextureCache();
-    VideoCore::TextureCache::ImageDesc desc(cb, hint);
+    auto desc = DescribeColor(cb_block, cb);
     const VideoCore::ImageId id = tc.FindImage(desc);
     if (!id) {
         return false;
@@ -280,24 +317,12 @@ bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
             ConsumeAttachmentClear(rasterizer.GetTextureCache(), htile, out.range.base_layer);
         return true;
     }
-    AmdGpu::DepthBuffer db;
-    std::memcpy(&db, reinterpret_cast<const void*>(db_block), sizeof(db));
+    const auto db = RdGuest<AmdGpu::DepthBuffer>(db_block, 0);
     if (!db.DepthValid() && !db.StencilValid()) {
         return false;
     }
-    AmdGpu::DepthView view_reg;
-    std::memcpy(&view_reg, reinterpret_cast<const u8*>(db_block) + DbOffDepthView,
-                sizeof(view_reg));
-    AmdGpu::CbDbExtent hint{};
-    hint.raw = RdGuest<u32>(db_block, DbOffExtent);
-    // A writable attachment: the IR's DepthStencilState decides per draw what is written.
-    AmdGpu::DepthControl ctl{};
-    ctl.depth_enable = 1;
-    ctl.depth_write_enable = 1;
-    ctl.stencil_enable = db.StencilValid() ? 1 : 0;
-
     auto& tc = rasterizer.GetTextureCache();
-    VideoCore::TextureCache::ImageDesc desc(db, view_reg, ctl, htile, hint);
+    auto desc = DescribeDepth(db_block, db);
     const VideoCore::ImageId id = tc.FindImage(desc);
     if (!id) {
         return false;
@@ -333,13 +358,20 @@ bool ForkBackend::ReplayTarget(u64 block, u32 block_size, bool depth, Attachment
     TargetMemo& m = it->second;
     auto& tc = rasterizer.GetTextureCache();
     const VideoCore::ImageId id{m.image_index};
-    if (m.generation != tc.ImageSetGeneration() || !tc.IsImageRegistered(id) ||
-        m.block_size != block_size || std::memcmp(m.block.data(), data, block_size) != 0) {
+    if (!tc.IsImageRegistered(id) || m.block_size != block_size ||
+        std::memcmp(m.block.data(), data, block_size) != 0) {
         target_memo.erase(it);
         ++target_memo_misses;
         return false;
     }
     VideoCore::Image& image = tc.GetImage(id);
+    if (!tc.ImageSetUntouched(m.generation, image.info.guest_address,
+                              image.info.guest_address + image.info.guest_size)) {
+        target_memo.erase(it);
+        ++target_memo_misses;
+        return false;
+    }
+    m.generation = tc.ImageSetGeneration();
     if (!depth) {
         rasterizer.GetRuntime().SetBackingSamples(&image, m.samples);
     }
@@ -439,12 +471,16 @@ ResourceRef ForkBackend::ResolveResource(u64 res, bool is_written) {
     return r;
 }
 
-u64 ForkBackend::DescriptorPageAddress(u32 heap, u32 page) {
+u64 ResolveDescriptorPage(u64 encoder, u32 heap, u32 page) {
     if (!encoder || heap > 1) {
         return 0;
     }
     const u64 pages = RdGuest<u64>(encoder, EncoderDescriptorPages + 8 * heap);
     return pages ? RdGuest<u64>(pages, 8 * page) : 0;
+}
+
+u64 ForkBackend::DescriptorPageAddress(u32 heap, u32 page) {
+    return ResolveDescriptorPage(encoder, heap, page);
 }
 
 // --- ImageStates -----------------------------------------------------------------------------
@@ -494,20 +530,25 @@ ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} 
 
 ForkPipelines::~ForkPipelines() = default;
 
-const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey& key,
-                                                       const AmdGpu::Regs& regs) {
+const GraphicsPipeline* LookupGraphics(Rasterizer& rasterizer, const GraphicsKey& key,
+                                       const AmdGpu::Regs& regs) {
     static const auto digest_mode =
         Diag::ReadSwitch("NHLPORT_NATIVE_PIPELINE_DIGEST", Diag::SwitchMode::On);
     const bool use_digest = digest_mode == Diag::SwitchMode::On ||
                             (digest_mode == Diag::SwitchMode::Ab && Diag::AbArmOn());
+    auto& cache = rasterizer.GetPipelineCache();
+    return use_digest ? cache.GetGraphicsPipeline(regs, key.state_digest)
+                      : cache.GetGraphicsPipeline(regs);
+}
+
+const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey& key,
+                                                       const AmdGpu::Regs& regs) {
     // Held until Prepare has resolved the draw's resources: a lookup on the command thread
     // rewrites the shader infos those are resolved from.
     if (!lookup_lock.owns_lock()) {
         lookup_lock = rasterizer.LockPipelineLookup();
     }
-    auto& cache = rasterizer.GetPipelineCache();
-    const GraphicsPipeline* pipeline = use_digest ? cache.GetGraphicsPipeline(regs, key.state_digest)
-                                                  : cache.GetGraphicsPipeline(regs);
+    const auto* pipeline = LookupGraphics(rasterizer, key, regs);
     if (!pipeline || !pipeline->Handle()) {
         lookup_lock.unlock();
         return nullptr;
@@ -521,6 +562,10 @@ const GraphicsPipelineInfo* ForkPipelines::GetGraphics(const GraphicsKey& key,
         };
     }
     return &it->second;
+}
+
+bool ForkPipelines::PreparePlanned(u32 packet) {
+    return rasterizer.BindPlannedNativeDraw(packet);
 }
 
 bool ForkPipelines::Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) {
@@ -545,20 +590,26 @@ NativeIrRunner::NativeIrRunner(const Instance& instance, Rasterizer& rasterizer)
 
 NativeIrRunner::~NativeIrRunner() = default;
 
-void NativeIrRunner::Execute(const ListSnapshot& snapshot, std::span<const u32> seed) {
+bool NativeIrRunner::Execute(const ListSnapshot& snapshot, std::span<const u32> seed,
+                             const DrawPlan* plan, bool plan_enabled) {
     translator.SeedRegs(seed);
+    translator.SetDrawPlan(plan, plan_enabled);
     const u64 draws_before = translator.Stats().draws;
     backend.Execute(translator, snapshot);
+    translator.SetDrawPlan(nullptr, false);
     VideoCore::Perf::draws.fetch_add(translator.Stats().draws - draws_before,
                                      std::memory_order_relaxed);
     if (++lists % 2000 == 0) {
         const TranslateStats& s = translator.Stats();
         LOG_INFO(Render_Vulkan,
                  "native IR: lists={} records={} passes={} resumes={} barriers={} draws={} "
-                 "skipped={} binds={} copies={} stubs={}",
-                 lists, s.records, s.passes, s.render_resumes, s.barriers, s.draws,
-                 s.draws_skipped, s.pipeline_binds, s.copies, s.stubs_hit);
+                 "skipped={} binds={} copies={} stubs={} planned={} plan_used={} "
+                 "plan_key_mismatches={} plan_fallbacks={}",
+                 lists, s.records, s.passes, s.render_resumes, s.barriers, s.draws, s.draws_skipped,
+                 s.pipeline_binds, s.copies, s.stubs_hit, s.planned_draws, s.plan_used,
+                 s.plan_key_mismatches, s.plan_fallbacks);
     }
+    return translator.PlanStateValid();
 }
 
 } // namespace Vulkan::NativeIr

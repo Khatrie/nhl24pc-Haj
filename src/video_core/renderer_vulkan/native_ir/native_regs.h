@@ -29,6 +29,12 @@ std::vector<u32> CaptureSeed(const AmdGpu::Regs& live);
 
 class NativeRegs {
 public:
+    struct UserData {
+        std::vector<u32> block;
+        std::vector<u8> table_patches;
+        u32 template_dwords = 0;
+    };
+
     NativeRegs();
 
     void SetPipeline(u64 pipeline);
@@ -46,7 +52,8 @@ public:
     void SetBlend(const u8* rec, u16 size);
     /// Runs the pipeline's ApplyResourceMeta program on the shadow ranges and writes the user
     /// SGPR packets it yields. Returns false when the program can't be applied natively.
-    bool SetUserData(const u64* shadow);
+    bool SetUserData(const u64* shadow, UserData* prepared = nullptr);
+    void ApplyUserData(const UserData& prepared);
     /// Points the pipeline's vertex table user SGPRs at `table` (host-visible V#s).
     void SetVertexTable(u64 table);
     /// Takes every register the native path has not written from `seed`, the command stream's

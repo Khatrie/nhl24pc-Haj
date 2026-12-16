@@ -78,7 +78,6 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
         LOG_INFO(Render, "texture lookup memo enabled ({} entries, verify {})",
                  TEX_MEMO_ENTRIES, tex_memo_verify ? "on" : "off");
     }
-
     // Set up garbage collection parameters.
     if (!instance.CanReportMemoryUsage()) {
         trigger_gc_memory = 0;
@@ -2631,7 +2630,9 @@ size_t TextureCache::TexMemoSlot(const ImageDesc& desc, bool exact_fmt) const {
 
 bool TextureCache::TexMemoMatches(const TexMemoEntry& entry, const ImageDesc& desc,
                                   bool exact_fmt) const {
-    return entry.valid && entry.generation == image_set_generation &&
+    return entry.valid &&
+           ImageSetUntouched(entry.generation, entry.info.guest_address,
+                             entry.info.guest_address + entry.info.guest_size) &&
            entry.type == desc.type && entry.exact_fmt == exact_fmt &&
            entry.view_range == desc.view_info.range &&
            ((desc.info_serial != 0 && entry.info_serial == desc.info_serial) ||
@@ -2707,6 +2708,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             if (slot_images.IsAllocated(cached_id) &&
                 True(slot_images[cached_id].flags & ImageFlagBits::Registered)) {
                 tex_memo_hits.fetch_add(1, std::memory_order_relaxed);
+                memo_entry->generation = image_set_generation;
                 if (!tex_memo_verify) {
                     return TexMemoReplay(*memo_entry, desc);
                 }
@@ -3266,7 +3268,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
-    ++image_set_generation; // nhlport (TR P1-A)
+    NoteImageSetChange(image.info); // nhlport (TR P1-A)
     VideoCore::Perf::tc_images.fetch_add(1, std::memory_order_relaxed);
     VideoCore::Perf::tc_created.fetch_add(1, std::memory_order_relaxed);
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -3295,7 +3297,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
-    ++image_set_generation; // nhlport (TR P1-A)
+    NoteImageSetChange(image.info); // nhlport (TR P1-A)
     VideoCore::Perf::tc_images.fetch_sub(1, std::memory_order_relaxed);
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
         const auto& i = image.info;

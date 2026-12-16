@@ -95,6 +95,8 @@ public:
     virtual ResourceRef ResolveResource(u64 rc2_resource, bool is_written) = 0;
     /// Address of a descriptor heap page (the PS4 array at encoder+0x958 + 8*heap), for op 36.
     virtual u64 DescriptorPageAddress(u32 heap, u32 page) = 0;
+    /// A descriptor table the list reads through user data, before anything reads it.
+    virtual void NoteTableRead(u64 address) {}
 };
 
 /// Tracks the real layout and last access of every image subresource and produces the
@@ -172,6 +174,9 @@ public:
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
     /// must survive into the draw may be recorded here. False skips the draw.
     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;
+    virtual bool PreparePlanned(u32) {
+        return false;
+    }
     /// Records the descriptors and vertex inputs Prepare resolved, into the target's Stream()
     /// when it has one.
     virtual void Record(const GraphicsPipelineInfo& info) = 0;

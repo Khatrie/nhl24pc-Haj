@@ -404,9 +404,42 @@ private:
     std::pair<const Buffer*, u64> ObtainBufferMemo(VAddr device_addr, u32 size, bool is_written);
     std::pair<const Buffer*, u64> ObtainBufferFull(VAddr device_addr, u32 size, bool is_written,
                                                    bool is_texel_buffer, ImageBufferTiming* timing);
-    void BumpObtainMemoGeneration() {
-        obtain_memo_generation.fetch_add(1, std::memory_order_release);
+    /// Invalidates obtain memo entries overlapping [begin, end); the default covers everything.
+    /// Safe from any thread: each bump publishes its range in a ring, seqlock style.
+    void BumpObtainMemoGeneration(VAddr begin = 0, VAddr end = ~VAddr{0}) {
+        const u64 generation = obtain_memo_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        auto& slot = obtain_memo_bumps[generation % OBTAIN_MEMO_BUMPS];
+        slot.generation.store(0, std::memory_order_release);
+        slot.begin.store(begin, std::memory_order_relaxed);
+        slot.end.store(end, std::memory_order_relaxed);
+        slot.generation.store(generation, std::memory_order_release);
     }
+    /// Whether no bump after `from` up to `to` overlaps [addr, addr + size).
+    bool ObtainMemoUntouched(u64 from, u64 to, VAddr addr, u64 size) const {
+        if (to - from > OBTAIN_MEMO_BUMPS) {
+            return false;
+        }
+        for (u64 generation = from + 1; generation <= to; ++generation) {
+            const auto& slot = obtain_memo_bumps[generation % OBTAIN_MEMO_BUMPS];
+            if (slot.generation.load(std::memory_order_acquire) != generation) {
+                return false;
+            }
+            const VAddr begin = slot.begin.load(std::memory_order_relaxed);
+            const VAddr end = slot.end.load(std::memory_order_relaxed);
+            if (slot.generation.load(std::memory_order_acquire) != generation ||
+                (begin < addr + size && addr < end)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    struct ObtainMemoBump {
+        std::atomic<u64> generation{};
+        std::atomic<VAddr> begin{};
+        std::atomic<VAddr> end{};
+    };
+    static constexpr u64 OBTAIN_MEMO_BUMPS = 64;
+    std::array<ObtainMemoBump, OBTAIN_MEMO_BUMPS> obtain_memo_bumps{};
     bool obtain_memo{};
     bool obtain_memo_ab{};
     bool obtain_memo_verify{};

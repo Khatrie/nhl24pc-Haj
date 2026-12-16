@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -102,6 +103,86 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     return push_data;
 }
 
+struct Rasterizer::NativeDrawPlan {
+    struct Packet {
+        const GraphicsPipeline* pipeline;
+        ResourcePacket resources;
+        VertexPacket vertex;
+    };
+
+    NativeIr::DrawPlan entries;
+    std::deque<Packet> packets;
+};
+
+class Rasterizer::NativePlanner final : private NativeIr::ResourceResolver,
+                                        private NativeIr::DrawPlanner {
+public:
+    explicit NativePlanner(Rasterizer& rasterizer_)
+        : rasterizer{rasterizer_}, translator{*this, *this} {}
+
+    std::unique_ptr<NativeDrawPlan> Plan(const NativeIr::ListSnapshot& snapshot,
+                                         std::span<const u32> seed) {
+        auto output = std::make_unique<NativeDrawPlan>();
+        plan = output.get();
+        encoder = snapshot.encoder;
+        translator.SeedRegs(seed);
+        translator.PlanSnapshot(snapshot, plan->entries);
+        plan = nullptr;
+        return output;
+    }
+
+private:
+    bool ResolveColorTarget(u64 block, NativeIr::AttachmentRef& out) override {
+        return NativeIr::PredictColorTarget(block, out);
+    }
+
+    bool ResolveDepthTarget(u64 block, NativeIr::AttachmentRef& out) override {
+        return NativeIr::PredictDepthTarget(block, out);
+    }
+
+    bool ResolveBuffer(u64, u64, bool, NativeIr::BufferRef&) override {
+        UNREACHABLE();
+        return false;
+    }
+
+    NativeIr::ResourceRef ResolveResource(u64, bool) override {
+        UNREACHABLE();
+        return {};
+    }
+
+    u64 DescriptorPageAddress(u32 heap, u32 page) override {
+        return NativeIr::ResolveDescriptorPage(encoder, heap, page);
+    }
+
+    void NoteTableRead(u64 address) override {
+        // A descriptor table holds at most a few hundred 16-32 byte sharps.
+        constexpr u64 TableWindow = 16_KB;
+        if (rasterizer.PendingWriteOverlaps(address, TableWindow)) {
+            ++rasterizer.plan_table_drains;
+            rasterizer.DrainBind(BindDrain::Read);
+        }
+    }
+
+    void ResolveDraw(NativeIr::DrawPlanEntry& entry, const AmdGpu::Regs& regs) override {
+        const auto lock = rasterizer.LockPipelineLookup();
+        const auto* pipeline = NativeIr::LookupGraphics(rasterizer, entry.key, regs);
+        if (!pipeline || !pipeline->Handle()) {
+            return;
+        }
+        entry.packet = static_cast<u32>(plan->packets.size());
+        auto& packet = plan->packets.emplace_back();
+        packet.pipeline = pipeline;
+        rasterizer.ResolveResources(pipeline, packet.resources, regs, false);
+        rasterizer.ResolveVertexInputs(pipeline, regs, packet.vertex);
+        entry.info = {pipeline->Handle(), pipeline->GetLayout(), pipeline};
+    }
+
+    Rasterizer& rasterizer;
+    NativeIr::IrTranslator translator;
+    NativeDrawPlan* plan = nullptr;
+    u64 encoder = 0;
+};
+
 Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_,
                        AmdGpu::Liverpool* liverpool_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, page_manager{this},
@@ -151,6 +232,8 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         native_bind_cache = NativeBindCache::Off;
         break;
     }
+    native_bind_verify = Diag::ReadSwitch("NHLPORT_NATIVE_BIND_VERIFY", Diag::SwitchMode::Off) ==
+                         Diag::SwitchMode::On;
     // nhlport (CP60-10 step 1): resolve each graphics draw into a DrawPacket before binding,
     // off unless NHLPORT_DRAW_PACKET=1 (or "ab" to follow the in-run A/B arm).
     {
@@ -373,6 +456,27 @@ void Rasterizer::DrainBind(BindDrain reason) {
     }
 }
 
+bool Rasterizer::PendingUploadPageWrites() {
+    if (++plan_lists % 20000 == 0) {
+        LOG_INFO(Render_Vulkan, "native IR plan: {} lists, {} upload page drains, {} table drains",
+                 plan_lists, plan_list_drains, plan_table_drains);
+    }
+    if (pending_writes.empty()) {
+        return false;
+    }
+    const u64 done = write_seq_done.load(std::memory_order_acquire);
+    const auto retired =
+        std::ranges::find_if(pending_writes, [done](const auto& w) { return w.seq > done; });
+    pending_writes.erase(pending_writes.begin(), retired);
+    // RC2 GPU and DMA writers never touch upload pages, descriptor heap pages or shader code
+    // (Q25); constants on upload pages are checked here, tables as the planner reaches them.
+    const bool overlaps = std::ranges::any_of(pending_writes, [](const auto& w) {
+        return Core::NativeRc2::RingBacked(w.begin, w.end - w.begin);
+    });
+    plan_list_drains += overlaps;
+    return overlaps;
+}
+
 bool Rasterizer::PendingWriteOverlaps(VAddr addr, u64 size) {
     if (pending_writes.empty()) {
         return false;
@@ -589,16 +693,17 @@ void Rasterizer::CheckGuestReads(const BindItem& item) {
 }
 
 void Rasterizer::ReportBindThread() {
-    LOG_INFO(Render_Vulkan,
-             "CP60-10 bind thread: {} items; drains wait {} write {} read {} fast path {} submit {} "
-             "handover {} fault {} verify {}; waits forwarded {} (from pending writes {}, "
-             "mismatches {}); guest re-reads {} changed {}; command buffer re-reads {} changed {}",
-             bind_items, bind_drains[0], bind_drains[1], bind_drains[2], bind_drains[3],
-             bind_drains[4], bind_drains[5], bind_drains[6], bind_drains[7], bind_forwarded,
-             bind_forwarded_pending, bind_forward_bad, bind_checked.load(std::memory_order_relaxed),
-             bind_hazards.load(std::memory_order_relaxed),
-             bind_ib_checked.load(std::memory_order_relaxed),
-             bind_ib_bad.load(std::memory_order_relaxed));
+    LOG_INFO(
+        Render_Vulkan,
+        "CP60-10 bind thread: {} items; drains wait {} write {} read {} fast path {} submit {} "
+        "handover {} fault {} verify {}; waits forwarded {} (from pending writes {}, mismatches "
+        "{}); guest re-reads {} changed {}; command buffer re-reads {} changed {}",
+        bind_items, bind_drains[0], bind_drains[1], bind_drains[2], bind_drains[3], bind_drains[4],
+        bind_drains[5], bind_drains[6], bind_drains[7], bind_forwarded, bind_forwarded_pending,
+        bind_forward_bad, bind_checked.load(std::memory_order_relaxed),
+        bind_hazards.load(std::memory_order_relaxed),
+        bind_ib_checked.load(std::memory_order_relaxed),
+        bind_ib_bad.load(std::memory_order_relaxed));
 }
 
 bool Rasterizer::FilterDraw() {
@@ -744,14 +849,15 @@ void Rasterizer::ResolveRenderTargets(const AmdGpu::Regs& regs, DrawPacket& pack
     depth.stencil_clear_value = regs.stencil_clear;
 }
 
-void Rasterizer::ResolveVertexInputs(const AmdGpu::Regs& regs, DrawPacket& packet) const {
+void Rasterizer::ResolveVertexInputs(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                                     VertexPacket& packet) const {
     packet.attributes.clear();
     packet.bindings.clear();
     packet.divisors.clear();
     packet.guest_buffers.clear();
-    packet.pipeline->GetVertexInputs(packet.attributes, packet.bindings, packet.divisors,
-                                     packet.guest_buffers, regs.vgt_instance_step_rate_0,
-                                     regs.vgt_instance_step_rate_1);
+    pipeline->GetVertexInputs(packet.attributes, packet.bindings, packet.divisors,
+                              packet.guest_buffers, regs.vgt_instance_step_rate_0,
+                              regs.vgt_instance_step_rate_1);
 }
 
 void Rasterizer::ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset,
@@ -766,7 +872,7 @@ void Rasterizer::ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset,
 void Rasterizer::ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset,
                                    DrawPacket& packet) const {
     ResolveRenderTargets(regs, packet);
-    ResolveVertexInputs(regs, packet);
+    ResolveVertexInputs(packet.pipeline, regs, packet);
     if (packet.is_indexed) {
         ResolveIndexBuffer(regs, index_offset, packet);
     }
@@ -923,35 +1029,82 @@ void Rasterizer::ResolveResources(const Pipeline* pipeline, ResourcePacket& pack
     ResolveResources(pipeline, packet, liverpool->regs);
 }
 
-void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
-    bind_res = &resource_packet;
+void Rasterizer::BeginNativeResourceBind() {
     binding_native = native_bind_cache != NativeBindCache::Off &&
                      (native_bind_cache == NativeBindCache::On || Diag::AbArmOn()) &&
                      texture_cache.TexMemoEnabled();
     if (binding_native && tex_bind_entries.size() >= (1u << 15)) {
         tex_bind_entries.clear();
     }
+}
+
+void Rasterizer::ResolveNativeDraw(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
+    bind_res = &resource_packet;
+    BeginNativeResourceBind();
     ResolveResources(pipeline, resource_packet, regs, binding_native);
     native_packet.pipeline = pipeline;
     native_packet.is_indexed = false;
-    ResolveVertexInputs(regs, native_packet);
+    ResolveVertexInputs(pipeline, regs, native_packet);
 }
 
 bool Rasterizer::BindNativeDraw() {
-    const bool bound = BindResources(native_packet.pipeline);
+    return BindNativeDraw(native_packet.pipeline, native_packet);
+}
+
+bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPacket& vertex) {
+    const bool bound = BindResources(pipeline);
     binding_native = false;
     if (!bound) {
         return false;
     }
     const bool defer = std::exchange(defer_binds, true);
-    BindVertexBuffers(native_packet);
+    BindVertexBuffers(vertex);
     defer_binds = defer;
     return true;
 }
 
+bool Rasterizer::BindPlannedNativeDraw(u32 index) {
+    if (!native_draw_plan || index >= native_draw_plan->packets.size()) {
+        return false;
+    }
+    auto& packet = native_draw_plan->packets[index];
+    BeginNativeResourceBind();
+    if (binding_native) {
+        u32 stage_index = 0;
+        for (const auto* stage : packet.pipeline->GetStages()) {
+            auto& resources = packet.resources.stages[stage_index++];
+            if (stage) {
+                resources.tex_bind = FindTexBind(*stage, resources);
+            }
+        }
+    }
+    bind_res = &packet.resources;
+    const bool bound = BindNativeDraw(packet.pipeline, packet.vertex);
+    bind_res = &resource_packet;
+    return bound;
+}
+
 void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapshot) {
-    auto execute = [this, list = std::move(snapshot),
-                    seed = NativeIr::CaptureSeed(liverpool->regs)] {
+    static const auto mode = Diag::ReadSwitch("NHLPORT_NATIVE_IR_PLAN", Diag::SwitchMode::Off);
+    const bool deferred = OnBindPrepare();
+    const bool plan_enabled = deferred && mode == Diag::SwitchMode::On;
+    auto seed = NativeIr::CaptureSeed(liverpool->regs);
+    std::unique_ptr<NativeDrawPlan> plan;
+    if (plan_enabled && native_plan_valid.load(std::memory_order_acquire) &&
+        NativeIr::ForkBackend::DeviceSupported(instance)) {
+        // The generated SRT walker follows nested pointers, so unlike an indirect PM4
+        // buffer there is no single known read range. Drain outstanding guest writes
+        // before touching any descriptor, shader or state object.
+        if (PendingUploadPageWrites()) {
+            DrainBind(BindDrain::Read);
+        }
+        if (!native_planner) {
+            native_planner = std::make_unique<NativePlanner>(*this);
+        }
+        plan = native_planner->Plan(*snapshot, seed);
+    }
+    auto execute = [this, list = std::move(snapshot), seed = std::move(seed),
+                    plan = std::move(plan), plan_enabled] {
         if (!native_ir) {
             if (!NativeIr::ForkBackend::DeviceSupported(instance)) {
                 LOG_CRITICAL(Render_Vulkan, "native IR: device lacks the dynamic state it needs");
@@ -959,10 +1112,14 @@ void Rasterizer::ExecuteNativeIr(std::unique_ptr<NativeIr::ListSnapshot> snapsho
             }
             native_ir = std::make_unique<NativeIr::NativeIrRunner>(instance, *this);
         }
-        native_ir->Execute(*list, seed);
+        native_draw_plan = plan.get();
+        if (!native_ir->Execute(*list, seed, plan ? &plan->entries : nullptr, plan_enabled)) {
+            native_plan_valid.store(false, std::memory_order_release);
+        }
+        native_draw_plan = nullptr;
     };
     // The list runs with the caches, in order with the draws queued before it.
-    if (OnBindPrepare()) {
+    if (deferred) {
         DeferOp(std::move(execute), 0, 0);
     } else {
         execute();
@@ -1555,7 +1712,7 @@ void Rasterizer::BindDraw(const GraphicsPipeline* pipeline, DrawPacket& packet, 
     phases.Mark(Diag::DrawPhase::RenderState);
 
     if (!resolve_ahead) {
-        ResolveVertexInputs(regs, packet);
+        ResolveVertexInputs(pipeline, regs, packet);
     }
     BindVertexBuffers(packet);
     if (is_indexed) {
@@ -1631,7 +1788,7 @@ void Rasterizer::BindDrawIndirect(const GraphicsPipeline* pipeline, DrawPacket& 
     phases.Mark(Diag::DrawPhase::RenderState);
 
     if (!resolve_ahead) {
-        ResolveVertexInputs(regs, packet);
+        ResolveVertexInputs(pipeline, regs, packet);
     }
     BindVertexBuffers(packet);
     if (is_indexed) {
@@ -2159,7 +2316,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     return true;
 }
 
-void Rasterizer::BindVertexBuffers(const DrawPacket& packet) {
+void Rasterizer::BindVertexBuffers(const VertexPacket& packet) {
     const auto& attributes = packet.attributes;
     const auto& bindings = packet.bindings;
     const auto& guest_buffers = packet.guest_buffers;
@@ -3044,14 +3201,15 @@ const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stag
     if (it == tex_bind_entries.end() || it->second.key != tex_bind_key) {
         return nullptr;
     }
-    const TexBindEntry& entry = it->second;
-    if (entry.generation != texture_cache.ImageSetGeneration()) {
-        ++stats.stale;
-        return nullptr;
-    }
+    TexBindEntry& entry = it->second;
     for (const auto& slot : entry.slots) {
         if (!slot.image_id) {
             continue;
+        }
+        if (!texture_cache.IsImageRegistered(slot.image_id) ||
+            !texture_cache.ImageSetUntouched(entry.generation, slot.guest_begin, slot.guest_end)) {
+            ++stats.stale;
+            return nullptr;
         }
         auto& image = texture_cache.GetImage(slot.image_id);
         const auto depth_id = texture_cache.GetAssociatedDepth(
@@ -3063,6 +3221,7 @@ const Rasterizer::TexBindEntry* Rasterizer::FindTexBind(const Shader::Info& stag
             return nullptr;
         }
     }
+    entry.generation = texture_cache.ImageSetGeneration();
     ++stats.hits;
     return &entry;
 }
@@ -3097,6 +3256,8 @@ void Rasterizer::StoreTexBind(const Shader::Info& stage, u64 generation, u32 num
         const auto& [image_id, desc] = image_bindings[i];
         slot.requested = tex_bind_requested[i];
         slot.image_id = image_id;
+        slot.guest_begin = desc.info.guest_address;
+        slot.guest_end = desc.info.guest_address + desc.info.guest_size;
         slot.range = desc.view_info.range;
         if (image_id) {
             const auto& image = texture_cache.GetImage(image_id);
@@ -3131,7 +3292,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
         generation_before = texture_cache.ImageSetGeneration();
         uncacheable_before = texture_cache.UncacheableLookups();
         cached = sharps.tex_bind;
-        if (cached && cached->generation != generation_before) {
+        if (cached && std::ranges::any_of(cached->slots, [&](const TexBindSlot& slot) {
+                return slot.image_id && (!texture_cache.IsImageRegistered(slot.image_id) ||
+                                         !texture_cache.ImageSetUntouched(
+                                             cached->generation, slot.guest_begin, slot.guest_end));
+            })) {
             cached = nullptr;
             res = &resolve_descs();
         }
@@ -3163,6 +3328,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
                 desc.type = VideoCore::TextureCache::BindingType::Texture;
                 desc.view_info.range = cached->slots[slot].range;
                 ++desc_index;
+                if (native_bind_verify) {
+                    auto full = resolve_descs().image_descs[cached->slots[slot].desc_index];
+                    const auto found = texture_cache.FindImage(full);
+                    ++native_bind_verified;
+                    if (found != image_id || full.view_info.range != desc.view_info.range) {
+                        if (++native_bind_mismatches <= 16) {
+                            LOG_WARNING(Render_Vulkan,
+                                        "native bind cache mismatch #{}: shader {:#x} slot {} "
+                                        "cached image {} full lookup {} at {:#x}",
+                                        native_bind_mismatches, stage.pgm_hash, slot,
+                                        image_id.index, found.index, full.info.guest_address);
+                        }
+                    }
+                    if ((native_bind_verified & 0xFFFFF) == 0) {
+                        LOG_INFO(Render_Vulkan, "native bind cache verify: {} hits, {} mismatches",
+                                 native_bind_verified, native_bind_mismatches);
+                    }
+                }
             } else {
                 desc = res->image_descs[desc_index++];
                 image_id = texture_cache.FindImage(desc);

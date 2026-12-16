@@ -397,16 +397,37 @@ void NativeRegs::SetPrimitive(u8 prim) {
     Write(RegPrimitiveType, prim);
 }
 
-bool NativeRegs::SetUserData(const u64* shadow) {
+bool NativeRegs::SetUserData(const u64* shadow, UserData* prepared) {
     ResourceMetaProgram p{};
     if (!pipeline || !DecodeResourceMeta(pipeline, p) || p.desc_copies || p.fixed_descs) {
         return false;
     }
     user_block.resize(p.total_dwords);
-    ApplyResourceMeta(p, shadow, user_block.data(),
-                      reinterpret_cast<u64>(user_block.data() + p.template_dwords));
-    WritePackets({user_block.data(), p.template_dwords});
+    if (prepared) {
+        prepared->template_dwords = p.template_dwords;
+        prepared->block.resize(p.total_dwords);
+        const auto* patches = reinterpret_cast<const u8*>(p.TablePatches());
+        prepared->table_patches.assign(patches, patches + p.table_patches);
+        ApplyResourceMeta(p, shadow, prepared->block.data(), 0);
+        ApplyUserData(*prepared);
+    } else {
+        ApplyResourceMeta(p, shadow, user_block.data(),
+                          reinterpret_cast<u64>(user_block.data() + p.template_dwords));
+        WritePackets({user_block.data(), p.template_dwords});
+    }
     return true;
+}
+
+void NativeRegs::ApplyUserData(const UserData& prepared) {
+    user_block.assign(prepared.block.begin(), prepared.block.end());
+    const u64 table = reinterpret_cast<u64>(user_block.data() + prepared.template_dwords);
+    for (const u8 offset : prepared.table_patches) {
+        u64 address;
+        std::memcpy(&address, user_block.data() + offset, sizeof(address));
+        address += table;
+        std::memcpy(user_block.data() + offset, &address, sizeof(address));
+    }
+    WritePackets({user_block.data(), prepared.template_dwords});
 }
 
 void NativeRegs::SetVertexTable(u64 table) {

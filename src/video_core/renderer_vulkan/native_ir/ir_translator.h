@@ -37,6 +37,32 @@ struct TranslateStats {
     u64 vertex_tables = 0;
     u64 copies = 0;
     u64 stubs_hit = 0;
+    u64 planned_draws = 0;
+    u64 plan_used = 0;
+    u64 plan_key_mismatches = 0;
+    u64 plan_fallbacks = 0;
+};
+
+struct DrawPlanEntry {
+    const u8* record = nullptr;
+    u64 called_records = 0;
+    bool eligible = false;
+    GraphicsKey key{};
+    GraphicsPipelineInfo info{};
+    NativeRegs::UserData user_data;
+    std::vector<VertexSharp> vertex_table;
+    u32 packet = 0;
+};
+
+struct DrawPlan {
+    std::vector<DrawPlanEntry> draws;
+    u64 called_records = 0;
+};
+
+class DrawPlanner {
+public:
+    virtual ~DrawPlanner() = default;
+    virtual void ResolveDraw(DrawPlanEntry& entry, const AmdGpu::Regs& regs) = 0;
 };
 
 /// A command list's record runs, copied when the game executes the list so the translator can
@@ -59,6 +85,7 @@ void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder);
 class IrTranslator {
 public:
     explicit IrTranslator(const Backend& backend);
+    IrTranslator(ResourceResolver& resolver, DrawPlanner& planner);
 
     /// Translates the command list object an execute call receives. Its chunk chain starts at
     /// [list+0xb8] (C for called lists, 0x647f0; I that submitted lists use the same field).
@@ -66,6 +93,11 @@ public:
 
     /// Translates a list copied by SnapshotList.
     void TranslateSnapshot(const ListSnapshot& snapshot);
+    void PlanSnapshot(const ListSnapshot& snapshot, DrawPlan& plan);
+    void SetDrawPlan(const DrawPlan* plan, bool enabled);
+    bool PlanStateValid() const {
+        return plan_state_valid;
+    }
     /// Seeds the registers the IR never sets from the command stream's live state.
     void SeedRegs(std::span<const u32> seed) {
         native_regs.Seed(seed);
@@ -102,9 +134,14 @@ private:
     void LeaveRendering();
 
     // --- draws ------------------------------------------------------------------------------
-    void Draw(const DrawRec& d, bool indexed);
-    bool PreparePipeline();
-    bool PrepareUserData();
+    void Draw(const u8* rec, const DrawRec& d, bool indexed);
+    GraphicsKey MakeGraphicsKey() const;
+    bool PreparePipeline(const GraphicsKey& key);
+    bool PrepareUserData(DrawPlanEntry* entry = nullptr);
+    bool SetDrawPrimitive(const DrawRec& d, bool indexed);
+    void PlanDraw(const u8* rec, const DrawRec& d, bool indexed);
+    const DrawPlanEntry* NextPlanEntry(const u8* rec);
+    void InvalidatePlan();
     bool PrepareIndexBuffer();
     void SyncCommandBuffer();
     void InvalidateRecorded();
@@ -138,6 +175,13 @@ private:
     void CallCommandList(const u8* rec);
 
     Backend be;
+    DrawPlanner* planner = nullptr;
+    std::vector<DrawPlanEntry>* output_plan = nullptr;
+    const DrawPlan* draw_plan = nullptr;
+    size_t plan_cursor = 0;
+    bool plan_enabled = false;
+    bool plan_state_valid = true;
+    u64 called_records = 0;
     TranslateStats stats{};
     u32 call_depth = 0;
     std::bitset<NumOps> logged_stub{};

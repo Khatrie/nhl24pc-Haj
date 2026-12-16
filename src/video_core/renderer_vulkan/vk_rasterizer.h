@@ -128,6 +128,7 @@ public:
     /// Binds what ResolveNativeDraw resolved and the vertex inputs, and queues the buffer and
     /// texture uploads. Records nothing. False when the draw must be skipped.
     bool BindNativeDraw();
+    bool BindPlannedNativeDraw(u32 packet);
     /// Records the vertex inputs and descriptors BindNativeDraw bound.
     void RecordNativeBinds(const GraphicsPipeline* pipeline);
     /// Tracks a buffer the native draw reads or writes outside its descriptors.
@@ -314,7 +315,14 @@ private:
 
     /// nhlport (CP60-10 step 1): what the bind side of a graphics draw takes from the registers.
     /// With NHLPORT_DRAW_PACKET the whole packet is resolved before any bind step runs.
-    struct DrawPacket {
+    struct VertexPacket {
+        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
+        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
+        VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
+        VertexInputs<AmdGpu::Buffer> guest_buffers;
+    };
+
+    struct DrawPacket : VertexPacket {
         const GraphicsPipeline* pipeline{};
         bool is_indexed{};
         u32 num_indices{};
@@ -325,11 +333,6 @@ private:
         vk::IndexType index_type{};
         VAddr index_address{};
         u32 index_buffer_size{};
-
-        VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
-        VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
-        VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT> divisors;
-        VertexInputs<AmdGpu::Buffer> guest_buffers;
 
         struct ColorTarget {
             bool bind{};
@@ -476,7 +479,10 @@ private:
     bool DrawPacketActive() const;
     void ResolveDrawArgs(const AmdGpu::Regs& regs, DrawPacket& packet) const;
     void ResolveRenderTargets(const AmdGpu::Regs& regs, DrawPacket& packet) const;
-    void ResolveVertexInputs(const AmdGpu::Regs& regs, DrawPacket& packet) const;
+    void ResolveVertexInputs(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs,
+                             VertexPacket& packet) const;
+    void BeginNativeResourceBind();
+    bool BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPacket& vertex);
     void ResolveIndexBuffer(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
     void ResolveDrawPacket(const AmdGpu::Regs& regs, u32 index_offset, DrawPacket& packet) const;
     u32 DiffDrawPacket(const DrawPacket& a, const DrawPacket& b) const;
@@ -521,7 +527,7 @@ private:
                       Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
 
-    void BindVertexBuffers(const DrawPacket& packet);
+    void BindVertexBuffers(const VertexPacket& packet);
     void BindIndexBuffer(const DrawPacket& packet);
     /// nhlport (T1-03a): records the vertex-input state and vertex/index binds prepared by the
     /// two functions above. Called at the start of the draw tail (after the last FlushBarriers).
@@ -590,10 +596,13 @@ private:
     /// nhlport (native bind cache): the images and views one stage of a native draw bound for its
     /// T# and S# words. A game object draws with the same words frame after frame, so a later
     /// draw with the same words takes them from here instead of looking each image and view up.
-    /// Valid while no image was registered or unregistered and each image keeps its backing.
+    /// Valid while no image over a slot's requested range was registered or unregistered and
+    /// each image keeps its backing.
     struct TexBindSlot {
         VideoCore::ImageId requested;
         VideoCore::ImageId image_id;
+        VAddr guest_begin{};
+        VAddr guest_end{};
         u64 image_uid{};
         const void* backing{};
         vk::ImageView view;
@@ -608,6 +617,9 @@ private:
     };
     enum class NativeBindCache : u8 { Off, On, Ab };
     NativeBindCache native_bind_cache{};
+    bool native_bind_verify{};
+    u64 native_bind_verified{};
+    u64 native_bind_mismatches{};
     bool binding_native{};
     std::unordered_map<u64, TexBindEntry> tex_bind_entries;
     std::vector<u8> tex_bind_key;
@@ -670,6 +682,11 @@ private:
     DrawPacket draw_packet;
     DrawPacket native_packet;
     std::unique_ptr<NativeIr::NativeIrRunner> native_ir;
+    struct NativeDrawPlan;
+    class NativePlanner;
+    std::unique_ptr<NativePlanner> native_planner;
+    NativeDrawPlan* native_draw_plan = nullptr;
+    std::atomic_bool native_plan_valid{true};
     std::mutex pipeline_lookup_mutex;
     bool draw_packet_enabled{};
     bool draw_packet_ab{};
@@ -704,7 +721,11 @@ private:
         u32 period;
         std::array<u8, 32> pattern;
     };
+    u64 plan_lists{};
+    u64 plan_list_drains{};
+    u64 plan_table_drains{};
     std::vector<PendingWrite> pending_writes;
+    bool PendingUploadPageWrites();
     u64 write_seq_issued{};
     std::atomic<u64> write_seq_done{0};
     std::array<u64, static_cast<size_t>(BindDrain::Count)> bind_drains{};

@@ -22,11 +22,18 @@ struct StreamBuffer;
 }
 
 namespace Vulkan {
+class GraphicsPipeline;
 class Instance;
 class Rasterizer;
 } // namespace Vulkan
 
 namespace Vulkan::NativeIr {
+
+const GraphicsPipeline* LookupGraphics(Rasterizer& rasterizer, const GraphicsKey& key,
+                                       const AmdGpu::Regs& regs);
+bool PredictColorTarget(u64 cb_block, AttachmentRef& out);
+bool PredictDepthTarget(u64 db_block, AttachmentRef& out);
+u64 ResolveDescriptorPage(u64 encoder, u32 heap, u32 page);
 
 /// Stage 3 on the fork: pipelines from the fork's PipelineCache and bindings through the
 /// Rasterizer's resource resolve, both fed from the translator's native register state.
@@ -38,6 +45,7 @@ public:
     const GraphicsPipelineInfo* GetGraphics(const GraphicsKey& key,
                                             const AmdGpu::Regs& regs) override;
     bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) override;
+    bool PreparePlanned(u32 packet) override;
     void Record(const GraphicsPipelineInfo& info) override;
 
 private:
@@ -133,7 +141,8 @@ public:
     NativeIrRunner(const Instance& instance, Rasterizer& rasterizer);
     ~NativeIrRunner();
 
-    void Execute(const ListSnapshot& snapshot, std::span<const u32> seed);
+    bool Execute(const ListSnapshot& snapshot, std::span<const u32> seed, const DrawPlan* plan,
+                 bool plan_enabled);
 
 private:
     ForkPipelines pipelines;

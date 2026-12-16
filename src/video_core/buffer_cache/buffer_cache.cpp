@@ -432,7 +432,7 @@ BufferCache::DownloadResult BufferCache::DownloadMemory(const Buffer* arena, VAd
         };
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
         gpu_modified_ranges.Subtract(address, size);
-        BumpObtainMemoGeneration();
+        BumpObtainMemoGeneration(address, address + size);
     });
     // nhlport: the submission that has to be complete before the copy may read the data.
     u64 max_tick = 0;
@@ -749,7 +749,7 @@ void BufferCache::FinalizeReadback(PendingReadback& slot) {
     const VAddr start = slot.start;
     const u64 size = slot.size;
     slot.copies.clear();
-    BumpObtainMemoGeneration();
+    BumpObtainMemoGeneration(start, start + size);
     slot.state.store(PendingReadback::State::Free, std::memory_order_relaxed);
     readbacks_ready.fetch_sub(1, std::memory_order_relaxed);
     readbacks_in_flight.fetch_sub(1, std::memory_order_release);
@@ -907,12 +907,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
     bool hit = false;
     if (entry.arena && entry.addr == device_addr && entry.size == size &&
         entry.is_written == is_written) {
+        const u64 cache_generation = obtain_memo_generation.load(std::memory_order_acquire);
         if (entry.region_generation != memory_tracker->Generation(device_addr, size)) {
             ++stats.miss_region;
-        } else if (entry.cache_generation !=
-                   obtain_memo_generation.load(std::memory_order_acquire)) {
+        } else if (entry.cache_generation != cache_generation &&
+                   !ObtainMemoUntouched(entry.cache_generation, cache_generation, device_addr,
+                                        size)) {
             ++stats.miss_cache;
         } else {
+            entry.cache_generation = cache_generation;
             hit = true;
         }
     }
@@ -930,6 +933,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
     const bool dirty_before = hit && memory_tracker->IsRegionCpuModified(device_addr, size);
     const bool unchanged_before =
         hit && memory_tracker->Generation(device_addr, size) == previous.region_generation;
+    const u64 generation_before = obtain_memo_generation.load(std::memory_order_acquire);
     const auto [arena, offset] = ObtainBufferFull(device_addr, size, is_written, false, nullptr);
     if (hit) {
         ++stats.verified;
@@ -958,7 +962,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
         entry = {.addr = device_addr,
                  .tick = tick,
                  .region_generation = region_generation,
-                 .cache_generation = obtain_memo_generation.load(std::memory_order_acquire),
+                 .cache_generation = generation_before,
                  .arena = static_cast<const Buffer*>(arena),
                  .size = size,
                  .is_written = is_written};

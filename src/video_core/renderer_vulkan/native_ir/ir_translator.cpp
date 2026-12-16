@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include <xxhash.h>
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_vulkan/native_ir/ir_tables.h"
@@ -66,6 +68,9 @@ IrTranslator::IrTranslator(const Backend& backend) : be{backend} {
     ds.back = ds.front;
     scratch_barriers.reserve(32);
 }
+
+IrTranslator::IrTranslator(ResourceResolver& resolver, DrawPlanner& planner_)
+    : be{.resolver = &resolver}, planner{&planner_} {}
 
 // ---------------------------------------------------------------------------------------------
 // Walking
@@ -201,8 +206,30 @@ void FreezeRecord(ListSnapshot& snapshot, std::size_t offset, u64 encoder) {
 
 void IrTranslator::TranslateSnapshot(const ListSnapshot& snapshot) {
     InvalidateRecorded();
+    called_records = 0;
     for (const u32 run : snapshot.runs) {
         TranslateRecords(snapshot.bytes.data() + run);
+    }
+    if (draw_plan &&
+        (plan_cursor != draw_plan->draws.size() || called_records != draw_plan->called_records)) {
+        InvalidatePlan();
+    }
+}
+
+void IrTranslator::PlanSnapshot(const ListSnapshot& snapshot, DrawPlan& plan) {
+    output_plan = &plan.draws;
+    TranslateSnapshot(snapshot);
+    plan.called_records = called_records;
+    output_plan = nullptr;
+}
+
+void IrTranslator::SetDrawPlan(const DrawPlan* plan, bool enabled) {
+    draw_plan = plan;
+    plan_cursor = 0;
+    plan_enabled = enabled;
+    if (plan) {
+        stats.planned_draws += std::ranges::count_if(
+            plan->draws, [](const auto& entry) { return bool(entry.info.pipeline); });
     }
 }
 
@@ -229,6 +256,9 @@ void IrTranslator::TranslateRecords(const u8* records) {
             return;
         }
         ++stats.records;
+        if (call_depth && (planner || draw_plan)) {
+            called_records = XXH3_64bits_withSeed(rec, size, called_records);
+        }
         Dispatch(rec, size);
         rec += size;
     }
@@ -250,6 +280,9 @@ void IrTranslator::CheckSize(Op op, u16 size) {
 }
 
 void IrTranslator::Stub(Op op, const char* what) {
+    if (planner) {
+        return;
+    }
     ++stats.stubs_hit;
     if (!logged_stub[static_cast<u8>(op)]) {
         logged_stub.set(static_cast<u8>(op));
@@ -260,7 +293,33 @@ void IrTranslator::Stub(Op op, const char* what) {
 
 void IrTranslator::Dispatch(const u8* rec, u16 size) {
     const Op op = RecOp(rec);
-    CheckSize(op, size);
+    if (planner) {
+        switch (op) {
+        case Op::BeginRenderPass:
+        case Op::EndRenderPass:
+        case Op::DrawInstanced:
+        case Op::DrawIndexedInstanced:
+        case Op::DrawIndirect:
+        case Op::DrawIndexedIndirect:
+        case Op::CallCommandList:
+        case Op::RasterizerState:
+        case Op::DepthStencilState:
+        case Op::BlendState:
+        case Op::VertexBufferViews:
+        case Op::VertexBufferViewDescs:
+        case Op::IndexBufferView:
+        case Op::IndexBufferViewDesc:
+        case Op::Pipeline:
+        case Op::GraphicsLocalConstants:
+        case Op::GraphicsLocalTables:
+        case Op::GraphicsPermTables:
+            break;
+        default:
+            return;
+        }
+    } else {
+        CheckSize(op, size);
+    }
     switch (op) {
     // Ops the PS4 encoder steps over without emitting anything (spec section 3, C).
     case Op::Nop:
@@ -286,13 +345,20 @@ void IrTranslator::Dispatch(const u8* rec, u16 size) {
         EndRenderPass();
         return;
     case Op::DrawInstanced:
-        Draw(DecodeDrawInstanced(rec), false);
+        Draw(rec, DecodeDrawInstanced(rec), false);
         return;
     case Op::DrawIndexedInstanced:
-        Draw(DecodeDrawIndexedInstanced(rec), true);
+        Draw(rec, DecodeDrawIndexedInstanced(rec), true);
         return;
     case Op::DrawIndirect:
     case Op::DrawIndexedIndirect:
+        if (planner) {
+            output_plan->emplace_back().record = rec;
+            output_plan->back().called_records = called_records;
+        } else if (plan_enabled) {
+            NextPlanEntry(rec);
+            ++stats.plan_fallbacks;
+        }
         // TODO(dump 8): args are a V# at +4 plus offset +0xc; vkCmdDraw(Indexed)Indirect with
         // the buffer the resolver returns for the V# base. Never ran in run 7.
         Stub(op, "indirect draw, needs dump 8 for the argument layout");
@@ -459,7 +525,7 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
     EndRenderPass();
     const BeginRenderPassRec b = DecodeBeginRenderPass(rec);
     native_regs.SetPass(b);
-    if ((b.special[0] | b.special[1] | b.special[2]) != 0 && !pass.special_logged) {
+    if (!planner && (b.special[0] | b.special[1] | b.special[2]) != 0 && !pass.special_logged) {
         // Spec 8.3 (checkerboard / ID buffer). Run 7 saw it in none of 4,083 samples.
         pass.special_logged = true;
         LOG_WARNING(Render_Vulkan, "native IR: special render mode {:#x}/{:#x}/{:#x} ignored",
@@ -482,13 +548,15 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
             continue;
         }
         pass.color_valid[i] = true;
-        const bool explicit_clear = (b.rt_flags[i] & 1) != 0;
-        d.color[i] = PassColor{
-            .view = pass.color[i].view,
-            .layout = vk::ImageLayout::eColorAttachmentOptimal,
-            .clear = explicit_clear || pass.color[i].pending_clear,
-            .clear_value = explicit_clear ? b.clear_color[i] : pass.color[i].pending_color,
-        };
+        if (!planner) {
+            const bool explicit_clear = (b.rt_flags[i] & 1) != 0;
+            d.color[i] = PassColor{
+                .view = pass.color[i].view,
+                .layout = vk::ImageLayout::eColorAttachmentOptimal,
+                .clear = explicit_clear || pass.color[i].pending_clear,
+                .clear_value = explicit_clear ? b.clear_color[i] : pass.color[i].pending_color,
+            };
+        }
         if (!have_size) {
             d.width = pass.color[i].width;
             d.height = pass.color[i].height;
@@ -499,23 +567,28 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
     if (b.depth && be.resolver->ResolveDepthTarget(b.depth, pass.depth)) {
         pass.depth_valid = true;
         const AttachmentRef& z = pass.depth;
-        const bool explicit_clear = (b.ds_clear_flags & DsClearDepth) != 0;
-        d.depth = PassDepth{
-            .view = z.view,
-            .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
-            .has_depth = z.has_depth,
-            .has_stencil = z.has_stencil,
-            .clear_depth = z.has_depth && (explicit_clear || z.pending_clear),
-            .clear_stencil = z.has_stencil && (b.ds_clear_flags & DsClearStencil) != 0,
-            .depth_value = explicit_clear ? b.clear_depth : native_regs.Get().depth_clear,
-            .stencil_value = b.clear_stencil,
-        };
+        if (!planner) {
+            const bool explicit_clear = (b.ds_clear_flags & DsClearDepth) != 0;
+            d.depth = PassDepth{
+                .view = z.view,
+                .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                .has_depth = z.has_depth,
+                .has_stencil = z.has_stencil,
+                .clear_depth = z.has_depth && (explicit_clear || z.pending_clear),
+                .clear_stencil = z.has_stencil && (b.ds_clear_flags & DsClearStencil) != 0,
+                .depth_value = explicit_clear ? b.clear_depth : native_regs.Get().depth_clear,
+                .stencil_value = b.clear_stencil,
+            };
+        }
         if (!have_size) {
             d.width = z.width;
             d.height = z.height;
             d.layers = z.layers;
             have_size = true;
         }
+    }
+    if (planner) {
+        return;
     }
     if (!have_size) {
         LOG_WARNING(Render_Vulkan, "native IR: pass with no resolvable attachment, draws skipped");
@@ -555,7 +628,9 @@ void IrTranslator::EndRenderPass() {
     if (!pass.open) {
         return;
     }
-    LeaveRendering();
+    if (!planner) {
+        LeaveRendering();
+    }
     pass.open = false;
 }
 
@@ -640,10 +715,7 @@ void IrTranslator::SyncCommandBuffer() {
     index.needs_bind = true;
 }
 
-bool IrTranslator::PreparePipeline() {
-    if (!rc2_pipeline) {
-        return false;
-    }
+GraphicsKey IrTranslator::MakeGraphicsKey() const {
     GraphicsKey key{};
     key.pipeline = rc2_pipeline;
     key.color_count = static_cast<u8>(pass.desc.color_count);
@@ -665,23 +737,33 @@ bool IrTranslator::PreparePipeline() {
         }
     }
     key.state_digest = native_regs.Digest();
+    return key;
+}
+
+bool IrTranslator::PreparePipeline(const GraphicsKey& key) {
+    if (!rc2_pipeline) {
+        return false;
+    }
     pipeline_info = be.pipelines->GetGraphics(key, native_regs.Get());
     return pipeline_info && pipeline_info->pipeline;
 }
 
-bool IrTranslator::PrepareUserData() {
+bool IrTranslator::PrepareUserData(DrawPlanEntry* entry) {
     std::array<u64, MaxBindRanges> shadow{};
     for (u32 i = 0; i < MaxBindRanges; ++i) {
         const BindRange& r = ranges[i];
         shadow[i] = r.op == static_cast<u8>(Op::GraphicsLocalConstants) ? r.raw : r.address;
     }
-    if (!native_regs.SetUserData(shadow.data())) {
+    if (!native_regs.SetUserData(shadow.data(), entry ? &entry->user_data : nullptr)) {
         Stub(Op::Pipeline, "resource meta program with descriptor copies");
         return false;
     }
     if (vertex_rec_valid) {
         const u32 count = BuildVertexTable(vertex_rec.data(), rc2_pipeline, vertex_sharps);
         native_regs.SetVertexTable(count ? reinterpret_cast<u64>(vertex_sharps.data()) : 0);
+        if (entry) {
+            entry->vertex_table.assign(vertex_sharps.begin(), vertex_sharps.begin() + count);
+        }
     }
     return true;
 }
@@ -706,32 +788,114 @@ bool IrTranslator::PrepareIndexBuffer() {
     return true;
 }
 
-void IrTranslator::Draw(const DrawRec& d, bool indexed) {
-    if (!pass.open || pass.desc.width == 0) {
-        ++stats.draws_skipped;
-        return;
-    }
+bool IrTranslator::SetDrawPrimitive(const DrawRec& d, bool indexed) {
     if (d.prim != ds.last_prim) {
         vk::PrimitiveTopology topology{};
         if (!MapPrimitive(d.prim, topology)) {
             // Spec 8.2 (QUAD/RECT/POLYGON). Run 7 saw only triangle lists.
             Stub(indexed ? Op::DrawIndexedInstanced : Op::DrawInstanced,
                  "primitive type without a Vulkan match");
-            ++stats.draws_skipped;
-            return;
+            return false;
         }
         ds.topology = topology;
         ds.last_prim = d.prim;
         native_regs.SetPrimitive(d.prim);
         dirty |= DirtyTopology;
     }
+    return true;
+}
 
-    // 1. Everything that may touch the caches (and end rendering) first. Shader permutations
-    // depend on the user data, so it is built before the pipeline lookup.
-    if (!PrepareUserData() || (indexed && !PrepareIndexBuffer()) || !PreparePipeline() ||
-        !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
+void IrTranslator::PlanDraw(const u8* rec, const DrawRec& d, bool indexed) {
+    auto& entry = output_plan->emplace_back();
+    entry.record = rec;
+    entry.called_records = called_records;
+    entry.eligible = pass.open && pass.desc.width && SetDrawPrimitive(d, indexed);
+    if (!entry.eligible || !rc2_pipeline) {
+        return;
+    }
+    entry.key = MakeGraphicsKey();
+    if (PrepareUserData(&entry) && entry.key.state_digest == native_regs.Digest() &&
+        (!indexed || (index.valid && index.size_bytes))) {
+        planner->ResolveDraw(entry, native_regs.Get());
+    }
+}
+
+const DrawPlanEntry* IrTranslator::NextPlanEntry(const u8* rec) {
+    if (!draw_plan || !plan_state_valid) {
+        return nullptr;
+    }
+    if (plan_cursor >= draw_plan->draws.size()) {
+        InvalidatePlan();
+        return nullptr;
+    }
+    const auto& entry = draw_plan->draws[plan_cursor++];
+    if (entry.record != rec || entry.called_records != called_records) {
+        InvalidatePlan();
+        return nullptr;
+    }
+    return &entry;
+}
+
+void IrTranslator::InvalidatePlan() {
+    if (plan_state_valid) {
+        plan_state_valid = false;
+        LOG_WARNING(Render_Vulkan, "native IR: planning disabled after draw state diverged");
+    }
+}
+
+void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
+    if (planner) {
+        PlanDraw(rec, d, indexed);
+        return;
+    }
+    const auto* entry = NextPlanEntry(rec);
+    const bool eligible = pass.open && pass.desc.width && SetDrawPrimitive(d, indexed);
+    if (entry && entry->eligible != eligible) {
+        InvalidatePlan();
+        entry = nullptr;
+    }
+    if (!eligible) {
+        stats.plan_fallbacks += plan_enabled;
         ++stats.draws_skipped;
         return;
+    }
+
+    bool planned = false;
+    if (entry && entry->info.pipeline) {
+        planned = entry->key == MakeGraphicsKey();
+        stats.plan_key_mismatches += !planned;
+    }
+    if (!planned) {
+        stats.plan_fallbacks += plan_enabled;
+        if (!PrepareUserData() || (indexed && !PrepareIndexBuffer()) ||
+            !PreparePipeline(MakeGraphicsKey()) ||
+            !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
+            ++stats.draws_skipped;
+            return;
+        }
+    } else {
+        native_regs.ApplyUserData(entry->user_data);
+        if (vertex_rec_valid) {
+            std::ranges::copy(entry->vertex_table, vertex_sharps.begin());
+            native_regs.SetVertexTable(
+                entry->vertex_table.empty() ? 0 : reinterpret_cast<u64>(vertex_sharps.data()));
+        }
+        if (indexed && !PrepareIndexBuffer()) {
+            ++stats.plan_fallbacks;
+            ++stats.draws_skipped;
+            return;
+        }
+        if (be.bindings->PreparePlanned(entry->packet)) {
+            pipeline_info = &entry->info;
+            ++stats.plan_used;
+        } else {
+            ++stats.plan_fallbacks;
+            if (!PrepareUserData() || !PreparePipeline(MakeGraphicsKey()) ||
+                !be.bindings->Prepare(*pipeline_info, native_regs.Get())) {
+                ++stats.draws_skipped;
+                return;
+            }
+        }
     }
     const GraphicsPipelineInfo& info = *pipeline_info;
 
@@ -867,6 +1031,9 @@ void IrTranslator::SetBindRanges(const u8* rec, u16 size, Op op) {
                 heap == 0 ? (r.raw >> 36) & 0xfffffe0ull : (r.raw >> 37) & 0x7fffff0ull;
             const u64 base = be.resolver->DescriptorPageAddress(heap, page);
             r.address = base ? base + offset : 0;
+            if (r.address) {
+                be.resolver->NoteTableRead(r.address);
+            }
             break;
         }
         default: // PermTables: object pointer, GPU address at +0x48

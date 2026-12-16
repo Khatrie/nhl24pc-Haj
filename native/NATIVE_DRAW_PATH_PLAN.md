@@ -69,6 +69,13 @@ All runs below are in-run A/Bs unless marked otherwise.
   never loaded (black screen, game responsive, no Vulkan error; pool-abba-p1). Not pursued:
   in the slow 2000+ draw frames VMA image creation is only 0.03-0.06 ms (median); the
   20-31 ms dedicated allocations are an opening-frames cost.
+- **Plain VMA suballocation (no pool, `vmaAllocateMemory` + bind, dedicated only when required,
+  2026-12-16):** slow allocations 48 -> 2 per match and no black screen in 4 matches, but no FPS
+  or first-20 s gain in the stall ABBA (pooled with the drain skip below). Removed; the image memory
+  plan (pools by class with defined initial contents, task queue A) replaces it.
+- **Skip the bind drain on an unforwardable guest wait when no queued write touches the dword
+  (2026-12-16):** wait drains 7.4 -> 3.6 per frame, bind-thread busy time unchanged (17.06 vs
+  17.03 ms in 2000+ frames), FPS no better. The drains are a symptom of a busy bind thread.
 
 ### Rejected earlier, on the emulated path (Nov 27 to Dec 11)
 
@@ -379,6 +386,33 @@ builds 110. Targets, in order: image creation without a dedicated vkAllocateMemo
 earlier VMA pool attempt hung with a black screen, so it needs its own failure analysis first),
 texture refresh copies off the bind thread, then the crowd-pose publication (Q19) for the
 steady-state VideoShared faults.
+
+## Range-scoped cache invalidation (2026-12-16)
+
+Every image register/unregister bumped one global generation that invalidated the texture lookup
+memo, the native bind cache and the native IR target memo; every readback bumped the global
+buffer obtain-memo generation twice. During the first 20 s on ice (1.8 new images per frame) the
+bind cache was stale for every draw. Now each change records its guest range in a ring (256 image
+changes, 64 buffer bumps, seqlock for readbacks finishing on other threads) and an entry stays
+valid unless a change since its generation overlaps its own range (image side at 256 KiB page
+granularity; bind cache slots also check that the image is still registered). Entries record the
+generation from before the full lookup, closing an earlier race.
+
+Verify runs: texture memo 73.5M lookups 0 mismatches; obtain memo 10.6M re-verified hits 0
+mismatches, hit rate 80.9% -> 88.4% (repeats lost to global bumps 2.0M -> 89k); native bind cache
+(`NHLPORT_NATIVE_BIND_VERIFY=1`, new) 49.3M slot hits 0 mismatches, stale 6.3% -> 0.8%.
+
+Same binary (exe-ranged C619D23C20B7), same arena (BUF at ARI), ABBA on1/off1/off2/on2, 100 s
+from the faceoff:
+
+| | on | off |
+|---|---:|---:|
+| all frames | 59.00 FPS, p99 22.1, 230 over 20 ms | 57.60 FPS, p99 30.4, 639 over 20 ms |
+| first 20 s | 55.73 FPS, p99 35.9 | 50.94 FPS, p99 46.0 |
+| after 20 s | 59.82 FPS, p99 17.5 | 59.29 FPS, p99 24.4 |
+| 2000+ draws | 55.70 FPS, p99 34.4, bind 15.42 ms | 48.47 FPS, p99 46.0, bind 18.18 ms |
+
+GPU busy unchanged (9.45 vs 9.74 ms in 2000+ frames). Default, no switch.
 
 ## Pipeline warm-up was preloading nothing (2026-12-15)
 

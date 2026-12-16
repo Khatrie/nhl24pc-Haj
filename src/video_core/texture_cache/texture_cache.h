@@ -164,6 +164,30 @@ public:
         return image_set_generation;
     }
 
+    /// Whether no image overlapping [begin, end) was registered or unregistered after the image
+    /// set generation `since`, compared at page granularity. False when the changes since then
+    /// are no longer all recorded.
+    [[nodiscard]] bool ImageSetUntouched(u64 since, VAddr begin, VAddr end) const noexcept {
+        if (since == image_set_generation) {
+            return true;
+        }
+        if (image_set_generation - since > IMAGE_SET_CHANGES) {
+            return false;
+        }
+        constexpr VAddr page_mask = (VAddr{1} << Traits::PAGE_BITS) - 1;
+        const VAddr first = begin & ~page_mask;
+        const VAddr last = (end + page_mask) & ~page_mask;
+        for (u64 generation = since + 1; generation <= image_set_generation; ++generation) {
+            const auto& change = image_set_changes[generation % IMAGE_SET_CHANGES];
+            if (change.generation != generation ||
+                ((change.begin & ~page_mask) < last &&
+                 first < ((change.end + page_mask) & ~page_mask))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// nhlport (native bind cache): whether FindImage results may be kept, and how many of its
     /// lookups so far were not, so a caller can tell whether a run of lookups was cacheable.
     [[nodiscard]] bool TexMemoEnabled() const noexcept {
@@ -560,6 +584,18 @@ private:
     bool tex_memo_verify{};
     bool overlap_pure{};
     u64 image_set_generation{};
+    struct ImageSetChange {
+        u64 generation{};
+        VAddr begin{};
+        VAddr end{};
+    };
+    static constexpr u64 IMAGE_SET_CHANGES = 256;
+    std::array<ImageSetChange, IMAGE_SET_CHANGES> image_set_changes{};
+    void NoteImageSetChange(const ImageInfo& info) {
+        ++image_set_generation;
+        image_set_changes[image_set_generation % IMAGE_SET_CHANGES] = {
+            image_set_generation, info.guest_address, info.guest_address + info.guest_size};
+    }
     u64 tex_memo_reported_generation{};
     u64 tex_memo_reported_lookups{};
     u64 tex_memo_reported_hits{};

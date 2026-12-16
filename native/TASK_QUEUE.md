@@ -11,9 +11,11 @@ starting anything; don't repeat a rejected experiment without new evidence. Test
 newest branch, 60 Hz CPU vs CPU, in-run A/B or ABBA, and every A/B switch is deleted once its
 test passes (Khat: plan for full native, no on/off switches except for testing).
 
-Goal and current reference (findings file, "Per-draw bind cache"): 2000+ draw frames 48.15 FPS at
-6.60 us/draw bind, p99 41 ms; 1000-1999 draw frames 59.71 FPS. 60 fps at ~2,800 draws needs bind at
-or under ~6 us/draw plus no hitches in the opening 20 s. Gameplay hitches come first.
+Goal and current reference (findings file, "Range-scoped cache invalidation", 2026-12-16, BUF at
+ARI): all frames 59.00 FPS, p99 22.1; first 20 s on ice 55.73 FPS, p99 35.9; 2000+ draw frames
+55.70 FPS, p99 34.4, bind 15.42 ms/frame. 60 fps at ~2,800 draws needs bind at or under ~6 us/draw
+plus no hitches in the opening 20 s. Gameplay hitches come first. The home team sets the arena:
+compare only legs with the same home team.
 
 Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, ○ not started.
 
