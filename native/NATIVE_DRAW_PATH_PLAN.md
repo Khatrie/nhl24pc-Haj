@@ -262,6 +262,31 @@ game object (pipeline object + its view pointers, cloud Stage 2 answer) and per 
 what changes (push constants, per-frame upload-page addresses), instead of flattening user data,
 walking sharps, looking up images and buffers and recomputing the pipeline every draw.
 
+## Slow heavy frames are fault bursts as much as bind cost (bind-prof2, 2026-12-15)
+
+Clean main 18c1b65e9, warm cache, `NHLPORT_CP_SAMPLE=1 NHLPORT_CP_SAMPLE_THREAD=bind`, 150 s
+60 Hz match, 91,826 samples. Frames after 80 s:
+
+| | slow (> 20 ms) | on time, 2,000+ draws | all on time |
+|---|---:|---:|---:|
+| frames | 410 | 624 | 7,998 |
+| draws | 2,511 | 2,393 | 1,021 |
+| bind_cyc_ms | 24.32 | 15.38 | 8.98 |
+| bt_full_ms (command thread waiting for bind slots) | 7.19 | 3.65 | 1.12 |
+| jobs_ms (guest job threads, summed) | 76.5 | 46.4 | 32.1 |
+| gpu_busy_ms | 10.53 | 8.94 | 6.02 |
+| process page faults | **2,059** | 146 | 138 |
+
+Slow frames have about 5% more draws than on-time heavy frames but 58% more bind time and 14x the
+page faults. By fault band: 0-200 faults 1.4% slow; 4,000+ faults 52% slow, mean 42.1 ms, bind
+28.2 ms. 109 of the 410 slow frames have >= 1,000 faults; the rest are heavy-draw frames.
+
+In slow seconds the bind thread is still idle-waiting for work 18.5% of samples, and a memcpy in
+`MemoryManager::CopySparseMemory` is 4.3% inclusive. Self time is spread thin: BindResources 3.8,
+TryReuseGraphicsPipeline 3.2, ResolveResources 3.1, BindTextures 3.0, GuestCopyWorker::EndBatch
+1.9, FindImage 1.2%. So the next step is to attribute the fault bursts (fault-burst1, WS watch),
+then cut per-draw bind work.
+
 ## Pipeline warm-up was preloading nothing (2026-12-15)
 
 Every run logged `Preloaded 0 pipelines ... 2928 stale pipelines`. The test roots' frozen user
