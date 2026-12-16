@@ -70,5 +70,5 @@ scan-ice.py / flash-ice.py / pq-gap.py (scratch). Log: user/log/scene_passes.log
 ## Separate open item
 
 Pregame crowd (life7 captures 55-176): dots of light in the dark arena, then ~2 s of randomly
-oriented white/blue sticks over the whole crowd. Designed props or bad pose matrices is
-undecided (cloud Q24).
+oriented white/blue sticks over the whole crowd. Resolved: Khat confirmed these are the designed
+party glow sticks of the intro animation, not a bug. The Q24 transition-pose lead is dropped.

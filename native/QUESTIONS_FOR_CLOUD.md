@@ -165,3 +165,5 @@ One question per line. Answers can go under each line or in a reply file.
   particle/sprite effect, and how are they drawn (crowd instance pose buffers from
   0x65d8930, a sprite/particle pass, or a separate prop mesh)? We need to know if
   long thin white streaks are designed or a sign of bad pose matrices.
+- Q24 resolved by Khat: the blue/white sticks in the Vegas pregame crowd are the intro's designed
+  party glow sticks (an animation), not a bug. No need to chase the transition pose block for it.
