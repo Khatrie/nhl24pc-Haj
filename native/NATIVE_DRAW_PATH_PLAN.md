@@ -284,8 +284,29 @@ page faults. By fault band: 0-200 faults 1.4% slow; 4,000+ faults 52% slow, mean
 In slow seconds the bind thread is still idle-waiting for work 18.5% of samples, and a memcpy in
 `MemoryManager::CopySparseMemory` is 4.3% inclusive. Self time is spread thin: BindResources 3.8,
 TryReuseGraphicsPipeline 3.2, ResolveResources 3.1, BindTextures 3.0, GuestCopyWorker::EndBatch
-1.9, FindImage 1.2%. So the next step is to attribute the fault bursts (fault-burst1, WS watch),
-then cut per-draw bind work.
+1.9, FindImage 1.2%.
+
+When the slow frames happen (frames over 20 ms, by 10 s after the faceoff):
+
+| run | slow | first 20 s on ice | rest |
+|---|---:|---:|---:|
+| bind-prof2 | 390 | 183 | 31 at +30 s, 36 at +80 s, 138 at +130 s |
+| fault-burst1 (WS watch) | 125 | 106 | 19 |
+| ice-visual-clean2 | 141 | 81 | 60 spread |
+
+The first 20 s on ice is texture streaming: per frame 3.5 MB of image refresh (0.46 MB mid-match),
+1.8 new images (0.20), 142 KB file reads (16), 448 page faults (129), bind 15.3 ms (9.1). No new
+staging memory is allocated. fault-burst1's match-start 10 s window has 161k faults in a
+VCRUNTIME memcpy on shadPS4:GpuBind and 115k in guest code at 0x809acb5e (guest memcpy/memset);
+steady play is ~95k VideoShared faults per 10 s from the crowd-pose loop (eboot+0x65d91db, Q19).
+
+Bind-thread time in slow seconds outside the idle wait (9,242 samples): CopySparseMemory memcpy
+~400 (buffer sync 153, ParallelGuestCopy 142, texture refresh 102), VMA dedicated allocations for
+new images 248, page-watcher Protect 176, DrainSlow from detile/refresh 108, driver pipeline
+builds 110. Targets, in order: image creation without a dedicated vkAllocateMemory per image (the
+earlier VMA pool attempt hung with a black screen, so it needs its own failure analysis first),
+texture refresh copies off the bind thread, then the crowd-pose publication (Q19) for the
+steady-state VideoShared faults.
 
 ## Pipeline warm-up was preloading nothing (2026-12-15)
 
