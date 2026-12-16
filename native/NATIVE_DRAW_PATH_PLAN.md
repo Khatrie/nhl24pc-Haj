@@ -572,6 +572,15 @@ buffer cache 6.5%, page watches 3.3%, RC2 resource tables 3.3%, layout/barrier t
 10.3% (shared, read-mostly). Script: claude scratchpad b4.py. Conclusion: build 0b with a per-list
 step (all cache work) separate from a per-draw step that reads only translated slots and writes its
 own command buffer, so 2-3 recorders can share the ~51%.
+RC2 bind stats (c2-stats1, exe-combined2 78EDB9F2996D, uncapped, 240 s; rows are submit windows
+of ~450 flips): per window ~392k draws, pipeline changes 62%, content-set changes 70%, ~21k
+distinct (pipeline + table contents) keys with ambiguous_ts = 0 (the content key fixes the T#/S#
+set exactly), keys including op 35 values ~= draws (constants make each draw unique: dynamic
+offsets), distinct T# contents read 580-890 per window of which 99-100% were also read in the
+previous window, 19 distinct samplers, bad_tables = 0, a_offset_outside_table = 0. ApplyResourceMeta
+headers of all 981 pipelines: D = E = 0 everywhere; 17 have no A records (B + C only). So a
+content-keyed translation cache needs ~1k entries and hits ~100% across frames. (The per-pass log
+line "N draws in N passes" is a counter bug in the diagnostic; the passes column is plausible.)
 0b design (claude analyst, 2026-12-16, against the code):
 - Sharps today: the generated SRT walker (flatten_extended_userdata_pass.cpp PushPtr 569,
   VisitPointer 588, GenerateSrtProgram 636) runs per draw through Info::RefreshFlatBuf
