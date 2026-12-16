@@ -439,6 +439,25 @@ samples idle-waiting; of the rest IrTranslator::Draw 41.1 points, BindResources 
 7.1, BindTextures 6.8), GetGraphics 7.3, record lambda 4.2, VWriter 4.0, SynchronizeMemory 3.7,
 page watcher update + Protect 3.4. Order: streaming bursts first (A6/A7), then per-draw bind (B3).
 
+Call tree under IrTranslator::Draw (bindprof3 folded, heavy seconds, % of 21,502 busy samples):
+Prepare 42.1 = BindResources 33.2 (BindTextures 9.4: UpdateImage 1.4, GetBarriers 1.3, FindTexture
+0.8, RefreshImage 0.5, GetSampler 0.4; ObtainBuffer 7.0, of which ObtainBufferFull 4.6;
+GuestCopyWorker EndBatch 4.0 + Enqueue 1.0 + atomic wait 2.1 = per-draw RC2 constant copies with a
+wait per draw; UploadPageSet::Contains 1.8; RingBacked 0.5; self ~6.8) + ResolveNativeDraw 8.6
+(FindTexBind 6.0). GetGraphics 12.5 (TryReuseGraphicsPipeline 7.5, full lookups 1.5,
+RefreshGraphicsKey 1.1). Record lambda 7.3 (VWriter 6.0, DescriptorHeap::Commit 2.4). EndDraw
+ResetBindings 3.0 (AccessBuffer UInterval::Add 2.1). PrepareUserData 2.3, PrepareIndexBuffer 1.7.
+Outside Draw 29.6: TranslateSnapshot self 3.4, compute BindDispatchDirect ~5, flip/IRQ 1.7,
+DownloadMemory 1.2, TryWriteBacking ~1.5, remaining emulated BindDraw ~2.
+Cinematics are worse (stream-probe2, user saw ~33 FPS near the end): 159-162 s ran 41/39/38/33 FPS
+at 3,150-3,340 draws and ~63 render passes (gameplay ~1,000 and ~20), bind 22-24 ms (~7.4 us/draw),
+GPU ~11 ms, guest jobs 73-79 ms/frame; 135-138 s the same at 2,670-3,160 draws. Each window opens
+with a streaming burst (13-16 MB refresh, 7-8 new images). Bind-limited, not a 30 FPS cadence.
+60 FPS there needs bind <= ~5 us/draw, i.e. >= 30% off, so the native object work (B3) is required.
+For gameplay alone, at ~6.1 us/draw, 2800 draws in 16.7 ms needs ~10% off: first the per-list constant precopy on the
+command thread (S6.3, ~9%), then the texture bind (15.4) and pipeline reuse (12.5) through native
+objects.
+
 ## Pipeline warm-up was preloading nothing (2026-12-15)
 
 Every run logged `Preloaded 0 pipelines ... 2928 stale pipelines`. The test roots' frozen user

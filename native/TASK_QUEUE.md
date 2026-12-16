@@ -53,15 +53,35 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    pointer at pool+0x10870, 537 pages of 2 MiB, ~[0x1160000000, 0x11a3200000); small pool 64 x 64 KiB
    at 0x1140000000; pool+0x10888 contiguous reading is wrong. First uploads in the burst window are
    only partly in-pool (counted pages with addresses only); large ones also near 0x1218000000, and
-   steady re-uploads at 0x1100000000 ~1.7 GB / 10 s. Next: run stream-probe2 on
-   exe-stream2 (2A090598C0FB, hooks both vtables, counts the whole region). First, at run time: read settings +0xb0 /
+   steady re-uploads at 0x1100000000 ~1.7 GB / 10 s. stream-probe2 (2A090598C0FB): both vtables
+   (0xa4b11e8, 0xa4b1478) hooked, slots 12/14 0 calls in a full match (no positive control). Burst
+   window first uploads: 806 images / 384 MB, 94% by count and 62% by bytes in the sweepable pool,
+   0% after a swap-in; R8 video planes at 0x1218xxxxxx already streamed. Steady re-uploads cost
+   ~0.3 ms/frame CPU in heavy frames (mostly GPU-invalidated, not CPU). Decision: no completion
+   hook; parked. Do A7 (general) instead.
+7. ✱ First uploads of CPU-written images off the bind thread (general, no game hook): guest memcpy
+   into staging on the copy workers, bind thread records only the copy, one wait before submit.
+   Burst window refresh CPU 244 ms per 10 s plus the memcpy faults. Claude developer. First, at run time: read settings +0xb0 /
    +0xb2 for the backing, and log calls to Rc2Ps4Texture slot 12 0x5c1d440 and slot 14 0x5c1d5a0
    with return addresses during a match to confirm the completion point (Q26, ~60% sure).
-7. ○ Texture refresh copies off the bind thread (bind-prof2 targets).
 8. ○ Codex captures still pending: `NHLPORT_IMAGE_RECYCLE_EXTEND=1` (bounded 256 MiB) and
    `NHLPORT_FLIP_TIMING`; drop them if step 1-5 make them moot.
 
-## B. Bind cost per draw (2000+ draw frames)
+## R. Removals approved by Khat (2026-12-16)
+
+1. ◐ Utah branding, uniform monitor and patch hiding: memory_patcher.cpp restored to upstream
+   81489374e (UI dictionary hook, 2 s full-memory uniform scan at ~50% of a core: gone; uncommitted).
+   Still to remove from texture_cache.{h,cpp}: texture override system (164dba1a4, 8683121ce,
+   1f4c274ad, override parts of f9bbb2101 / a3e4807c3 / df718b0b7), Coyotes crest hiding, the
+   texture dumper (DumpImageToDisk, NHLPORT_DUMP_*), and the Be a Pro portrait override (2cf4f4495,
+   a8373c1f8; does not work, redo after full native). Keep anisotropic/LOD bias, alt_tile, depth
+   alias and barrier fixes. Visual check: stock Arizona branding.
+
+## B. Bind cost per draw (2000+ draw frames; cinematics reach 3,300 draws at 33-41 FPS)
+
+0. ✱ Per-list precopy of RC2 op 35/38 constants on the command thread (S6.3; ~9% of busy bind
+   time today goes to per-draw copies with a wait each). Claude developer, NHLPORT_CONST_PRECOPY.
+   Cinematic target: <= ~5 us/draw (now ~7.4), so B3 is required after it.
 
 1. ◐ Native IR planner split (`NHLPORT_NATIVE_IR_PLAN`, off by default, b645dc945): the command
    thread plans each draw (pipeline + resources, attachment formats predicted from CB/DB), the bind
