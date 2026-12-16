@@ -44,7 +44,9 @@ Last updated 2026-12-16 (condense commit). Status: ✓ done, ✱ in progress, �
    (`NHLPORT_IMAGE_ALLOCATION_STATS=1`), VRAM peak, visual check at opening, faceoff and first replay.
 5. ○ Transient key pool for Ps4TransientTexturePool images, pre-created at match load (plan 4.4).
    Never alias the D32S8 / R32F pair.
-6. ○ Streamed textures without page watches (plan 4.6). First, at run time: read settings +0xb0 /
+6. ◐ Streamed textures without page watches (plan 4.6). bindprof3: the remaining slow frames are
+   bursts of ~26 first uploads (58 MB) per frame 8-18 s after the faceoff (findings, "What is left
+   after pools"). Probe in progress (claude developer, NHLPORT_STREAM_PROBE). First, at run time: read settings +0xb0 /
    +0xb2 for the backing, and log calls to Rc2Ps4Texture slot 12 0x5c1d440 and slot 14 0x5c1d5a0
    with return addresses during a match to confirm the completion point (Q26, ~60% sure).
 7. ○ Texture refresh copies off the bind thread (bind-prof2 targets).

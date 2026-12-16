@@ -414,6 +414,31 @@ from the faceoff:
 
 GPU busy unchanged (9.45 vs 9.74 ms in 2000+ frames). Default, no switch.
 
+## What is left after pools and ranged invalidation (bindprof3, pools3-default1, 2026-12-16)
+
+Defaults build F105D7420770, BUF at ARI, 100 s from the faceoff: 61 frames over 20 ms, 47 of them
+8-18 s after the faceoff. Means per frame:
+
+| | slow (> 20 ms) | on time, 2000+ draws | on time, < 1500 draws |
+|---|---:|---:|---:|
+| frames | 61 | 893 | 4,615 |
+| draws | 2,101 | 2,345 | 888 |
+| bind_cyc / bt_busy ms | 26.2 / 30.3 | 14.3 / 14.4 | 7.7 / 7.6 |
+| refresh count / KB | 27 / 58,308 | 5.8 / 1,666 | 0.5 / 213 |
+| new images | 26.4 | 0.25 | 0.14 |
+| page faults | 2,154 | 189 | 77 |
+| file KB read | 986 | 20 | 32 |
+| gpu_busy ms | 14.3 | 9.2 | 5.8 |
+| jobs_ms (guest jobs, summed) | 79.7 | 43.4 | 31.6 |
+
+Slow frames are streaming bursts: about one refresh per new image, ~2.2 MB each, i.e. first
+uploads of newly streamed textures. Measured refresh CPU per slow frame: buffer 3.4 ms (guest copy
+2.5), detile 0.9, sync 0.8, image alloc 0.6; the rest of the +12 ms bind is faults and protection.
+On-time heavy frames bind at ~6.1 us/draw. Bind-thread profile, seconds at >= 40k draws/s, 41.6% of
+samples idle-waiting; of the rest IrTranslator::Draw 41.1 points, BindResources 23.9 (ObtainBuffer
+7.1, BindTextures 6.8), GetGraphics 7.3, record lambda 4.2, VWriter 4.0, SynchronizeMemory 3.7,
+page watcher update + Protect 3.4. Order: streaming bursts first (A6/A7), then per-draw bind (B3).
+
 ## Pipeline warm-up was preloading nothing (2026-12-15)
 
 Every run logged `Preloaded 0 pipelines ... 2928 stale pipelines`. The test roots' frozen user
