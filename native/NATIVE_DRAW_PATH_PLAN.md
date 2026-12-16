@@ -751,6 +751,31 @@ These were posted between the questions; the original wording is in
   unknown content is outstanding (~16 drains per frame). Cloud rule for when a drain is needed:
   "Native IR planner drains" below.
 
+## Game-side heavy-frame audit (Q28, 2026-12-16)
+
+- **Test baseline drift:** `_frozen_user/patches/nhl24.xml` (`0CFA4D05015A`) differs from the
+  repo and release XML (`22A1B6D50168`) only by the missing v01.00 Z-prepass/spotlight-cache
+  block. Loader logs for `ua7-off1`, `nt-default1`, `map-why1` and `wk-off3` show other patches
+  loading, but not this block. Static disassembly of the local eboot confirms both original
+  setting loads at `0x72f99f4` and `0x72f87dc` and the stores to the per-frame settings copy.
+  This does not invalidate same-binary comparisons on the old test configuration, but their
+  absolute cost and pass mixes do not describe the shipped patch configuration.
+- **Data route:** the HMS tooling can replace existing known-format, same-size assets and
+  repoint TOCs; no renderer-settings asset or serializer has been identified. `initfs_Gen4b`
+  is a signed DbObject with an opaque `encrypted` payload; `MemoryInit.ini` is not plaintext.
+  Local eboot disassembly confirms `/app0/commandline.txt` feeds `0x11d73a0` at `0x5ef5f03`,
+  but does not establish a setting consumer. Do not guess a boot syntax or change the archive.
+- **Next decision:** measure the shipped patch on/off (same frozen v11 binary and arena, 3 legs
+  per arm, uncapped). Separately classify residual patched passes by attachment and geometry,
+  then trace their consumers. Repeated IDs are leads, not evidence that a pass can be dropped:
+  visibility, alpha-test/material state, transform, view, and temporal history may differ.
+- **Extraction-time candidate, not the heavy-draw fix:** `TileManager::DetileImage` ends rendering
+  and dispatches compute for a tiled upload. A PC sidecar with losslessly linearized immutable
+  texture mips could bypass that work if keyed by original asset identity, format, mip layout and
+  source fingerprint, validated byte-for-byte against the current detiler. Do not rewrite guest
+  texture bytes in place: render targets, aliases, CPU-visible resources and streaming updates
+  still depend on guest layout. This targets upload bursts, not steady cinematic draw count.
+
 ## Game-side facts (cloud answers Q1-Q26, corrected)
 
 Static reads of eboot 1.00 (RVAs from image base 0) and Engine.Render.Core2.PlatformPs4.prx
