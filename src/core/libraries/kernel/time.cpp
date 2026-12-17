@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <charconv>
+#include <cstdlib>
 #include <ctime>
+#include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "common/assert.h"
@@ -32,6 +36,47 @@ static u64 initial_ptc;
 static std::chrono::system_clock::time_point network_boottime;
 static std::chrono::steady_clock::time_point initial_uptime;
 static std::unique_ptr<Common::NativeClock> clock;
+
+// Test-only: NHLPORT_FAKE_DATE=YYYY-MM-DD shifts wall-clock time by whole days so that the
+// same calendar date is seen on every run. Monotonic/uptime clocks are never shifted.
+static s64 FakeDateOffsetSeconds() {
+    static const s64 offset = [] -> s64 {
+        const char* env = std::getenv("NHLPORT_FAKE_DATE");
+        if (!env || !*env) {
+            return 0;
+        }
+        const std::string_view str{env};
+        const auto parse = [&str](std::size_t pos, std::size_t len, int& out) {
+            const auto part = str.substr(pos, len);
+            const auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), out);
+            return ec == std::errc{} && ptr == part.data() + part.size();
+        };
+        int year = 0, month = 0, day = 0;
+        if (str.size() != 10 || str[4] != '-' || str[7] != '-' || !parse(0, 4, year) ||
+            !parse(5, 2, month) || !parse(8, 2, day) || month < 1 || month > 12 || day < 1 ||
+            day > 31) {
+            LOG_ERROR(Kernel, "invalid NHLPORT_FAKE_DATE '{}', expected YYYY-MM-DD", env);
+            return 0;
+        }
+
+        const std::time_t now = std::time(nullptr);
+        std::tm tm{};
+#ifdef _WIN32
+        localtime_s(&tm, &now);
+#else
+        localtime_r(&now, &tm);
+#endif
+        tm.tm_year = year - 1900;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_isdst = -1;
+        const s64 diff = static_cast<s64>(std::mktime(&tm)) - static_cast<s64>(now);
+        const s64 days = (diff + (diff >= 0 ? 43200 : -43200)) / 86400;
+        LOG_INFO(Kernel, "fake date {} active, offset {} days", env, days);
+        return days * 86400;
+    }();
+    return offset;
+}
 
 u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
     return clock->GetTscFrequency();
@@ -117,7 +162,7 @@ s32 PS4_SYSV_ABI sceKernelSleep(u32 seconds) {
     return sceKernelUsleep(seconds * 1'000'000);
 }
 
-s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
+static s32 ClockGettime(u32 clock_id, OrbisKernelTimespec* ts) {
     if (ts == nullptr) {
         SetPosixErrno(EFAULT);
         return -1;
@@ -294,6 +339,27 @@ s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
 #endif
 }
 
+s32 PS4_SYSV_ABI posix_clock_gettime(u32 clock_id, OrbisKernelTimespec* ts) {
+    const auto ret = ClockGettime(clock_id, ts);
+    if (ret == 0) {
+        switch (clock_id) {
+        case ORBIS_CLOCK_REALTIME:
+        case ORBIS_CLOCK_REALTIME_PRECISE:
+        case ORBIS_CLOCK_SECOND:
+        case ORBIS_CLOCK_REALTIME_FAST:
+        case ORBIS_CLOCK_EXT_NETWORK:
+        case ORBIS_CLOCK_EXT_DEBUG_NETWORK:
+        case ORBIS_CLOCK_EXT_AD_NETWORK:
+        case ORBIS_CLOCK_EXT_RAW_NETWORK:
+            ts->tv_sec += FakeDateOffsetSeconds();
+            break;
+        default:
+            break;
+        }
+    }
+    return ret;
+}
+
 s32 PS4_SYSV_ABI sceKernelClockGettime(const u32 clock_id, OrbisKernelTimespec* ts) {
     if (const auto ret = posix_clock_gettime(clock_id, ts); ret < 0) {
         return ErrnoToSceKernelError(*__Error());
@@ -417,7 +483,7 @@ s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone*
         ticks /= 10;
         ticks -= UNIX_TIME_START;
 
-        tp->tv_sec = ticks / TICKS_PER_SECOND;
+        tp->tv_sec = static_cast<s64>(ticks / TICKS_PER_SECOND) + FakeDateOffsetSeconds();
         tp->tv_usec = ticks % TICKS_PER_SECOND;
     }
     if (tz) {
@@ -435,7 +501,7 @@ s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone*
     timeval tv;
     const auto ret = gettimeofday(&tv, &tzz);
     if (tp) {
-        tp->tv_sec = tv.tv_sec;
+        tp->tv_sec = tv.tv_sec + FakeDateOffsetSeconds();
         tp->tv_usec = tv.tv_usec;
     }
     if (tz) {
