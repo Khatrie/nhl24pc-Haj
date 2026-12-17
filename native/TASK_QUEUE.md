@@ -110,9 +110,11 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
 
    **Baseline correction (Q28):** the frozen test snapshot lacks the shipped v01.00 depth-prepass /
    spotlight-shadow-cache patch. Do not use old uncapped runs as the patched-product reference.
-   First isolate the existing patch in private test roots on one v11 binary (240 Hz / Mailbox,
-   same arena, 3 legs per arm); confirm the loader applies the intended changes and use the pass
-   census separately from timing. Probe further reductions only against the patched baseline.
+   Corrected on/off complete: FCB8A2E458C6, 240 Hz/Mailbox, BUF at ARI, 3 legs/arm,
+   loader verified. 2,000–2,999 draws: 14.87 vs 16.60 ms bind busy, p99 25.03 vs 36.53;
+   6.91 vs 7.03 us/draw inconclusive. Fully detailed in findings “Game-side heavy-frame audit”.
+   Frozen test XML now matches the shipped patch. Next: attribute 512x256, 2048x1024 and
+   768x432 passes to actual producers/consumers; keep 2b parked and don't drop passes by format.
 
 0. ✱ Per-list precopy of RC2 op 35/38 constants on the command thread (S6.3; ~9% of busy bind
    time today goes to per-draw copies with a wait each). Claude developer, NHLPORT_CONST_PRECOPY.

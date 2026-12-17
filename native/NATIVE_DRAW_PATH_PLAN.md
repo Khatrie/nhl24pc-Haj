@@ -751,7 +751,7 @@ These were posted between the questions; the original wording is in
   unknown content is outstanding (~16 drains per frame). Cloud rule for when a drain is needed:
   "Native IR planner drains" below.
 
-## Game-side heavy-frame audit (Q28, 2026-12-16)
+## Game-side heavy-frame audit (Q28, 2026-12-16/17)
 
 - **Test baseline drift:** `_frozen_user/patches/nhl24.xml` (`0CFA4D05015A`) differs from the
   repo and release XML (`22A1B6D50168`) only by the missing v01.00 Z-prepass/spotlight-cache
@@ -765,10 +765,21 @@ These were posted between the questions; the original wording is in
   is a signed DbObject with an opaque `encrypted` payload; `MemoryInit.ini` is not plaintext.
   Local eboot disassembly confirms `/app0/commandline.txt` feeds `0x11d73a0` at `0x5ef5f03`,
   but does not establish a setting consumer. Do not guess a boot syntax or change the archive.
-- **Next decision:** measure the shipped patch on/off (same frozen v11 binary and arena, 3 legs
-  per arm, uncapped). Separately classify residual patched passes by attachment and geometry,
-  then trace their consumers. Repeated IDs are leads, not evidence that a pass can be dropped:
-  visibility, alpha-test/material state, transform, view, and temporal history may differ.
+- **Corrected timing baseline:** `q28-patch-{on,off}{1,2,3}`, frozen v11 binary
+  `FCB8A2E458C6`, 240 Hz/Mailbox, six on-ice CPU matches (BUF at ARI confirmed in screenshots),
+  census and bind stats disabled. The loader applied 13 patch writes in each on leg and none in
+  each off leg. In 2,000–2,999-draw frames, on vs off: bind busy 14.87 vs 16.60 ms, p99
+  25.03 vs 36.53 ms, 37.59 vs 133.00 frames >20 ms/1k, 63.02 vs 55.63 FPS (all separated by
+  leg); per-draw cost 6.91 vs 7.03 us is inconclusive. Across the first 100 s on ice, 1,064 vs
+  2,624 frames reached 2,000 draws; pooled p99 19.69 vs 21.87 ms and >20 ms 9.0 vs 15.0/1k.
+  Interpret as less work and better heavy-frame pacing, not a per-draw speedup. No 3,000+ bucket
+  with sufficient coverage; no cinematic verdict. New test roots now stage the shipped XML.
+- **Residual work:** `q28-census2` (diagnostic-only, patched, 1,316 frames at 2,000–2,723 native
+  draws): 1080p G-buffer 705 draws/frame; 512x256 R16F+D16 415; 768x432 RGBA16F+D32 344;
+  2048x1024 D16 289; 1080p forward/HDR 277; 1080p RG16F+R8 186. The two shadow candidates
+  account for ~704 draws/frame. Confirm producer names and consumers before attempting an
+  optimization. Repeated geometry is a lead, not proof of equivalent work: visibility,
+  alpha-test/material state, transform, view and temporal history can differ.
 - **Extraction-time candidate, not the heavy-draw fix:** `TileManager::DetileImage` ends rendering
   and dispatches compute for a tiled upload. A PC sidecar with losslessly linearized immutable
   texture mips could bypass that work if keyed by original asset identity, format, mip layout and
