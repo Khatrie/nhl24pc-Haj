@@ -129,6 +129,16 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    91% of draws "resources or vertex inputs differ" (comparator suspected), and one planner is busy
    ~10 ms/frame while the bind thread waits ~4.3 ms/frame for plans. Developer is adding per-field
    verify detail and a planner time breakdown before any ABBA.
+   pt-verify2 / pt-split1 (AC915C7F5D64, fake date 2026-12-16 = BUF at ARI; both legs had verify
+   on, so ~47 FPS is the verify cost, not a regression): only differing field is `flatbuf stage 3`
+   (24 dwords, 91% of draws, visuals correct); planner ~10 us/draw (walk 1.4-1.6, lock wait
+   0.8-1.2, pipeline lookup 2.1-2.4, ResolveResources 3.9-4.3 ms/frame); bind Execute 11-13
+   ms/frame (plan apply 3.5-4.1, rest 7.4-8.9 incl. verify); bind waits 4-5 ms/frame for plans.
+   PAUSED by Khat (2026-12-17). Next on resume: explain the stage 3 flatbuf dwords, make the
+   planner skip what the bind thread redoes (table=true), skip R's duplicate translation, then a
+   clean (no verify) same-session ABBA with NHLPORT_FAKE_DATE=2026-12-16. Planner code is
+   uncommitted in the working tree (vk_rasterizer.*, native_ir/ir_translator.*, native_backend.h,
+   bridge/fork_backend.*). Runner now clears NHLPORT_* between legs.
    2c (list-step flat rebuild: a stage's flattened user data rebuilt from the list's frozen op 36
    heap + live host table, skipping the SRT walk and spec-signature walk; NHLPORT_NATIVE_TABLE_FLAT)
    saved as native/LIST_STEP_2C.patch, not kept: build exe-flat1 1FC02A3AF6B3 hung at boot (16
