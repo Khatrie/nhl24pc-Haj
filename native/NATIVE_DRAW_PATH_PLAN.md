@@ -780,6 +780,13 @@ These were posted between the questions; the original wording is in
   account for ~704 draws/frame. Confirm producer names and consumers before attempting an
   optimization. Repeated geometry is a lead, not proof of equivalent work: visibility,
   alpha-test/material state, transform, view and temporal history can differ.
+- **Reflection attribution positive control:** patched `q28-reflect-scale1`, same census build
+  as `q28-census2`. The only forced render setting was `LocalPlanarReflectionViewScale=0.5`.
+  Live settings showed 0.200 before the override and 0.500 after, with supersampling enabled.
+  The first RGBA16F+D32 pass was 768×432 in 1,316/1,316 heavy baseline frames and 1920×1080
+  in 344/344 probe frames; mean draw count stayed ~344. This identifies the local planar
+  reflection producer (consistent with a 2× supersampling factor). Resolution is not a
+  draw-count fix. The setting was not retained; consumer and safe reuse are still open.
 - **Extraction-time candidate, not the heavy-draw fix:** `TileManager::DetileImage` ends rendering
   and dispatches compute for a tiled upload. A PC sidecar with losslessly linearized immutable
   texture mips could bypass that work if keyed by original asset identity, format, mip layout and
