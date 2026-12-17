@@ -123,6 +123,12 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    Measurement floor: within one arm, 2000-3000 us/draw spans 6.62-7.78, so gains under ~5% need
    more than 3 legs per side. Pre-existing, not chased: "native RC2: no room for the list end
    NOP" errors in every run (68-742 per match).
+   Parallel list translation step 2 (planner on one worker thread, NHLPORT_NATIVE_IR_PLAN=thread,
+   uncommitted): pt-verify1 (165169CCC827, CBJ at BUF: arenas now vary, check every leg) ran clean
+   (0 criticals, 0 key mismatches, 0 fallbacks, 0 read faults, visuals correct) but verify flagged
+   91% of draws "resources or vertex inputs differ" (comparator suspected), and one planner is busy
+   ~10 ms/frame while the bind thread waits ~4.3 ms/frame for plans. Developer is adding per-field
+   verify detail and a planner time breakdown before any ABBA.
    2c (list-step flat rebuild: a stage's flattened user data rebuilt from the list's frozen op 36
    heap + live host table, skipping the SRT walk and spec-signature walk; NHLPORT_NATIVE_TABLE_FLAT)
    saved as native/LIST_STEP_2C.patch, not kept: build exe-flat1 1FC02A3AF6B3 hung at boot (16
