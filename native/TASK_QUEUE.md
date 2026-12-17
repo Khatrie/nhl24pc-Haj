@@ -115,8 +115,13 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
    and ~3.4 full lookups of ~0.8 MB read-only formatted V#s (132-139 ns, sync needed 0.3%;
    ~4.5% of the bind thread) that skip the obtain memo (memo only for is_written ||
    !is_texel_buffer). All ranges classify `unknown` vs the RC2 resource table snapshot (to check).
-   Step 2 in progress: (A) memo for read-only formatted buffers, (B) per-list stream-copy dedupe
-   if the dedupe ratio is high. Pre-existing, not chased: "native RC2: no room for the list end
+   (A) texel memo: exact, no gain, not kept; (B) safe stream dedupe ceiling ~21% of stream copies
+   (~1-2% of busy), not built. Both + NHLPORT_OBTAIN_DIAG saved in
+   native/OBTAIN_MEMO_TEXEL_AND_DIAG.patch. Regression check (same session, FCB8A2E458C6 vs
+   2187CBC60382, 3/3): no difference (old 6.98 vs new 7.12 us/draw at 2000-3000, inconclusive; new
+   clear better on cp/gpu/p99/FPS below 1500); the earlier "6% slower" was across sessions.
+   Measurement floor: within one arm, 2000-3000 us/draw spans 6.62-7.78, so gains under ~5% need
+   more than 3 legs per side. Pre-existing, not chased: "native RC2: no room for the list end
    NOP" errors in every run (68-742 per match).
    2c (list-step flat rebuild: a stage's flattened user data rebuilt from the list's frozen op 36
    heap + live host table, skipping the SRT walk and spec-signature walk; NHLPORT_NATIVE_TABLE_FLAT)

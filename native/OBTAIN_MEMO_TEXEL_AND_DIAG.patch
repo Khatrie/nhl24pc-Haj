@@ -1,0 +1,703 @@
+diff --git a/src/core/native_rc2_resources.h b/src/core/native_rc2_resources.h
+index 32953c647..7163b1abc 100644
+--- a/src/core/native_rc2_resources.h
++++ b/src/core/native_rc2_resources.h
+@@ -116,6 +116,14 @@ public:
+     [[nodiscard]] u64 Generation() const noexcept {
+         return generation.load(std::memory_order_acquire);
+     }
++    /// Calls `fn(info)` for every live resource under the shared lock (diagnostics).
++    template <typename Fn>
++    void ForEach(Fn&& fn) const {
++        std::shared_lock guard{lock};
++        for (const auto& [object, info] : objects) {
++            fn(info);
++        }
++    }
+     [[nodiscard]] size_t Size() const;
+ 
+     /// Named buffers whose GPU address was 0 at onCreate: calls `read(object)` (under the lock
+diff --git a/src/video_core/buffer_cache/buffer_cache.cpp b/src/video_core/buffer_cache/buffer_cache.cpp
+index ce0a71e38..1179bc64e 100644
+--- a/src/video_core/buffer_cache/buffer_cache.cpp
++++ b/src/video_core/buffer_cache/buffer_cache.cpp
+@@ -5,7 +5,10 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstring>
+ #include <functional>
++#include <map>
++#include <utility>
+ #include <magic_enum/magic_enum.hpp>
+ 
+ #include "common/alignment.h"
+@@ -14,6 +17,7 @@
+ #include "core/debug_state.h"
+ #include "core/memory.h"
+ #include "core/native_rc2.h"
++#include "core/native_rc2_resources.h"
+ #include "video_core/amdgpu/liverpool.h"
+ #include "video_core/buffer_cache/buffer.h"
+ #include "video_core/buffer_cache/buffer_cache.h"
+@@ -41,6 +45,183 @@ static bool StreamCopyHostMemory() {
+     return v && v[0] == '1';
+ }
+ 
++// nhlport diagnostic (NHLPORT_OBTAIN_DIAG=1): classifies every ObtainBuffer call of a native IR
++// draw by call site, RC2 resource class, path taken and bytes. Command thread only.
++enum class ObtainClass : u8 { UploadPage, Named, RcBuffer, RcTexture, Span, Unknown, Count };
++enum class ObtainPath : u8 { Shared, Stream, MemoHit, MemoFull, Full, Count };
++
++static constexpr const char* ObtainSiteNames[] = {"none", "bind", "vertex", "index", "resource"};
++static constexpr const char* ObtainClassNames[] = {"upload", "named",    "rcbuf",
++                                                   "rctex",  "spanning", "unknown"};
++static constexpr const char* ObtainPathNames[] = {"shared", "stream", "memohit", "memofull",
++                                                  "full"};
++
++struct ObtainCell {
++    u64 calls{};
++    u64 bytes{};
++    u64 written{};
++    u64 gpu_modified{};
++    u64 cpu_dirty{};
++    u64 synced{};
++    u64 sync_bytes{};
++    u64 ns{};
++};
++
++struct ObtainDiag {
++    static constexpr size_t Sites = static_cast<size_t>(ObtainSite::Count);
++    static constexpr size_t Classes = static_cast<size_t>(ObtainClass::Count);
++    static constexpr size_t Paths = static_cast<size_t>(ObtainPath::Count);
++    static constexpr auto Interval = std::chrono::seconds(10);
++    struct Res {
++        u64 end;
++        u64 size;
++        u16 bind_flags;
++        u8 heap_kind;
++        bool texture;
++    };
++    struct Sub {
++        ObtainCell cell;
++        u64 stream{};
++        u64 memo_hit{};
++    };
++    ObtainCell cells[Sites][Classes][Paths]{};
++    u64 bypass_calls[Sites][static_cast<size_t>(ObtainBypass::Count)]{};
++    u64 bypass_bytes[Sites][static_cast<size_t>(ObtainBypass::Count)]{};
++    std::map<u32, Sub> subs; // RC2 buffers by bind flags << 8 | heap kind
++    u64 draws{};
++    struct DedupeEntry {
++        u64 addr{};
++        u64 tick{};
++        u32 size{};
++    };
++    static constexpr size_t DedupeEntries = 65536;
++    std::vector<DedupeEntry> dedupe = std::vector<DedupeEntry>(DedupeEntries);
++    u64 stream_copies{};
++    u64 stream_bytes{};
++    u64 same_tick{};
++    u64 same_tick_bytes{};
++    u64 same_tick_clean{};
++    u64 other_tick{};
++    std::map<u64, Res> snapshot;
++    u64 snapshot_generation{~u64{}};
++    std::chrono::steady_clock::time_point snapshot_time{};
++    std::chrono::steady_clock::time_point next_log{std::chrono::steady_clock::now() + Interval};
++
++    void Refresh() {
++        auto& table = Core::NativeRc2::Resources().table;
++        const u64 generation = table.Generation();
++        const auto now = std::chrono::steady_clock::now();
++        if (generation == snapshot_generation ||
++            now - snapshot_time < std::chrono::milliseconds(250)) {
++            return;
++        }
++        snapshot_generation = generation;
++        snapshot_time = now;
++        snapshot.clear();
++        table.ForEach([&](const Core::NativeRc2::ResourceInfo& info) {
++            using Layout = Core::NativeRc2::ResourceLayout;
++            const bool texture = info.kind == Core::NativeRc2::ResourceKind::Texture;
++            u64 gpu = info.gpu_address;
++            if (gpu == 0 && info.object) {
++                gpu = *reinterpret_cast<const u64*>(
++                    info.object + (texture ? Layout::OffTextureGpu : Layout::OffBufferGpu));
++            }
++            if (gpu == 0 || info.kind == Core::NativeRc2::ResourceKind::Unknown) {
++                return;
++            }
++            snapshot[gpu] = {gpu + info.size, info.size, info.bind_flags, info.heap_kind, texture};
++        });
++    }
++
++    ObtainClass Classify(u64 addr, u64 size, const Res*& res) {
++        res = nullptr;
++        auto& resources = Core::NativeRc2::Resources();
++        if (resources.pages.Contains(addr, size)) {
++            return ObtainClass::UploadPage;
++        }
++        Refresh();
++        auto it = snapshot.upper_bound(addr);
++        if (it == snapshot.begin()) {
++            return ObtainClass::Unknown;
++        }
++        --it;
++        res = &it->second;
++        if (res->texture) {
++            return addr == it->first ? ObtainClass::RcTexture : ObtainClass::Unknown;
++        }
++        if (addr >= res->end) {
++            res = nullptr;
++            return ObtainClass::Unknown;
++        }
++        if (addr + size > res->end) {
++            return ObtainClass::Span;
++        }
++        return res->size >= Core::NativeRc2::NamedBufferMinSize ? ObtainClass::Named
++                                                                : ObtainClass::RcBuffer;
++    }
++
++    void Log() {
++        const auto now = std::chrono::steady_clock::now();
++        if (now < next_log) {
++            return;
++        }
++        next_log = now + Interval;
++        LOG_INFO(Render, "OBTAIN-DIAG 10s: {} native draws", draws);
++        constexpr double MiB = 1024.0 * 1024.0;
++        for (size_t s = 1; s < Sites; ++s) {
++            for (size_t c = 0; c < Classes; ++c) {
++                for (size_t p = 0; p < Paths; ++p) {
++                    const auto& cell = cells[s][c][p];
++                    if (!cell.calls) {
++                        continue;
++                    }
++                    LOG_INFO(Render,
++                             "OBTAIN-DIAG {:>8} {:>8} {:>8}: {} calls {:.2f} MiB, written {}, "
++                             "gpu-modified {}, cpu-dirty {}, synced {} ({} B), {:.0f} ns/call",
++                             ObtainSiteNames[s], ObtainClassNames[c], ObtainPathNames[p],
++                             cell.calls, cell.bytes / MiB, cell.written, cell.gpu_modified,
++                             cell.cpu_dirty, cell.synced, cell.sync_bytes,
++                             static_cast<double>(cell.ns) / static_cast<double>(cell.calls));
++                }
++            }
++            for (size_t k = 0; k < static_cast<size_t>(ObtainBypass::Count); ++k) {
++                if (bypass_calls[s][k]) {
++                    LOG_INFO(Render, "OBTAIN-DIAG {:>8} bypass {}: {} calls {:.2f} MiB",
++                             ObtainSiteNames[s], k == 0 ? "ring" : "const-table",
++                             bypass_calls[s][k], bypass_bytes[s][k] / MiB);
++                }
++            }
++        }
++        std::vector<std::pair<u32, Sub>> ordered(subs.begin(), subs.end());
++        std::ranges::sort(ordered, [](const auto& a, const auto& b) {
++            return a.second.cell.calls > b.second.cell.calls;
++        });
++        for (size_t i = 0; i < std::min<size_t>(ordered.size(), 8); ++i) {
++            const auto& [key, sub] = ordered[i];
++            LOG_INFO(Render,
++                     "OBTAIN-DIAG rcbuf bind_flags {:#x} heap {:#x}: {} calls {:.2f} MiB, stream "
++                     "{}, memohit {}, written {}, gpu-modified {}, cpu-dirty {}, synced {}",
++                     key >> 8, key & 0xff, sub.cell.calls, sub.cell.bytes / MiB, sub.stream,
++                     sub.memo_hit, sub.cell.written, sub.cell.gpu_modified, sub.cell.cpu_dirty,
++                     sub.cell.synced);
++        }
++        if (stream_copies) {
++            LOG_INFO(Render,
++                     "OBTAIN-DIAG stream dedupe (bind site): {} copies {:.2f} MiB; same-tick "
++                     "repeats {} ({:.2f} MiB, tracker-clean {}); seen in an earlier tick {}",
++                     stream_copies, stream_bytes / MiB, same_tick, same_tick_bytes / MiB,
++                     same_tick_clean, other_tick);
++        }
++        draws = 0;
++        stream_copies = stream_bytes = same_tick = same_tick_bytes = same_tick_clean = 0;
++        other_tick = 0;
++        std::memset(cells, 0, sizeof(cells));
++        std::memset(bypass_calls, 0, sizeof(bypass_calls));
++        std::memset(bypass_bytes, 0, sizeof(bypass_bytes));
++        subs.clear();
++    }
++};
++
+ static constexpr auto ARENA_USAGE =
+     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
+     vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+@@ -151,6 +332,10 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+         obtain_memo_ab = mode == Diag::SwitchMode::Ab;
+         const char* verify_env = std::getenv("NHLPORT_OPT_OBTAIN_MEMO_VERIFY");
+         obtain_memo_verify = obtain_memo && verify_env && verify_env[0] == '1';
++        const auto texel_mode =
++            Diag::ReadSwitch("NHLPORT_OBTAIN_MEMO_TEXEL", Diag::SwitchMode::Off);
++        obtain_memo_texel = obtain_memo && texel_mode != Diag::SwitchMode::Off;
++        obtain_memo_texel_ab = texel_mode == Diag::SwitchMode::Ab;
+         if (obtain_memo) {
+             obtain_memo_entries.resize(OBTAIN_MEMO_ENTRIES);
+             LOG_INFO(Render, "CP60-09a obtain memo enabled (verify {}, A/B arm {})",
+@@ -159,6 +344,14 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
+                      obtain_memo_ab ? "on" : "off");
+         }
+     }
++    {
++        const char* env = std::getenv("NHLPORT_OBTAIN_DIAG");
++        obtain_diag = env && env[0] == '1';
++        if (obtain_diag) {
++            obtain_diag_state = std::make_shared<ObtainDiag>();
++            LOG_INFO(Render, "OBTAIN-DIAG enabled: native IR ObtainBuffer classification");
++        }
++    }
+     // nhlport: readback copies on a second queue (NHLPORT_READBACK_DRAIN=1 restores Finish()).
+     {
+         const char* env = std::getenv("NHLPORT_READBACK_DRAIN");
+@@ -823,6 +1016,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
+                                                         bool is_texel_buffer,
+                                                         ImageBufferTiming* timing) {
++    if (obtain_site != ObtainSite::None) [[unlikely]] {
++        return ObtainBufferDiag(device_addr, size, is_written, is_texel_buffer, timing);
++    }
+     Diag::NoteOwnedAccess();
+     if (InSharedVectors(device_addr, size)) {
+         return {shared_vector_arena, shared_vector_arena->Offset(device_addr)};
+@@ -847,13 +1043,98 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
+         Diag::CountProfile(Diag::C::draw_profile.stream_copy_bytes, size);
+         return {&stream_buffer, offset};
+     }
+-    if (obtain_memo && !timing && (is_written || !is_texel_buffer) &&
++    if (obtain_memo && !timing &&
++        (is_written || !is_texel_buffer ||
++         (obtain_memo_texel && (!obtain_memo_texel_ab || Diag::AbArmOn()))) &&
+         (!obtain_memo_ab || Diag::AbArmOn())) [[unlikely]] {
+-        return ObtainBufferMemo(device_addr, size, is_written);
++        return ObtainBufferMemo(device_addr, size, is_written, is_texel_buffer && !is_written);
+     }
+     return ObtainBufferFull(device_addr, size, is_written, is_texel_buffer, timing);
+ }
+ 
++std::pair<const Buffer*, u64> BufferCache::ObtainBufferDiag(VAddr device_addr, u32 size,
++                                                            bool is_written, bool is_texel_buffer,
++                                                            ImageBufferTiming* timing) {
++    auto& diag = *obtain_diag_state;
++    const ObtainSite site = std::exchange(obtain_site, ObtainSite::None);
++    const bool shared = InSharedVectors(device_addr, size);
++    const bool gpu_modified = !shared && IsRegionGpuModified(device_addr, size);
++    const bool stream = !shared && !is_written && size <= STREAM_THRESHOLD && !gpu_modified;
++    const bool cpu_dirty = !shared && !stream && IsRegionCpuModified(device_addr, size);
++    const u64 lookups_before = obtain_memo_stats.lookups;
++    const u64 hits_before = obtain_memo_stats.hits;
++    const u64 uploads_before = sync_uploads;
++    const u64 upload_bytes_before = sync_upload_bytes;
++    const auto start = std::chrono::steady_clock::now();
++    const auto result = ObtainBuffer(device_addr, size, is_written, is_texel_buffer, timing);
++    const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                       std::chrono::steady_clock::now() - start)
++                       .count();
++    obtain_site = site;
++    ObtainPath path = ObtainPath::Full;
++    if (shared) {
++        path = ObtainPath::Shared;
++    } else if (stream) {
++        path = ObtainPath::Stream;
++    } else if (obtain_memo_stats.lookups != lookups_before) {
++        path = obtain_memo_stats.hits != hits_before ? ObtainPath::MemoHit : ObtainPath::MemoFull;
++    }
++    const ObtainDiag::Res* res{};
++    const ObtainClass cls = diag.Classify(device_addr, size, res);
++    const auto bump = [&](ObtainCell& cell) {
++        ++cell.calls;
++        cell.bytes += size;
++        cell.written += is_written;
++        cell.gpu_modified += gpu_modified;
++        cell.cpu_dirty += cpu_dirty;
++        cell.synced += sync_uploads != uploads_before;
++        cell.sync_bytes += sync_upload_bytes - upload_bytes_before;
++        cell.ns += ns;
++    };
++    bump(
++        diag.cells[static_cast<size_t>(site)][static_cast<size_t>(cls)][static_cast<size_t>(path)]);
++    if (cls == ObtainClass::RcBuffer || cls == ObtainClass::Named) {
++        auto& sub = diag.subs[(u32{res->bind_flags} << 8) | res->heap_kind];
++        bump(sub.cell);
++        sub.stream += path == ObtainPath::Stream;
++        sub.memo_hit += path == ObtainPath::MemoHit;
++    }
++    if (path == ObtainPath::Stream && site == ObtainSite::Bind) {
++        const u64 tick = scheduler.CurrentTick();
++        auto& entry = diag.dedupe[((device_addr >> 4) ^ (device_addr >> 20) ^ size) &
++                                  (ObtainDiag::DedupeEntries - 1)];
++        ++diag.stream_copies;
++        diag.stream_bytes += size;
++        if (entry.addr == device_addr && entry.size == size) {
++            if (entry.tick == tick) {
++                ++diag.same_tick;
++                diag.same_tick_bytes += size;
++                diag.same_tick_clean += !IsRegionCpuModified(device_addr, size);
++            } else {
++                ++diag.other_tick;
++            }
++        }
++        entry = {device_addr, tick, size};
++    }
++    diag.Log();
++    return result;
++}
++
++void BufferCache::NoteObtainBypass(ObtainBypass kind, u64 size) {
++    if (!obtain_diag || obtain_site == ObtainSite::None) {
++        return;
++    }
++    auto& diag = *obtain_diag_state;
++    ++diag.bypass_calls[static_cast<size_t>(obtain_site)][static_cast<size_t>(kind)];
++    diag.bypass_bytes[static_cast<size_t>(obtain_site)][static_cast<size_t>(kind)] += size;
++}
++
++void BufferCache::NoteObtainDraw() {
++    if (obtain_diag) {
++        ++obtain_diag_state->draws;
++    }
++}
++
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferFull(VAddr device_addr, u32 size,
+                                                             bool is_written, bool is_texel_buffer,
+                                                             ImageBufferTiming* timing) {
+@@ -886,27 +1167,27 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferFull(VAddr device_addr, u
+ // nothing then and return the same arena and offset;
+ // a written repeat in a new tick still records the GPU write tick.
+ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u32 size,
+-                                                            bool is_written) {
++                                                            bool is_written, bool texel_read) {
+     auto& stats = obtain_memo_stats;
+     ++stats.lookups;
+     if (stats.lookups >= obtain_memo_next_log) {
+         obtain_memo_next_log = stats.lookups + OBTAIN_MEMO_LOG_INTERVAL;
+         LOG_INFO(Render,
+                  "CP60-09a obtain memo: {} lookups, {} hits ({:.1f}%); repeats lost to region "
+-                 "{} / cache {}; verified {} mismatches {} raced {}",
++                 "{} / cache {} / image {}; verified {} mismatches {} raced {}",
+                  stats.lookups, stats.hits,
+                  100.0 * static_cast<double>(stats.hits + stats.verified) /
+                      static_cast<double>(stats.lookups),
+-                 stats.miss_region, stats.miss_cache, stats.verified,
++                 stats.miss_region, stats.miss_cache, stats.miss_image, stats.verified,
+                  stats.mismatches, stats.raced);
+     }
+     const u64 tick = scheduler.CurrentTick();
+     auto& entry = obtain_memo_entries[((device_addr >> 6) ^ (device_addr >> 18) ^ size ^
+-                                       (u64{is_written} << 11)) &
++                                       (u64{is_written} << 11) ^ (u64{texel_read} << 12)) &
+                                       (OBTAIN_MEMO_ENTRIES - 1)];
+     bool hit = false;
+     if (entry.arena && entry.addr == device_addr && entry.size == size &&
+-        entry.is_written == is_written) {
++        entry.is_written == is_written && entry.texel_read == texel_read) {
+         const u64 cache_generation = obtain_memo_generation.load(std::memory_order_acquire);
+         if (entry.region_generation != memory_tracker->Generation(device_addr, size)) {
+             ++stats.miss_region;
+@@ -914,6 +1195,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
+                    !ObtainMemoUntouched(entry.cache_generation, cache_generation, device_addr,
+                                         size)) {
+             ++stats.miss_cache;
++        } else if (texel_read && (!texture_cache.ImageSetUntouched(
++                                      entry.image_generation, device_addr, device_addr + size) ||
++                                  texture_cache.IsMeta(device_addr))) {
++            ++stats.miss_image;
+         } else {
+             entry.cache_generation = cache_generation;
+             hit = true;
+@@ -933,39 +1218,55 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferMemo(VAddr device_addr, u
+     const bool dirty_before = hit && memory_tracker->IsRegionCpuModified(device_addr, size);
+     const bool unchanged_before =
+         hit && memory_tracker->Generation(device_addr, size) == previous.region_generation;
++    const u64 image_work_before = sync_image_work;
+     const u64 generation_before = obtain_memo_generation.load(std::memory_order_acquire);
+-    const auto [arena, offset] = ObtainBufferFull(device_addr, size, is_written, false, nullptr);
++    const u64 image_generation = texture_cache.ImageSetGeneration();
++    const auto [arena, offset] =
++        ObtainBufferFull(device_addr, size, is_written, texel_read, nullptr);
+     if (hit) {
+         ++stats.verified;
+         const bool uploaded = sync_uploads != uploads_before;
+         const bool bound = resident_binds != binds_before;
+         const bool differs = arena != previous.arena ||
+-                             offset != previous.arena->Offset(device_addr) || uploaded || bound;
++                             offset != previous.arena->Offset(device_addr) || uploaded || bound ||
++                             sync_image_work != image_work_before;
+         if (differs && !bound && arena == previous.arena && !(dirty_before && unchanged_before)) {
+             ++stats.raced;
+         } else if (differs) {
+             ++stats.mismatches;
+             if (stats.mismatches <= 16) {
+-                LOG_WARNING(Render,
+-                            "CP60-09a verify mismatch #{}: {:#x}+{:#x} {} arena {} offset {:#x} "
+-                            "(memo {:#x}), uploaded {}, bound {}, dirty {}, generation {}",
+-                            stats.mismatches, device_addr, size, is_written ? "w" : "r",
+-                            arena == previous.arena ? "same" : "changed", offset,
+-                            previous.arena->Offset(device_addr), uploaded, bound, dirty_before,
+-                            unchanged_before ? "unchanged" : "moved");
++                LOG_WARNING(
++                    Render,
++                    "CP60-09a verify mismatch #{}: {:#x}+{:#x} {} arena {} offset {:#x} "
++                    "(memo {:#x}), uploaded {}, bound {}, image work {}, dirty {}, generation {}",
++                    stats.mismatches, device_addr, size, is_written ? "w" : "r",
++                    arena == previous.arena ? "same" : "changed", offset,
++                    previous.arena->Offset(device_addr), uploaded, bound,
++                    sync_image_work != image_work_before, dirty_before,
++                    unchanged_before ? "unchanged" : "moved");
+             }
+         }
+     }
+     const u64 region_generation = memory_tracker->Generation(device_addr, size);
+-    if (region_generation != MemoryTracker::NO_GENERATION &&
++    // A texel read is memoized only for a range with no image starting at it and no metadata
++    // surface there: the full path then only synchronised CPU pages, which the generations track.
++    bool image_free = true;
++    if (texel_read) {
++        texture_cache.ForEachImageWithAddress(device_addr,
++                                              [&](ImageId, const Image&) { image_free = false; });
++        image_free = image_free && !texture_cache.IsMeta(device_addr);
++    }
++    if (image_free && region_generation != MemoryTracker::NO_GENERATION &&
+         !memory_tracker->IsRegionCpuModified(device_addr, size)) {
+         entry = {.addr = device_addr,
+                  .tick = tick,
+                  .region_generation = region_generation,
+                  .cache_generation = generation_before,
++                 .image_generation = image_generation,
+                  .arena = static_cast<const Buffer*>(arena),
+                  .size = size,
+-                 .is_written = is_written};
++                 .is_written = is_written,
++                 .texel_read = texel_read};
+     } else {
+         entry.arena = nullptr;
+     }
+@@ -1352,6 +1653,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32
+         // nhlport (CP60-04): CPU-modified pages became clean; earlier stream copies are stale.
+         stream_sync_generation.fetch_add(1, std::memory_order_release);
+         ++sync_uploads;
++        sync_upload_bytes += total_size_bytes;
+         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
+         const bool async = copy_worker_uploads && staging.mapped && staging.buffer->is_coherent;
+         for (auto& copy : copies) {
+@@ -1444,6 +1746,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
+     if (auto type = texture_cache.IsMeta(device_addr)) {
+         if (*type == TextureCache::MetaType::HTile) {
+             static constexpr u32 ZmaskUncompressed = 0xf;
++            ++sync_image_work;
+             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+             return true;
+         } else if (*type == TextureCache::MetaType::CMask) {
+@@ -1453,6 +1756,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
+             // tile entry reads 0x0 ("cleared"), otherwise 0xF ("fully expanded"), the counterpart
+             // of the HTile case above.
+             const bool cleared = texture_cache.IsMetaCleared(device_addr, 0);
++            ++sync_image_work;
+             const u32 cmask_fill = cleared ? 0u : 0xffffffffu;
+             runtime.FillBuffer(arena, arena->Offset(device_addr), size, cmask_fill);
+             // The game then treats every 4x4 block of the target as drawn (NHL 24 UI coverage
+@@ -1518,6 +1822,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
+     if (buffer_copies.empty()) {
+         return false;
+     }
++    ++sync_image_work;
+     auto& tile_manager = texture_cache.GetTileManager();
+     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+     return true;
+diff --git a/src/video_core/buffer_cache/buffer_cache.h b/src/video_core/buffer_cache/buffer_cache.h
+index 3512febaf..27119c48a 100644
+--- a/src/video_core/buffer_cache/buffer_cache.h
++++ b/src/video_core/buffer_cache/buffer_cache.h
+@@ -7,6 +7,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <deque>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <semaphore>
+@@ -53,6 +54,10 @@ struct ImageBufferTiming {
+     u64 sync_ns{};
+ };
+ 
++enum class ObtainSite : u8 { None, Bind, Vertex, Index, Resource, Count };
++enum class ObtainBypass : u8 { Ring, ConstTable, Count };
++struct ObtainDiag;
++
+ class BufferCache {
+     static constexpr u64 ADDRESS_SPACE_BITS = 40;
+     static constexpr u64 ARENA_PAGE_BITS = 32;
+@@ -166,10 +171,36 @@ public:
+         }
+     }
+ 
++    /// nhlport diagnostic (NHLPORT_OBTAIN_DIAG=1): the native IR call site of the next
++    /// ObtainBuffer calls; None = not counted. Command thread only.
++    [[nodiscard]] ObtainSite CurrentObtainSite() const noexcept {
++        return obtain_site;
++    }
++
++    void SetObtainSite(ObtainSite site) noexcept {
++        if (obtain_diag) [[unlikely]] {
++            obtain_site = site;
++        }
++    }
++
++    [[nodiscard]] bool ObtainDiagEnabled() const noexcept {
++        return obtain_diag;
++    }
++
++    /// A buffer bind of the current site that never reaches ObtainBuffer.
++    void NoteObtainBypass(ObtainBypass kind, u64 size);
++
++    /// One native IR draw bound its resources.
++    void NoteObtainDraw();
++
+ private:
+     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
+                                                              bool is_written, bool is_texel_buffer,
+                                                              ImageBufferTiming* timing);
++    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferDiag(VAddr device_addr, u32 size,
++                                                                 bool is_written,
++                                                                 bool is_texel_buffer,
++                                                                 ImageBufferTiming* timing);
+ 
+     struct ArenaBinds {
+         const Buffer* arena;
+@@ -386,22 +417,26 @@ private:
+         u64 tick{};
+         u64 region_generation{};
+         u64 cache_generation{};
++        u64 image_generation{};
+         const Buffer* arena{};
+         u32 size{};
+         bool is_written{};
++        bool texel_read{};
+     };
+     struct ObtainMemoStats {
+         u64 lookups{};
+         u64 hits{};
+         u64 miss_region{};
+         u64 miss_cache{};
++        u64 miss_image{};
+         u64 verified{};
+         u64 mismatches{};
+         u64 raced{};
+     };
+     static constexpr u64 OBTAIN_MEMO_ENTRIES = 4096;
+     static constexpr u64 OBTAIN_MEMO_LOG_INTERVAL = 2'000'000;
+-    std::pair<const Buffer*, u64> ObtainBufferMemo(VAddr device_addr, u32 size, bool is_written);
++    std::pair<const Buffer*, u64> ObtainBufferMemo(VAddr device_addr, u32 size, bool is_written,
++                                                   bool texel_read);
+     std::pair<const Buffer*, u64> ObtainBufferFull(VAddr device_addr, u32 size, bool is_written,
+                                                    bool is_texel_buffer, ImageBufferTiming* timing);
+     /// Invalidates obtain memo entries overlapping [begin, end); the default covers everything.
+@@ -443,9 +478,16 @@ private:
+     bool obtain_memo{};
+     bool obtain_memo_ab{};
+     bool obtain_memo_verify{};
++    bool obtain_memo_texel{};
++    bool obtain_memo_texel_ab{};
+     std::atomic<u64> obtain_memo_generation{0};
+     u64 sync_uploads{};
++    u64 sync_upload_bytes{};
++    u64 sync_image_work{};
+     u64 resident_binds{};
++    bool obtain_diag{};
++    ObtainSite obtain_site{};
++    std::shared_ptr<ObtainDiag> obtain_diag_state;
+     std::vector<ObtainMemoEntry> obtain_memo_entries;
+     ObtainMemoStats obtain_memo_stats;
+     u64 obtain_memo_next_log{OBTAIN_MEMO_LOG_INTERVAL};
+diff --git a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+index aa55d6221..49a5dbdf3 100644
+--- a/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
++++ b/src/video_core/renderer_vulkan/native_ir/bridge/fork_backend.cpp
+@@ -426,8 +426,21 @@ bool ForkBackend::ResolveBuffer(u64 gpu_address, u64 size, bool is_written, Buff
+         return false;
+     }
+     const u32 bytes = static_cast<u32>(std::min<u64>(size, 0xffffffffu));
++    auto& buffer_cache = rasterizer.GetBufferCache();
++    const auto previous_site = buffer_cache.CurrentObtainSite();
++    if (previous_site == VideoCore::ObtainSite::None) {
++        buffer_cache.SetObtainSite(VideoCore::ObtainSite::Index);
++    }
++    struct SiteRestore {
++        VideoCore::BufferCache& cache;
++        VideoCore::ObtainSite site;
++        ~SiteRestore() {
++            cache.SetObtainSite(site);
++        }
++    } restore{buffer_cache, previous_site};
+     if (!is_written && Core::NativeRc2::RingBacked(gpu_address, bytes)) {
+         // Stage 2: a range in an RC2 upload page is copied, never cached or protected.
++        buffer_cache.NoteObtainBypass(VideoCore::ObtainBypass::Ring, bytes);
+         auto& stream = rasterizer.GetBufferCache().GetStreamBuffer();
+         const u64 offset = stream.Copy(gpu_address, bytes, instance.StorageMinAlignment());
+         out.buffer = stream.Handle();
+@@ -458,9 +471,12 @@ ResourceRef ForkBackend::ResolveResource(u64 res, bool is_written) {
+         // Rc2Ps4Buffer: GPU address +0x108, size +0xc (C).
+         const u64 address = RdGuest<u64>(res, Rc2Resource::OffGpuAddress);
+         const u32 size = RdGuest<u32>(res, Rc2Resource::OffSize);
++        auto& buffer_cache = rasterizer.GetBufferCache();
++        buffer_cache.SetObtainSite(VideoCore::ObtainSite::Resource);
+         if (ResolveBuffer(address, size, is_written, r.buffer)) {
+             r.kind = ResourceRef::Kind::Buffer;
+         }
++        buffer_cache.SetObtainSite(VideoCore::ObtainSite::None);
+         return r;
+     }
+     // Rc2Ps4Texture: GPU address +0x120 (C, slots 22/36). The texture cache is searched by
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index a380ea82e..1300905b6 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1082,7 +1082,9 @@ bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPa
+         HashNativeSharps(pipeline);
+     }
+     const bool defer = std::exchange(defer_binds, true);
++    buffer_cache.SetObtainSite(VideoCore::ObtainSite::Vertex);
+     BindVertexBuffers(vertex);
++    buffer_cache.SetObtainSite(VideoCore::ObtainSite::None);
+     defer_binds = defer;
+     return true;
+ }
+@@ -2554,6 +2556,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool native_ir_draw) {
+     push_data = bind_res->push_data;
+     buffer_cache.BeginStreamBatch();
+     u32 stage_index = 0;
++    const auto previous_site = buffer_cache.CurrentObtainSite();
++    if (native_ir_draw) {
++        buffer_cache.NoteObtainDraw();
++    }
+     for (const auto* stage : pipeline->GetStages()) {
+         const auto& sharps = bind_res->stages[stage_index++];
+         if (!stage) {
+@@ -2561,7 +2567,11 @@ bool Rasterizer::BindResources(const Pipeline* pipeline, bool native_ir_draw) {
+         }
+         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
+                           stage->samplers.size());
++        if (native_ir_draw) {
++            buffer_cache.SetObtainSite(VideoCore::ObtainSite::Bind);
++        }
+         BindBuffers(*stage, sharps, binding, push_data);
++        buffer_cache.SetObtainSite(previous_site);
+         BindTextures(*stage, sharps, binding);
+         uses_dma |= stage->uses_dma;
+     }
+@@ -3392,6 +3402,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
+                     push_data.AddOffset(binding.buffer, adjust);
+                     buffer_infos.emplace_back(const_ring->Handle(), offset_aligned, size + adjust);
+                     NoteConstLookup(true, size);
++                    buffer_cache.NoteObtainBypass(VideoCore::ObtainBypass::ConstTable, size);
+                     steps.Lap(Diag::BufferStep::ObtainStream);
+                     Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+                 } else if (!desc.is_written &&
+@@ -3407,6 +3418,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const StageResources& sh
+                     push_data.AddOffset(binding.buffer, 0);
+                     buffer_infos.emplace_back(vk_buffer.Handle(), offset, size);
+                     NoteRingCopy(size);
++                    buffer_cache.NoteObtainBypass(VideoCore::ObtainBypass::Ring, size);
+                     steps.Lap(Diag::BufferStep::ObtainStream);
+                     Diag::CountProfile(Diag::C::draw_profile.stream_buffers, 1);
+                 } else {
