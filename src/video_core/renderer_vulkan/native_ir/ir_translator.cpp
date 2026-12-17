@@ -661,8 +661,24 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
         dirty |= DirtyScissor;
     }
 
-    if (PassCensusEnabled()) [[unlikely]] {
+    if (CollectPassCensus()) [[unlikely]] {
         NoteCensusPass();
+    }
+    if (PassTraceEnabled()) [[unlikely]] {
+        pass.trace = be.bindings->BeginPassTrace(d.width, d.height);
+        if (pass.trace) {
+            const bool depth_only = d.color_count == 0 && d.width == 2048 && d.height == 1024 &&
+                                    pass.depth.format == vk::Format::eD16Unorm;
+            const bool rgba =
+                ((d.width == 768 && d.height == 432) || (d.width == 960 && d.height == 540)) &&
+                pass.color[0].format == vk::Format::eR16G16B16A16Sfloat &&
+                pass.depth.format == vk::Format::eD32Sfloat;
+            const bool r16 = d.width == 512 && d.height == 256 &&
+                             pass.color[0].format == vk::Format::eR16Sfloat &&
+                             pass.depth.format == vk::Format::eD16Unorm;
+            const bool color_depth = d.color_count == 1 && pass.color_valid[0] && (rgba || r16);
+            pass.trace = pass.depth_valid && (depth_only || color_depth);
+        }
     }
 
     // Begin now: a pass that only clears has no draw to begin it later.
@@ -670,6 +686,9 @@ void IrTranslator::BeginRenderPass(const u8* rec) {
     SyncCommandBuffer();
     TransitionAttachments();
     be.target->BeginRendering(d);
+    if (pass.trace) [[unlikely]] {
+        TracePassWrites(true);
+    }
     // Later resumes (after a barrier, copy or cache upload) must keep the contents.
     for (PassColor& c : d.color) {
         c.clear = false;
@@ -683,8 +702,11 @@ void IrTranslator::EndRenderPass() {
         return;
     }
     if (!planner) {
-        if (PassCensusEnabled()) [[unlikely]] {
+        if (CollectPassCensus()) [[unlikely]] {
             be.bindings->NotePassEnd();
+        }
+        if (PassTraceEnabled()) [[unlikely]] {
+            be.bindings->EndPassTrace();
         }
         LeaveRendering();
     }
@@ -992,12 +1014,40 @@ void IrTranslator::Draw(const u8* rec, const DrawRec& d, bool indexed) {
     });
     be.target->EndDraw();
     ++stats.draws;
-    if (PassCensusEnabled()) [[unlikely]] {
+    if (CollectPassCensus()) [[unlikely]] {
         NoteCensusDraw(d, indexed);
+    }
+    if (pass.trace && d.count != 0) [[unlikely]] {
+        TracePassWrites(false);
     }
     if (note_draws) [[unlikely]] {
         NoteDrawIdentity();
     }
+}
+
+void IrTranslator::TracePassWrites(bool clear) {
+    const auto note = [&](u32 slot, const AttachmentRef& attachment, bool written) {
+        if (!written || (!clear && (pass.trace_writes & (1u << slot)))) {
+            return;
+        }
+        be.bindings->NotePassTraceWrite({
+            .attachment = attachment,
+            .viewport = ds.viewport,
+            .scissor = ds.scissor,
+            .pipeline = clear ? 0 : rc2_pipeline,
+            .graphics = clear ? nullptr : pipeline_info,
+            .slot = slot,
+            .layers = pass.desc.layers,
+            .clear = clear,
+        });
+        if (!clear) {
+            pass.trace_writes |= 1u << slot;
+        }
+    };
+    if (pass.color_valid[0]) {
+        note(0, pass.color[0], clear ? pass.desc.color[0].clear : bool(ds.write_mask[0]));
+    }
+    note(8, pass.depth, clear ? pass.desc.depth.clear_depth : ds.depth_test && ds.depth_write);
 }
 
 void IrTranslator::NoteCensusPass() {

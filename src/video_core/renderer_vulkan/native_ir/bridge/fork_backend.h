@@ -56,6 +56,9 @@ public:
     void NotePass(const CensusPass& pass) override;
     void NotePassEnd() override;
     void NoteCensusDraw(const CensusDraw& draw) override;
+    bool BeginPassTrace(u32 width, u32 height) override;
+    void EndPassTrace() override;
+    void NotePassTraceWrite(const PassTraceWrite& write) override;
     /// Writes the bind stats of the frame that ended.
     void EndFrame(u32 flip);
     void EndCensusFrame(u64 flip);

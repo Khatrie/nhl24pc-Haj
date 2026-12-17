@@ -305,6 +305,10 @@ bool ForkBackend::ResolveColorTarget(u64 cb_block, AttachmentRef& out) {
     out.layers = std::max<u32>(view.info.range.extent.layers, 1u);
     image.usage.render_target = 1u;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    if (PassTraceEnabled()) [[unlikely]] {
+        out.trace_guest_address = cb.Address();
+        out.trace_image_uid = image.image_uid;
+    }
     KeepTarget(cb_block, CbBlockSize, id.index, cb.NumSamples(), out);
     out.pending_clear = ConsumeAttachmentClear(tc, cb.CmaskAddress(), out.range.base_layer);
     if (out.pending_clear) {
@@ -343,6 +347,10 @@ bool ForkBackend::ResolveDepthTarget(u64 db_block, AttachmentRef& out) {
     out.has_depth = db.DepthValid();
     out.has_stencil = image.info.props.has_stencil != 0;
     image.flags |= VideoCore::ImageFlagBits::GpuModified;
+    if (PassTraceEnabled()) [[unlikely]] {
+        out.trace_guest_address = db.DepthWriteValid() ? db.DepthWriteAddress() : db.DepthAddress();
+        out.trace_image_uid = image.image_uid;
+    }
     KeepTarget(db_block, DbBlockSize, id.index, 0, out);
     out.pending_clear = ConsumeAttachmentClear(tc, htile, out.range.base_layer);
     return true;
@@ -536,7 +544,7 @@ ForkPipelines::ForkPipelines(Rasterizer& rasterizer_) : rasterizer{rasterizer_} 
     if (BindingMapLog::Enabled()) {
         map_log = std::make_unique<BindingMapLog>();
     }
-    if (PassCensusEnabled()) {
+    if (CollectPassCensus()) {
         census = std::make_unique<PassCensus>();
     }
 }
@@ -579,6 +587,18 @@ void ForkPipelines::EndFrame(u32 flip) {
     if (bind_stats) {
         bind_stats->EndFrame(flip);
     }
+}
+
+bool ForkPipelines::BeginPassTrace(u32 width, u32 height) {
+    return rasterizer.BeginNativePassTrace(width, height);
+}
+
+void ForkPipelines::EndPassTrace() {
+    rasterizer.EndNativePassTrace();
+}
+
+void ForkPipelines::NotePassTraceWrite(const PassTraceWrite& write) {
+    rasterizer.NoteNativePassTraceWrite(write);
 }
 
 void ForkPipelines::EndCensusFrame(u64 flip) {

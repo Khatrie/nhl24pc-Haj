@@ -71,6 +71,8 @@ struct AttachmentRef {
     bool has_stencil = false; ///< depth attachments only
     bool pending_clear = false;
     std::array<u32, 4> pending_color{};
+    u64 trace_guest_address = 0; ///< CB base / DB write base, only populated for pass tracing
+    u64 trace_image_uid = 0;
 };
 
 /// A resource object referenced by copies and transitions (Rc2Ps4Buffer / Rc2Ps4Texture).
@@ -192,13 +194,26 @@ struct DrawIdentity {
     u64 list_serial = 0;
 };
 
-/// NHLPORT_PASS_CENSUS=1, or the bind stats: a diagnostic run that counts each frame's passes.
-inline bool PassCensusEnabled() {
+inline bool PassTraceEnabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NHLPORT_PASS_TRACE");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+/// NHLPORT_PASS_CENSUS=1, or the bind stats: count each frame's passes.
+inline bool CollectPassCensus() {
     static const bool enabled = [] {
         const char* v = std::getenv("NHLPORT_PASS_CENSUS");
         return (v && v[0] == '1') || Rc2BindStatsEnabled();
     }();
     return enabled;
+}
+
+/// Gate for the existing ordered guest-flip callback. Tracing alone does not count geometry.
+inline bool PassCensusEnabled() {
+    return CollectPassCensus() || PassTraceEnabled();
 }
 
 /// The attachments of a BeginRenderPass record, for the census.
@@ -235,6 +250,17 @@ struct CensusDraw {
     bool indexed = false;
 };
 
+struct PassTraceWrite {
+    const AttachmentRef& attachment;
+    vk::Viewport viewport;
+    vk::Rect2D scissor;
+    u64 pipeline;
+    const GraphicsPipelineInfo* graphics;
+    u32 slot; ///< color index, or 8 for depth
+    u32 layers;
+    bool clear;
+};
+
 /// Resolves and records the draw's descriptors and vertex inputs from the native registers.
 class BindingSink {
 public:
@@ -243,10 +269,15 @@ public:
     /// Rc2BindStatsEnabled().
     virtual void NoteDraw(const DrawIdentity&) {}
     virtual void NotePipeline(u64 rc2_pipeline) {}
-    /// Called for each render pass and recorded draw when PassCensusEnabled().
+    /// Called for each render pass and recorded draw when CollectPassCensus().
     virtual void NotePass(const CensusPass&) {}
     virtual void NotePassEnd() {}
     virtual void NoteCensusDraw(const CensusDraw&) {}
+    virtual bool BeginPassTrace(u32, u32) {
+        return false;
+    }
+    virtual void EndPassTrace() {}
+    virtual void NotePassTraceWrite(const PassTraceWrite&) {}
     /// Resolves what the draw needs (may record uploads and end rendering). No commands that
     /// must survive into the draw may be recorded here. False skips the draw.
     virtual bool Prepare(const GraphicsPipelineInfo& info, const AmdGpu::Regs& regs) = 0;

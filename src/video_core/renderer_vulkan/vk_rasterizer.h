@@ -49,6 +49,8 @@ class DlssPass;
 namespace NativeIr {
 struct ListSnapshot;
 class NativeIrRunner;
+class PassTrace;
+struct PassTraceWrite;
 } // namespace NativeIr
 
 class Rasterizer {
@@ -116,6 +118,9 @@ public:
     void Finish();
     void OnSubmit();
     void EndNativePassCensusFrame(u64 flip);
+    bool BeginNativePassTrace(u32 width, u32 height);
+    void EndNativePassTrace();
+    void NoteNativePassTraceWrite(const NativeIr::PassTraceWrite& write);
     /// nhlport: hands the SharedVectorBuffer CPU ranges published by GNM submits to the buffer
     /// cache, in command order. Command thread, before a task's first packet.
     void PublishSharedVectors();
@@ -577,7 +582,9 @@ private:
     NativeTable native_table;
     StageResources native_scratch;
 
-    bool BindResources(const Pipeline* pipeline);
+    bool BindResources(const Pipeline* pipeline, bool native_ir_draw = false);
+    void TraceImageBind(const VideoCore::Image& image, vk::ImageView view, VAddr raw,
+                        const Shader::Info& stage, u32 slot, u32 element, bool storage);
 
     void BindVertexBuffers(const VertexPacket& packet);
     void BindIndexBuffer(const DrawPacket& packet);
@@ -734,6 +741,7 @@ private:
     DrawPacket draw_packet;
     DrawPacket native_packet;
     std::unique_ptr<NativeIr::NativeIrRunner> native_ir;
+    std::unique_ptr<NativeIr::PassTrace> pass_trace;
     struct NativeDrawPlan;
     class NativePlanner;
     std::unique_ptr<NativePlanner> native_planner;

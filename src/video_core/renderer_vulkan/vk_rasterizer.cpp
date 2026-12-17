@@ -33,6 +33,7 @@
 #include "video_core/renderer_vulkan/host_passes/dlss_pass.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/native_ir/bridge/fork_backend.h"
+#include "video_core/renderer_vulkan/native_ir/bridge/pass_trace.h"
 #include "video_core/renderer_vulkan/vk_command_stream.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -1072,7 +1073,7 @@ bool Rasterizer::BindNativeDraw() {
 }
 
 bool Rasterizer::BindNativeDraw(const GraphicsPipeline* pipeline, const VertexPacket& vertex) {
-    const bool bound = BindResources(pipeline);
+    const bool bound = BindResources(pipeline, true);
     binding_native = false;
     if (!bound) {
         return false;
@@ -1338,6 +1339,9 @@ void Rasterizer::FlushNativeBarriers(CommandStream::Writer* writer) {
 }
 
 void Rasterizer::EndNativeDraw() {
+    if (pass_trace) [[unlikely]] {
+        pass_trace->CommitBinds();
+    }
     ResetBindings(false);
 }
 
@@ -1943,6 +1947,9 @@ void Rasterizer::BindDraw(const GraphicsPipeline* pipeline, DrawPacket& packet, 
     }
     phases.Mark(Diag::DrawPhase::Record);
     scheduler.SetRecordTail(false);
+    if (pass_trace) [[unlikely]] {
+        pass_trace->CommitBinds();
+    }
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
 }
@@ -2044,6 +2051,9 @@ void Rasterizer::BindDrawIndirect(const GraphicsPipeline* pipeline, DrawPacket& 
     }
     phases.Mark(Diag::DrawPhase::Record);
     scheduler.SetRecordTail(false);
+    if (pass_trace) [[unlikely]] {
+        pass_trace->CommitBinds();
+    }
     ResetBindings(false);
     phases.Mark(Diag::DrawPhase::Reset);
 }
@@ -2084,6 +2094,9 @@ void Rasterizer::BindDispatchDirect(const ComputePipeline* pipeline,
         cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
     }
     DebugState.IncDispatch();
+    if (pass_trace) [[unlikely]] {
+        pass_trace->CommitBinds();
+    }
     VerifyDispatchPacket(pipeline);
     if (dlaa_pass && cs.pgm_hash == NhlTaaResolveHash) {
         RunDlaa(cs);
@@ -2365,6 +2378,9 @@ void Rasterizer::BindDispatchIndirect(const ComputePipeline* pipeline, VAddr add
         cmdbuf.dispatchIndirect(buffer->Handle(), base);
     }
     DebugState.IncDispatch();
+    if (pass_trace) [[unlikely]] {
+        pass_trace->CommitBinds();
+    }
     VerifyDispatchPacket(pipeline);
 
     if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
@@ -2455,9 +2471,60 @@ void Rasterizer::EndNativePassCensusFrame(u64 flip) {
     if (native_ir) {
         native_ir->EndCensusFrame(flip);
     }
+    if (NativeIr::PassTraceEnabled()) {
+        if (!pass_trace) {
+            pass_trace = std::make_unique<NativeIr::PassTrace>();
+        }
+        pass_trace->EndFlip(flip);
+    }
 }
 
-bool Rasterizer::BindResources(const Pipeline* pipeline) {
+bool Rasterizer::BeginNativePassTrace(u32 width, u32 height) {
+    return pass_trace && pass_trace->BeginPass(width, height);
+}
+
+void Rasterizer::EndNativePassTrace() {
+    if (pass_trace) {
+        pass_trace->EndPass();
+    }
+}
+
+void Rasterizer::NoteNativePassTraceWrite(const NativeIr::PassTraceWrite& write) {
+    if (!pass_trace || !pass_trace->Active()) {
+        return;
+    }
+    const auto& attachment = write.attachment;
+    const auto id = VideoCore::ImageId{static_cast<u32>(attachment.image.handle - 1)};
+    if (!texture_cache.IsImageRegistered(id)) {
+        return;
+    }
+    const auto& image = texture_cache.PeekImage(id);
+    if (image.image_uid != attachment.trace_image_uid ||
+        image.GetImage() != attachment.image.image) {
+        // Do not attribute a stale or replaced attachment using the slot's current uid.
+        return;
+    }
+    u64 vs = 0;
+    u64 ps = 0;
+    if (write.graphics && write.graphics->backend) {
+        const auto* pipeline = static_cast<const GraphicsPipeline*>(write.graphics->backend);
+        const auto stages = pipeline->GetStages();
+        if (const auto* info = stages[static_cast<u32>(Shader::SwStage::Vertex)]) {
+            vs = info->pgm_hash;
+        }
+        if (const auto* info = stages[static_cast<u32>(Shader::SwStage::Fragment)]) {
+            ps = info->pgm_hash;
+        }
+    }
+    pass_trace->Write(write, image.image_uid,
+                      reinterpret_cast<u64>(static_cast<VkImage>(attachment.image.image)),
+                      image.info.guest_address, image.info.guest_size, vs, ps);
+}
+
+bool Rasterizer::BindResources(const Pipeline* pipeline, bool native_ir_draw) {
+    if (pass_trace) [[unlikely]] {
+        pass_trace->BeginBinds(native_ir_draw, pipeline->IsCompute());
+    }
     if (pipeline->IsCompute()) {
         // nhlport: dispatches replaced by emulator fast paths are counted per kind for the
         // diagnostic log; they are intentional, not failures.
@@ -3647,6 +3714,15 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const StageResources& s
             image.usage.texture |= !is_storage;
 
             image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
+            if (pass_trace && pass_trace->Watches(image.image_uid)) [[unlikely]] {
+                u32 slot = 0;
+                u32 element = i;
+                while (element >= image_descriptor_array_sizes[slot]) {
+                    element -= image_descriptor_array_sizes[slot++];
+                }
+                TraceImageBind(image, view, sharps.images[slot].Address(), stage, slot, element,
+                               is_storage);
+            }
         }
     }
     if (cacheable && num_images != 0 && texture_cache.ImageSetGeneration() == generation_before &&
@@ -3990,6 +4066,10 @@ void Rasterizer::BindNativeTextures(const Shader::Info& stage, const StageResour
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
             image_infos.emplace_back(VK_NULL_HANDLE, view, image.backing->state.layout);
+            if (pass_trace && pass_trace->Watches(image.image_uid)) [[unlikely]] {
+                TraceImageBind(image, view, sharps.images[slot].Address(), stage, slot, index,
+                               is_storage);
+            }
             if (native_table_verify && !rebound) {
                 VerifyNativeImage(sharps.images[slot], image_desc, index, array_sizes[slot], id,
                                   view, range);
@@ -4016,6 +4096,47 @@ void Rasterizer::BindNativeTextures(const Shader::Info& stage, const StageResour
     }
     BindSamplers(stage, sharps, binding);
 }
+
+void Rasterizer::TraceImageBind(const VideoCore::Image& image, vk::ImageView view, VAddr raw,
+                               const Shader::Info& stage, u32 slot, u32 element, bool storage) {
+    if (!view) {
+        return;
+    }
+    // Only for watched image lifetimes. Recover the backing that owns the descriptor's actual
+    // view; the current backing may differ after a sample-count change or cached bind.
+    for (const auto& backing : image.backing_images) {
+        for (const auto view_id : backing.image_view_ids) {
+            const auto& actual = texture_cache.GetImageView(view_id);
+            if (*actual.image_view != view) {
+                continue;
+            }
+            // Mirror ImageView's format-to-aspect selection and mip clamping. A stencil alias
+            // of a depth image must not count as reading the produced depth aspect.
+            const auto format = actual.info.format;
+            auto aspect = image.aspect_mask;
+            if ((aspect & vk::ImageAspectFlagBits::eStencil) &&
+                LiverpoolToVK::IsFormatStencilCompatible(format)) {
+                aspect = vk::ImageAspectFlagBits::eStencil;
+            } else if ((aspect & vk::ImageAspectFlagBits::eDepth) &&
+                       (LiverpoolToVK::IsFormatDepthCompatible(format) ||
+                        format != image.info.pixel_format)) {
+                aspect = vk::ImageAspectFlagBits::eDepth;
+            }
+            const auto& range = actual.info.range;
+            const u32 levels = std::max<u32>(image.info.resources.levels, 1);
+            const u32 base = std::min<u32>(range.base.level, levels - 1);
+            const NativeIr::SubRange subresources{
+                base, std::clamp<u32>(range.extent.levels, 1, levels - base),
+                range.base.layer, range.extent.layers};
+            pass_trace->Bind(image.image_uid,
+                             reinterpret_cast<u64>(static_cast<VkImage>(backing.image.image)),
+                             aspect, subresources, raw, stage.pgm_hash,
+                             static_cast<u32>(stage.hw_stage), slot, element, storage);
+            return;
+        }
+    }
+}
+
 RenderState Rasterizer::BeginRendering(const DrawPacket& packet) {
     attachment_feedback_loop = false;
     const auto& key = packet.pipeline->GetGraphicsKey();

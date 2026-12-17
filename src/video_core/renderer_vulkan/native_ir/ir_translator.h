@@ -175,6 +175,7 @@ private:
     const ListSnapshot::FrozenHandle* FindFrozenHandle(const u8* rec, u32 index) const;
     void NoteDrawIdentity();
     void NoteCensusPass();
+    void TracePassWrites(bool clear);
     void NoteCensusDraw(const DrawRec& d, bool indexed);
     void SetRasterizer(const u8* rec);
     void SetDepthStencil(const u8* rec);
@@ -216,6 +217,8 @@ private:
         AttachmentRef depth{};
         bool depth_valid = false;
         bool depth_bounds = false;
+        bool trace = false;
+        u32 trace_writes = 0;
     } pass;
 
     // Pipeline.
