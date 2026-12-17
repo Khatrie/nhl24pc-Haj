@@ -148,6 +148,17 @@ All runs below are in-run A/Bs unless marked otherwise.
   2026-12-16):** slow allocations 48 -> 2 per match and no black screen in 4 matches, but no FPS
   or first-20 s gain in the stall ABBA (pooled with the drain skip below). Removed; the image memory
   plan (pools by class with defined initial contents, task queue A) replaces it.
+- **Obtain memo for read-only formatted (texel) buffers (NHLPORT_OBTAIN_MEMO_TEXEL,
+  2026-12-17):** texel reads were excluded because SynchronizeMemoryFromImage can do image-derived
+  work (readback waits, HTile/CMask fills, detile into the arena) the memo cannot see; the change
+  memoizes only when no image starts at the address and no meta surface is there, with an
+  image-set generation check on hits. Verify: 82.8M hits verified, 0 mismatches, 0 raced; memo hits
+  rose from ~18M to ~62M per match. Uncapped 3/3 ABBA (exe-memotexel1 2187CBC60382): no metric
+  clear for on; off clear on bt_full (<1500 and 2000-3000), cp ms and p99 (<1500), bind busy and FPS
+  (1500-2000). The extra image/meta checks cost what the hit saves. Not kept. Stream-copy repeats
+  measured in the same build: 52-54% of bind-site stream copies repeat (address, size) within a
+  scheduler tick (71-77% of bytes), but only ~40% of the repeats are tracker-clean, so a provably
+  safe dedupe would remove ~21% of stream copies at most.
 - **Async first uploads (A7, NHLPORT_ASYNC_FIRST_UPLOAD, 2026-12-16, patch
   native/ASYNC_FIRST_UPLOAD.patch):** guest->staging copies of first uploads >= 64 KiB on the
   ParallelGuestCopy helpers, one wait at submit. Burst-frame guest copy 2.18 -> 0.16 ms, but
