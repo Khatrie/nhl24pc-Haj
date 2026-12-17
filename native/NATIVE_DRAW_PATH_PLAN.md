@@ -611,6 +611,29 @@ line "N draws in N passes" is a counter bug in the diagnostic; the passes column
   records barriers, BeginRendering(secondary contents), ExecuteCommands in order.
 - Bound: ~24 ms of cinematic work at 3,300 draws -> serial ~9-12 ms + two workers ~6 ms each,
   if they overlap (estimate, not measured).
+Parallel recording feasibility (claude analyst, 2026-12-17, read-only): GpuRecorder only replays
+packets (one vkCmd per packet, vk_command_stream.cpp:305-332) and is ~80% idle; GpuBind alone is
+the bottleneck. Of B4's "movable" 51%, the part a second recorder could take today is the
+descriptor/command write slice (~12%, ~2 ms of a heavy frame); the rest (BindResources,
+BeginRendering: texture/buffer lookups, UpdateImage, layout Transit, ObtainBuffer, StreamBuffer
+offsets, DynamicState diffing, pending_binds/bound_images) is serial shared state. Heavy frames:
+~16 passes, ~8 with >= 100 draws (largest G-buffer 841), but 144 rendering begins vs 58 passes
+(~17 draws per begin) because uploads, copies and barriers end rendering, so chunks would be short;
+secondary command buffers need full dynamic state per chunk and no VK_EXT_nested_command_buffer
+(not enabled). Descriptor sets on the recorder were already rejected (+7% frame time). Decision:
+before any parallel recording, remove the serial per-draw cache work itself (bind by native
+identity: buffers, attachments, pipeline spec), which also shrinks the serial part a later
+parallel design would carry. Fresh profile on HEAD with the shipped patch: bindprof4
+(D5F2C8E6CC55, uncapped, bind thread 95% busy, 48,175 busy samples): IrTranslator::Draw 62.8%;
+BindResources 32.7 = BindTextures 12.6 (15.2 inclusive incl. dispatches, mostly self: per-slot
+transit / image_infos / bound_images bookkeeping) + buffers 13.9 (ObtainBuffer 6.1, EndBatch 2.7,
+atomic wait 2.5, UploadPageSet::Contains 1.5, NamedBufferAt 0.6, RingBacked 0.5); ObtainBuffer
+10.8 inclusive (ObtainBufferFull 5.6 of which SynchronizeMemory 4.4; memo 2.5; Enqueue 1.3);
+GetGraphics 12.1 (TryReuse 7.4); record 7.1 (VWriter 6.0, DescriptorHeap::Commit 2.5);
+ResetBindings 3.1 (AccessBuffer 2.7); ResolveResources 1.6 (was 8.1 before phase 1). Category
+split: per-draw 41.3, copy worker/guest memory 13.3, descriptor/command 12.4, pipeline cache 10.0,
+buffer cache 9.6, layout 4.2, texture cache 3.3, RC2 tables 3.1, page watches 2.8. First target:
+native buffer binding (no per-draw SynchronizeMemory / stream copy for GPU-only or clean ranges).
 For gameplay alone, at ~6.1 us/draw, 2800 draws in 16.7 ms needs ~10% off: first the per-list constant precopy on the
 command thread (S6.3, ~9%), then the texture bind (15.4) and pipeline reuse (12.5) through native
 objects.
