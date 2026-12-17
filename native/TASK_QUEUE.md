@@ -110,6 +110,14 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
 
    **Baseline correction (Q28):** the frozen test snapshot lacks the shipped v01.00 depth-prepass /
    spotlight-shadow-cache patch. Do not use old uncapped runs as the patched-product reference.
+   Buffer binding diagnostic (NHLPORT_OBTAIN_DIAG, obtain-diag1, 10 s mid-match, 964,875 native
+   draws): per draw ~6.2 small read-only stream copies (42 ns + copy-worker hand-off, 1.6 GB/s)
+   and ~3.4 full lookups of ~0.8 MB read-only formatted V#s (132-139 ns, sync needed 0.3%;
+   ~4.5% of the bind thread) that skip the obtain memo (memo only for is_written ||
+   !is_texel_buffer). All ranges classify `unknown` vs the RC2 resource table snapshot (to check).
+   Step 2 in progress: (A) memo for read-only formatted buffers, (B) per-list stream-copy dedupe
+   if the dedupe ratio is high. Pre-existing, not chased: "native RC2: no room for the list end
+   NOP" errors in every run (68-742 per match).
    2c (list-step flat rebuild: a stage's flattened user data rebuilt from the list's frozen op 36
    heap + live host table, skipping the SRT walk and spec-signature walk; NHLPORT_NATIVE_TABLE_FLAT)
    saved as native/LIST_STEP_2C.patch, not kept: build exe-flat1 1FC02A3AF6B3 hung at boot (16
