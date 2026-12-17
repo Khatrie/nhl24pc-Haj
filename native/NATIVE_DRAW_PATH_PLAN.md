@@ -810,6 +810,21 @@ These were posted between the questions; the original wording is in
   skip static casters with identical output by design (the shipped spotlight cache is one).
   Live settings: `DistantShadowCacheEnable=1` (already on), `LocalLightSmartShadowCache=0`,
   `ShadowOcclusionCullingEnable=0`, `FrustumSilhouetteCullingEnable=0` (0–5% on Dec 10).
+- **Smart cache gate (static, local eboot):** byte reads of `+0x645` are the per-frame copy
+  (`0x72f87ea`/`0x72f87f0`) and consumers at `0x6e7671a`, `0x6e768e8`, `0x6e76a4a`, `0x6e76c18`,
+  `0x6ff7a7f`, `0x6d1e64a` (scan: claude scratchpad dispscan.py). At `0x6e76710`:
+  `smart = copy[+0x609] ? copy[+0x645] : 0` (copy at `[r14+0x1b50]`), stored to
+  `[0xbbe9ce8]+1` and `[0xbbe9cf0]+0x8660`. So the smart cache needs the plain spotlight cache
+  (forced on by the shipped patch). Readers of those two fields, i.e. what it changes, still open.
+- **Smart cache measured, rejected:** `q28-smartcache1` (census build, patched, only
+  `LocalLightSmartShadowCache=1` forced; live value 1, 13 patch writes, 0 criticals): 512×256 pass
+  399.2 draws per 2000+ frame vs 415 (`q28-census2`) / 405.9 (`q28-reflect-scale1`); the G-buffer
+  in the same frames differed by 15% (601 vs 705), so ~4% is scene variance. No saving worth a
+  visual-equivalence proof; semantics trace stopped.
+- **Q28 conclusion so far:** the heavy views are all consumed, the shipped patch already takes the
+  measured game-side saving, and the remaining engine caches/culling give <= ~5%. The game-side
+  draw count is close to its floor without changing the image; the cinematic gap has to come from
+  the emulator side (0b: per-list translation + parallel recording, findings "0b design").
 - **Extraction-time candidate, not the heavy-draw fix:** `TileManager::DetileImage` ends rendering
   and dispatches compute for a tiled upload. A PC sidecar with losslessly linearized immutable
   texture mips could bypass that work if keyed by original asset identity, format, mip layout and
