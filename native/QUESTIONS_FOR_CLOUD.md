@@ -19,6 +19,21 @@ draw counts describe those unpatched captures. We will measure the shipped confi
 choosing another optimization. Please prioritize consumers and invalidation for the remaining
 shadow/reflection/velocity work, not another prepass experiment.
 
+Laptop result (2026-12-17, findings "Heavier capture"): every heavy view has a live consumer:
+2048x1024 D16 = two cascades (layers 0/1) sampled by 8 RC2 PS in the 1080p lighting pass;
+512x256 R16F layers 0/1 = filtered local-light shadows (PM4 gfx 0x93620308 samples, PM4 cs
+0x09aee2d2 filters in place); 768x432 = local planar reflection (consumers PM4 cs 0xf9b016cb,
+PM4 gfx 0x3244a24). So no pass can be dropped without an image change. Narrowed asks:
+(a) `LocalLightSmartShadowCache` (WorldRenderSettings +0x645, copied at 0x72f87e9 next to the
+shipped +0x609 cache flag): what does the consumer do differently from the plain cache — which
+casters it keeps, its invalidation (light move, caster move, animation, LOD change), and whether
+the output can differ from re-rendering (one-frame lag, update budget). We are measuring its
+draw saving now. (b) Same question for the two sun cascades: is there a static-caster cache or
+update-every-N-frames path for cascade 0/1 (DistantShadowCacheEnable=1 is already on), and what
+gates it. (c) The planar reflection: is its scene list culled by the reflection plane/frustum,
+and is there an update-on-change path (MaxContinuousLocalReflectionUpdate=1 from boot never
+finished loading on Dec 10).
+
 Context: on the native path every draw costs ~6.4-8.5 us on one bind thread; uncapped, 2000-3000
 draw gameplay frames run ~60 FPS and 3000+ draw cinematic frames 44-52 FPS (3,150-3,340 draws, ~63
 render passes vs ~20 in gameplay). Shipped already: depth prepass off + spotlight shadow cache on

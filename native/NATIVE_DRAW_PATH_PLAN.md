@@ -787,6 +787,29 @@ These were posted between the questions; the original wording is in
   in 344/344 probe frames; mean draw count stayed ~344. This identifies the local planar
   reflection producer (consistent with a 2× supersampling factor). Resolution is not a
   draw-count fix. The setting was not retained; consumer and safe reuse are still open.
+- **Observed consumers:** `q28-lineage1` (`5B3D0012EEFF`, patched, diagnostic only), flips
+  8526–8529, 634–652 total draws/frame. 35 write epochs and 29 unique binds, no truncation.
+  Reflection color is bound to PM4 compute `0xf9b016cb`, depth to PM4 graphics `0x3244a24`.
+  The 512×256 R16F layer 1 is bound to PM4 graphics `0x93620308` and as storage to PM4
+  compute `0x09aee2d2` on the following flip. The 2048×1024 depth layer 1 feeds four RC2
+  pixel shaders in a 1080p pass (`0xf17c832a`, `0xc82ef0cd`, `0x91ba9f8c`, `0x99f7f027`).
+  These are same-backing, overlapping-subresource joins. They prove descriptors are supplied,
+  not pixel usage, shadow semantics, or safe removal. Copies/HLE/attachment loads are not
+  traced. Light sample only; the extra heavy-frame views need separate attribution.
+- **Heavier capture:** `q28-lineage2` (`0CB31E402537`, trigger on the second 512×256 pass of a
+  flip), flips 8997–9000 at 1,559–1,693 draws, 48 write epochs, 209 unique binds, no truncation.
+  2048×1024 D16 writes **layers 0 and 1** (the census's two passes are two cascades), both sampled
+  by the same 8 RC2 pixel shaders in a 1080p pass (`0x7f54a7df`, `0x97cf72e3`, `0x5e3eb9aa`,
+  `0xc6ca52f8`, `0x4154e41e`, `0x99124835`, `0xf7feb2dd`, `0x23ffdb3c`). 512×256 R16F writes
+  colour layers 0 and 1 (+ D16 layer 0), each sampled by PM4 graphics `0x93620308` and written as
+  storage by PM4 compute `0x09aee2d2` (in-place filter). 768×432 reflection colour from four
+  producer PS feeds PM4 compute `0xf9b016cb`; its depth feeds PM4 graphics `0x3244a24`.
+  Conclusion: every heavy candidate view has a live consumer in the same frame; the repeated
+  geometry is multi-view rendering (two cascades, two local lights, a reflection, the G-buffer),
+  not dead work. Removing a view changes the image. Remaining game-side lever: engine caches that
+  skip static casters with identical output by design (the shipped spotlight cache is one).
+  Live settings: `DistantShadowCacheEnable=1` (already on), `LocalLightSmartShadowCache=0`,
+  `ShadowOcclusionCullingEnable=0`, `FrustumSilhouetteCullingEnable=0` (0–5% on Dec 10).
 - **Extraction-time candidate, not the heavy-draw fix:** `TileManager::DetileImage` ends rendering
   and dispatches compute for a tiled upload. A PC sidecar with losslessly linearized immutable
   texture mips could bypass that work if keyed by original asset identity, format, mip layout and
