@@ -110,6 +110,13 @@ Last updated 2026-12-16 (cloud review of the approach). Status: ✓ done, ✱ in
 
    **Baseline correction (Q28):** the frozen test snapshot lacks the shipped v01.00 depth-prepass /
    spotlight-shadow-cache patch. Do not use old uncapped runs as the patched-product reference.
+   2c (list-step flat rebuild: a stage's flattened user data rebuilt from the list's frozen op 36
+   heap + live host table, skipping the SRT walk and spec-signature walk; NHLPORT_NATIVE_TABLE_FLAT)
+   saved as native/LIST_STEP_2C.patch, not kept: build exe-flat1 1FC02A3AF6B3 hung at boot (16
+   frames, 0 draws, black screen, no critical) with PREWALK+FLAT+VERIFY, and its own estimate was
+   3-4% saved against the pre-walk's measured +0.9 us/draw (~13%). Decision: a single-thread
+   list step cannot pay for itself; the list/draw split is only worth it as the base of parallel
+   recording (0b phases 3-4). Do not iterate further single-thread list-step increments.
    Corrected on/off complete: FCB8A2E458C6, 240 Hz/Mailbox, BUF at ARI, 3 legs/arm,
    loader verified. 2,000–2,999 draws: 14.87 vs 16.60 ms bind busy, p99 25.03 vs 36.53;
    6.91 vs 7.03 us/draw inconclusive. Fully detailed in findings “Game-side heavy-frame audit”.
