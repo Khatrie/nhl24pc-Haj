@@ -645,6 +645,21 @@ ResetBindings 3.1 (AccessBuffer 2.7); ResolveResources 1.6 (was 8.1 before phase
 split: per-draw 41.3, copy worker/guest memory 13.3, descriptor/command 12.4, pipeline cache 10.0,
 buffer cache 9.6, layout 4.2, texture cache 3.3, RC2 tables 3.1, page watches 2.8. First target:
 native buffer binding (no per-draw SynchronizeMemory / stream copy for GPU-only or clean ranges).
+Parallel list translation design (claude analyst, 2026-12-17, read-only; Khat chose this
+direction): Stage T already exists as the planner (NHLPORT_NATIVE_IR_PLAN: IrTranslator planner
+mode, NativePlanner::ResolveDraw under pipeline_lookup_mutex, NativeDrawPlan::Packet consumed by
+BindPlannedNativeDraw); it planned 100% of 7.1M draws with 0 key mismatches and cut bind CPU per
+draw 20-35%, but ran on the command thread in series with binding. One persistent translator carries
+state across lists (rc2_pipeline, ranges, vertex_rec, index, ds, open pass, NativeRegs owned
+registers), so lists are not seed-independent; a single T worker keeps carry free, N workers need a
+carry-in sweep (step 0 counts first). Shared state in T: only the pipeline cache (lookup lock,
+~1 us/draw serialized). Ordering: T reads between submit and today's execute; the only hazard is
+deferred GPU/DMA writes in pending_writes (Q25: never upload pages, heap pages or shader code):
+copy unretired entries into the job and wait on write_seq_done for overlapping reads. Split
+estimate: T 14-27% of busy bind, R 73-80%; a 3,300-draw cinematic leaves R ~18-19 ms vs the 12 ms
+gate, so R-side cuts (buffers, a second recorder, texture trims) are still needed afterwards.
+Plan: step 2 first (the existing planner on one worker thread ahead of the bind thread), then
+step 0 carry counts, then N workers.
 For gameplay alone, at ~6.1 us/draw, 2800 draws in 16.7 ms needs ~10% off: first the per-list constant precopy on the
 command thread (S6.3, ~9%), then the texture bind (15.4) and pipeline reuse (12.5) through native
 objects.
